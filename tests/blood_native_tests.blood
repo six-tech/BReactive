@@ -388,3 +388,87 @@ test "perf budget: Blood-native AtomicSignal, AtomicComputed, and SyncLinearDeli
     SyncLinearDelivery.close(move bus)
     Shared.release(move t1)
 }
+
+priv fn fluent_mul_u64(a: u64, b: u64) -> u64 { a * b }
+priv fn fluent_is_passing(score: u64) -> bool { score >= 50 }
+priv fn fluent_desc_u64(a: u64, b: u64) -> Ordering { b.cmp(a) }
+priv fn fluent_score_key(x: u64) -> u64 { x }
+
+test "blood native: fluent AtomicSignal and CellSignal combine2_u64 and derive_u64" {
+    let price = AtomicSignal.new(1250u64)
+    let qty = AtomicSignal.new(4u64)
+    let total = price.read_only().combine2_u64(qty.read_only(), fluent_mul_u64)
+    assert_eq_u64(total.get() ?? 0, 5000)
+
+    let _ch = qty.set(2u64)
+    assert_eq_u64(total.get() ?? 0, 2500)
+
+    AtomicComputed2.close_signals(move total)
+    AtomicSignal.close(move qty)
+    AtomicSignal.close(move price)
+
+    let c_price = CellSignal.new(1250u64)
+    let c_qty = CellSignal.new(4u64)
+    let c_total = c_price.combine2_u64(c_qty, fluent_mul_u64)
+    assert_eq_u64(c_total.get(c_price, c_qty), 5000)
+    let _cch = c_qty.set(2u64)
+    assert_eq_u64(c_total.get(c_price, c_qty), 2500)
+}
+
+priv fn fluent_passing_scores_demo() -> Vec<u64> fails { CollectionError } {
+    let scores: SourceList<u64> = SourceList.new([42u64, 7u64, 99u64])
+    defer SourceList.close(move scores)
+
+    let passing = scores
+        .stream()?
+        .filter_fn(fluent_is_passing)
+        .sort_fn(fluent_desc_u64)
+        .as_observable_list()
+    defer ObservableListView.close(move passing)
+
+    scores.edit { mut list =>
+        list.push(65)
+        list.push(12)
+        let _rm = list.remove(1)
+    }?
+    passing.items()?
+}
+
+priv fn fluent_price_demo() -> u64 fails { ReactiveError } {
+    let price = AtomicSignal.new(1250u64)
+    defer AtomicSignal.close(move price)
+    let qty = AtomicSignal.new(4u64)
+    defer AtomicSignal.close(move qty)
+    let total = price.read_only().combine2_u64(qty.read_only(), fluent_mul_u64)
+    defer AtomicComputed2.close_signals(move total)
+
+    let _ch = qty.set(2u64)
+    total.get()?
+}
+
+test "blood native: fluent SourceList.stream and SourceCache.stream dot-chaining with single close" {
+    let price_res: Result<u64, ReactiveError> = try { fluent_price_demo()? }
+    assert price_res is .Ok(2500)
+
+    let demo_res: Result<Vec<u64>, CollectionError> = try { fluent_passing_scores_demo()? }
+    assert demo_res is .Ok(vs) && vs.len() == 2 && vs[0] == 99 && vs[1] == 65
+
+    let cache = SourceCache.new<u64, u64>()
+    let _seed = try { cache.add_or_update_range([42u64, 7u64, 99u64, 65u64], fluent_score_key)? }
+    let cstream_res = try { cache.stream()? }
+    let .Ok(cstream) = cstream_res else {
+        SourceCache.close(move cache)
+        assert false
+        return
+    }
+    let top_page = cstream
+        .filter_fn(fluent_is_passing)
+        .sort_keyed_fn(fluent_desc_u64)
+        .page(PageRequest.new(0, 2))
+        .as_observable_cache()
+
+    let page_res = try { top_page.items()? }
+    assert page_res is .Ok(pv) && pv.len() == 2
+    ObservableCacheView.close(move top_page)
+    SourceCache.close(move cache)
+}

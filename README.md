@@ -16,56 +16,86 @@ A full, pure-Blood port of [dXn.Reactive v1.1.1](https://github.com/dXnSix/dXn.R
 
 ## Quickstart (`namespace breactive`)
 
-Add `breactive` via the Blood CLI (once tagged) or directly in your `package.blood`:
+Add `breactive` via the Blood CLI (once tagged):
 
 ```sh
 blood pkg add github:six-tech/BReactive@v0.1.0
 ```
 
-Or in `package.blood` (`Dep { name: "breactive", source: .Path { path: "../BReactive" } }` or `.Git { url: "https://github.com/six-tech/BReactive", tag: "v0.1.0" }`):
+Or declare it in `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    deps: [
+        Dep {
+            name: "breactive"
+            source: .Git { url: "https://github.com/six-tech/BReactive", tag: "v0.1.0" }
+        }
+        // Or for a local checkout:
+        // Dep { name: "breactive", source: .Path { path: "../BReactive" } }
+    ]
+}
+```
+
+### Lock-free Signals & Computed
 
 ```blood
 namespace demo
 
-@derive(Copy)
-priv struct Multiply {}
-
-impl breactive.Combiner2<u64, u64, u64> for Multiply {
-    fn combine(s: Multiply, a: u64, b: u64) -> u64 {
-        let _s: Multiply = s
-        a * b
-    }
-}
+priv fn multiply(a: u64, b: u64) -> u64 { a * b }
 
 pub fn price_example() -> u64 fails { breactive.ReactiveError } {
-    let price: breactive.Signal<u64> = breactive.Signal.new(1250u64)
-    let qty: breactive.Signal<u64> = breactive.Signal.new(4u64)
-    let total = breactive.Computed2.from_signals(
-        price.read_only(),
-        qty.read_only(),
-        Multiply {},
-    )
-    let _ch = qty.set(2u64)
-    let result: Result<u64, breactive.ReactiveError> = try { total.get()? }
-    breactive.Computed2.close_signals(move total)
-    breactive.Signal.close(move qty)
-    breactive.Signal.close(move price)
-    match result {
-        .Ok(v) => v
-        .Err(e) => fail e
-    }
+    let price = breactive.AtomicSignal.new(1250u64)
+    defer breactive.AtomicSignal.close(move price)
+    let qty = breactive.AtomicSignal.new(4u64)
+    defer breactive.AtomicSignal.close(move qty)
+
+    let total = price.read_only().combine2_u64(qty.read_only(), multiply)
+    defer breactive.AtomicComputed2.close_signals(move total)
+
+    let _ = qty.set(2u64)
+    total.get()? // 2500
+}
+```
+
+### Fluent Observable List Pipeline
+
+```blood
+namespace demo
+
+priv fn is_passing(score: u64) -> bool { score >= 50 }
+priv fn descending(a: u64, b: u64) -> Ordering { b.cmp(a) }
+
+pub fn passing_scores() -> Vec<u64> fails { breactive.CollectionError } {
+    let scores: breactive.SourceList<u64> = breactive.SourceList.new([42u64, 7u64, 99u64])
+    defer breactive.SourceList.close(move scores)
+
+    let passing = scores
+        .stream()?
+        .filter_fn(is_passing)
+        .sort_fn(descending)
+        .as_observable_list()
+    defer breactive.ObservableListView.close(move passing)
+
+    scores.edit { mut list =>
+        list.push(65)
+        list.push(12)
+        let _ = list.remove(1)
+    }?
+    passing.items()? // [99, 65]
 }
 ```
 
 ## Module Layout
 
-### Library (`src/`, 53 files, `caps: []`)
+### Library (`src/`, 54 files, `caps: []`)
 
 | Group | Files |
 |---|---|
 | **Primitives (6)** | `src/error.blood`, `src/functor.blood`, `src/diagnostics.blood`, `src/scheduler.blood`, `src/delivery.blood`, `src/sync_delivery.blood` |
 | **Scalar & Streams (12)** | `src/subscription.blood`, `src/disposal.blood`, `src/activation.blood`, `src/signal.blood`, `src/atomic_signal.blood`, `src/atomic_computed.blood`, `src/cell_reactive.blood`, `src/computed.blood`, `src/effect.blood`, `src/command.blood`, `src/event_bus.blood`, `src/value_stream.blood` |
-| **Collections Core (13)** | `src/change.blood`, `src/collections_error.blood`, `src/hash.blood`, `src/key_order.blood`, `src/source_lock.blood`, `src/connection.blood`, `src/keyed_delivery.blood`, `src/ordered_emitter.blood`, `src/diff.blood`, `src/source_list.blood`, `src/source_cache.blood`, `src/pipe.blood`, `src/observable.blood` |
+| **Collections Core & Fluent (14)** | `src/change.blood`, `src/collections_error.blood`, `src/hash.blood`, `src/key_order.blood`, `src/source_lock.blood`, `src/connection.blood`, `src/keyed_delivery.blood`, `src/ordered_emitter.blood`, `src/diff.blood`, `src/source_list.blood`, `src/source_cache.blood`, `src/pipe.blood`, `src/observable.blood`, `src/fluent.blood` |
 | **Filter / Transform / Switch / Populate (7)** | `src/ops_filter.blood`, `src/ops_transform.blood`, `src/ops_transform_async.blood`, `src/ops_distinct.blood`, `src/ops_switch_merge.blood`, `src/ops_populate.blood`, `src/ops_option.blood` |
 | **Sort / Page / Limit / Control / RefCount (5)** | `src/ops_sort.blood`, `src/ops_page_virtualize.blood`, `src/ops_limit.blood`, `src/ops_stream_control.blood`, `src/ops_ref_count.blood` |
 | **Group / Join / Combine / Tree (4)** | `src/ops_group.blood`, `src/ops_join.blood`, `src/ops_combine.blood`, `src/ops_tree.blood` |

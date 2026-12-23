@@ -1,0 +1,630 @@
+// Zero-cost fluent dot-chaining API: ClosePipe, ListStream, CacheStream, and signal/computed chaining.
+namespace breactive
+
+/// Uniform destructor trait for linear ChangePipe stages so composed streams and views
+/// close their entire upstream chain in a single call.
+pub trait ClosePipe {
+    fn close_pipe(move s: Self)
+}
+
+impl<T: std.Portable> ClosePipe for ListConnection<T> {
+    fn close_pipe(move s: ListConnection<T>) {
+        ListConnection.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for ListChangesPipe<T> {
+    fn close_pipe(move s: ListChangesPipe<T>) {
+        ListChangesPipe.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for ListPreviewPipe<T> {
+    fn close_pipe(move s: ListPreviewPipe<T>) {
+        ListPreviewPipe.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for CacheConnection<K, T> {
+    fn close_pipe(move s: CacheConnection<K, T>) {
+        CacheConnection.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for CacheChangesPipe<K, T> {
+    fn close_pipe(move s: CacheChangesPipe<K, T>) {
+        CacheChangesPipe.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for CachePreviewPipe<K, T> {
+    fn close_pipe(move s: CachePreviewPipe<K, T>) {
+        CachePreviewPipe.close(move s)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, F> ClosePipe for ListFilterPipe<P, T, F> {
+    fn close_pipe(move s: ListFilterPipe<P, T, F>) {
+        let ListFilterPipe { upstream, state: _st, predicate: _p } = s
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, F> ClosePipe for CacheFilterPipe<P, K, T, F> {
+    fn close_pipe(move s: CacheFilterPipe<P, K, T, F>) {
+        let CacheFilterPipe { upstream, state: _st, predicate: _p } = s
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for ListTransformPipe<P, T, U, M> {
+    fn close_pipe(move s: ListTransformPipe<P, T, U, M>) {
+        let ListTransformPipe { upstream, state: _st, mapper: _m } = s
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, U, M> ClosePipe for CacheTransformPipe<P, K, T, U, M> {
+    fn close_pipe(move s: CacheTransformPipe<P, K, T, U, M>) {
+        let CacheTransformPipe { upstream, state: _st, mapper: _m } = s
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, C> ClosePipe for ListSortPipe<P, T, C> {
+    fn close_pipe(move s: ListSortPipe<P, T, C>) {
+        let upstream: P = ListSortPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheKeyedSortPipe<P, K, T, C> {
+    fn close_pipe(move s: CacheKeyedSortPipe<P, K, T, C>) {
+        let upstream: P = CacheKeyedSortPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListPagePipe<P, T> {
+    fn close_pipe(move s: ListPagePipe<P, T>) {
+        let upstream: P = ListPagePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListVirtualPipe<P, T> {
+    fn close_pipe(move s: ListVirtualPipe<P, T>) {
+        let upstream: P = ListVirtualPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CachePageKeyedPipe<P, K, T> {
+    fn close_pipe(move s: CachePageKeyedPipe<P, K, T>) {
+        let upstream: P = CachePageKeyedPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheVirtualKeyedPipe<P, K, T> {
+    fn close_pipe(move s: CacheVirtualKeyedPipe<P, K, T>) {
+        let upstream: P = CacheVirtualKeyedPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListLimitPipe<P, T> {
+    fn close_pipe(move s: ListLimitPipe<P, T>) {
+        let upstream: P = ListLimitPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheLimitPipe<P, K, T> {
+    fn close_pipe(move s: CacheLimitPipe<P, K, T>) {
+        let upstream: P = CacheLimitPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, V, S> ClosePipe for ListDistinctPipe<P, T, V, S> {
+    fn close_pipe(move s: ListDistinctPipe<P, T, V, S>) {
+        let ListDistinctPipe { upstream, state: _st, selector: _sel } = s
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, V, S> ClosePipe for CacheDistinctPipe<P, K, T, V, S> {
+    fn close_pipe(move s: CacheDistinctPipe<P, K, T, V, S>) {
+        let CacheDistinctPipe { upstream, state: _st, selector: _sel } = s
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for ListGroupPipe<T, GK, P, KS> {
+    fn close_pipe(move s: ListGroupPipe<T, GK, P, KS>) {
+        let upstream: P = ListGroupPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for CacheGroupPipe<K, T, GK, P, KS> {
+    fn close_pipe(move s: CacheGroupPipe<K, T, GK, P, KS>) {
+        let upstream: P = CacheGroupPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+/// Closes an ObservableListView and its entire upstream ChangePipe chain in one call.
+pub fn ObservableListView.close<T, P: ?Discard + ClosePipe>(move v: ObservableListView<T, P>) {
+    let pipe: P = ObservableListView.into_pipe(move v)
+    ClosePipe.close_pipe(move pipe)
+}
+
+/// Closes an ObservableCacheView and its entire upstream ChangePipe chain in one call.
+pub fn ObservableCacheView.close<K, T, P: ?Discard + ClosePipe>(move v: ObservableCacheView<K, T, P>) {
+    let pipe: P = ObservableCacheView.into_pipe(move v)
+    ClosePipe.close_pipe(move pipe)
+}
+
+// ============================================================================
+// Fluent ListStream<T, P> wrapper
+// ============================================================================
+
+/// Zero-cost fluent builder wrapping any list ChangePipe<ListChange<T>> for dot-chaining.
+pub linear struct ListStream<T, P> {
+    priv pipe: P
+    priv _marker: Option<T>
+}
+
+pub fn ListStream.from<T, P: ?Discard + ChangePipe<ListChange<T>>>(move pipe: P) -> ListStream<T, P> {
+    ListStream { pipe: move pipe, _marker: .None }
+}
+
+pub fn ListStream.into_inner<T, P: ?Discard>(move s: ListStream<T, P>) -> P {
+    let ListStream { pipe, _marker: _m } = s
+    move pipe
+}
+
+pub fn ListStream.close<T, P: ?Discard + ClosePipe>(move s: ListStream<T, P>) {
+    let ListStream { pipe, _marker: _m } = s
+    ClosePipe.close_pipe(move pipe)
+}
+
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ListStream<T, P> {
+    fn close_pipe(move s: ListStream<T, P>) {
+        ListStream.close(move s)
+    }
+}
+
+/// Connects to SourceList and returns a fluent ListStream ready for dot-chaining.
+pub fn SourceList.stream<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+) -> ListStream<T, ListConnection<T>> fails { CollectionError } {
+    ListStream.from(s.connect()?)
+}
+
+pub fn ListStream.filter<T, P: ?Discard + ChangePipe<ListChange<T>>, F: Predicate<T>>(
+    move s: ListStream<T, P>,
+    move predicate: F,
+) -> ListStream<T, ListFilterPipe<P, T, F>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListFilterPipe.new(move up, move predicate), _marker: .None }
+}
+
+pub fn ListStream.filter_fn<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    func: fn(T) -> bool,
+) -> ListStream<T, ListFilterPipe<P, T, FnPredicate<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListFilterPipe.from_fn(move up, func), _marker: .None }
+}
+
+pub fn ListStream.transform<T, U, P: ?Discard + ChangePipe<ListChange<T>>, M: OwnedMapper<T, U>>(
+    move s: ListStream<T, P>,
+    move mapper: M,
+) -> ListStream<U, ListTransformPipe<P, T, U, M>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListTransformPipe.new(move up, move mapper), _marker: .None }
+}
+
+pub fn ListStream.transform_u64_fn<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    func: fn(T) -> u64,
+) -> ListStream<u64, ListTransformPipe<P, T, u64, FnOwnedMapper<T, u64>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListTransformPipe.from_u64_fn(move up, func), _marker: .None }
+}
+
+pub fn ListStream.sort<T, P: ?Discard + ChangePipe<ListChange<T>>, C: Comparer<T>>(
+    move s: ListStream<T, P>,
+    move comparer: C,
+) -> ListStream<T, ListSortPipe<P, T, C>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListSortPipe.new(move up, move comparer), _marker: .None }
+}
+
+pub fn ListStream.sort_fn<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    func: fn(T, T) -> Ordering,
+) -> ListStream<T, ListSortPipe<P, T, FnComparer<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListSortPipe.new(move up, FnComparer.new(func)), _marker: .None }
+}
+
+pub fn ListStream.page<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    req: PageRequest,
+) -> ListStream<T, ListPagePipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: page_list(move up, req), _marker: .None }
+}
+
+pub fn ListStream.virtualize<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    req: VirtualRequest,
+) -> ListStream<T, ListVirtualPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: virtualize_list(move up, req), _marker: .None }
+}
+
+pub fn ListStream.limit_size_to<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    max_size: u64,
+) -> ListStream<T, ListLimitPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: limit_list_size_to(move up, max_size), _marker: .None }
+}
+
+pub fn ListStream.distinct<T, V, P: ?Discard + ChangePipe<ListChange<T>>, S: OwnedMapper<T, V>>(
+    move s: ListStream<T, P>,
+    move selector: S,
+) -> ListStream<V, ListDistinctPipe<P, T, V, S>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListDistinctPipe.new(move up, move selector), _marker: .None }
+}
+
+pub fn ListStream.as_observable_list<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ObservableListView<T, P> {
+    let up: P = ListStream.into_inner(move s)
+    ObservableListView.new(move up)
+}
+
+// ============================================================================
+// Fluent CacheStream<K, T, P> wrapper
+// ============================================================================
+
+/// Zero-cost fluent builder wrapping any cache ChangePipe<CacheChange<K, T>> for dot-chaining.
+pub linear struct CacheStream<K, T, P> {
+    priv pipe: P
+    priv _k: Option<K>
+    priv _t: Option<T>
+}
+
+pub fn CacheStream.from<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(move pipe: P) -> CacheStream<K, T, P> {
+    CacheStream { pipe: move pipe, _k: .None, _t: .None }
+}
+
+pub fn CacheStream.into_inner<K, T, P: ?Discard>(move s: CacheStream<K, T, P>) -> P {
+    let CacheStream { pipe, _k: _k, _t: _t } = s
+    move pipe
+}
+
+pub fn CacheStream.close<K, T, P: ?Discard + ClosePipe>(move s: CacheStream<K, T, P>) {
+    let CacheStream { pipe, _k: _k, _t: _t } = s
+    ClosePipe.close_pipe(move pipe)
+}
+
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheStream<K, T, P> {
+    fn close_pipe(move s: CacheStream<K, T, P>) {
+        CacheStream.close(move s)
+    }
+}
+
+/// Connects to SourceCache and returns a fluent CacheStream ready for dot-chaining.
+pub fn SourceCache.stream<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    s: SourceCache<K, T>,
+) -> CacheStream<K, T, CacheConnection<K, T>> fails { CollectionError } {
+    CacheStream.from(s.connect()?)
+}
+
+pub fn CacheStream.filter<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>, F: Predicate<T>>(
+    move s: CacheStream<K, T, P>,
+    move predicate: F,
+) -> CacheStream<K, T, CacheFilterPipe<P, K, T, F>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheFilterPipe.new(move up, move predicate), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.filter_fn<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    func: fn(T) -> bool,
+) -> CacheStream<K, T, CacheFilterPipe<P, K, T, FnPredicate<T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheFilterPipe.from_fn(move up, func), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.transform<K, T, U, P: ?Discard + ChangePipe<CacheChange<K, T>>, M: OwnedMapper<T, U>>(
+    move s: CacheStream<K, T, P>,
+    move mapper: M,
+) -> CacheStream<K, U, CacheTransformPipe<P, K, T, U, M>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheTransformPipe.new(move up, move mapper), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.transform_u64_fn<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    func: fn(T) -> u64,
+) -> CacheStream<K, u64, CacheTransformPipe<P, K, T, u64, FnOwnedMapper<T, u64>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheTransformPipe.from_u64_fn(move up, func), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.sort_keyed<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>, C: Comparer<T>>(
+    move s: CacheStream<K, T, P>,
+    move comparer: C,
+) -> CacheStream<K, T, CacheKeyedSortPipe<P, K, T, C>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheKeyedSortPipe.new(move up, move comparer), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.sort_keyed_fn<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    func: fn(T, T) -> Ordering,
+) -> CacheStream<K, T, CacheKeyedSortPipe<P, K, T, FnComparer<T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheKeyedSortPipe.new(move up, FnComparer.new(func)), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.page<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    req: PageRequest,
+) -> CacheStream<K, T, CachePageKeyedPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: page_keyed(move up, req), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.virtualize<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    req: VirtualRequest,
+) -> CacheStream<K, T, CacheVirtualKeyedPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: virtualize_keyed(move up, req), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.limit_size_to<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    max_size: u64,
+) -> CacheStream<K, T, CacheLimitPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: limit_cache_size_to(move up, max_size), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.distinct<K, T, V, P: ?Discard + ChangePipe<CacheChange<K, T>>, S: OwnedMapper<T, V>>(
+    move s: CacheStream<K, T, P>,
+    move selector: S,
+) -> ListStream<V, CacheDistinctPipe<P, K, T, V, S>> {
+    let up: P = CacheStream.into_inner(move s)
+    ListStream { pipe: CacheDistinctPipe.new(move up, move selector), _marker: .None }
+}
+
+pub fn CacheStream.as_observable_cache<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ObservableCacheView<K, T, P> {
+    let up: P = CacheStream.into_inner(move s)
+    ObservableCacheView.new(move up)
+}
+
+// ============================================================================
+// Fluent Signal / AtomicSignal / CellSignal derivation & combination methods
+// ============================================================================
+
+pub fn ReadSignal.derive<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    move s: ReadSignal<S1>,
+    move mapper: F,
+) -> Computed1<S1, T, F> {
+    Computed1.new(move s, move mapper)
+}
+
+pub fn ReadSignal.derive_distinct<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    move s: ReadSignal<S1>,
+    move mapper: F,
+) -> Computed1<S1, T, F> {
+    Computed1.new_distinct(move s, move mapper)
+}
+
+pub fn ReadSignal.derive_u64<S1: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<S1>,
+    func: fn(S1) -> u64,
+) -> Computed1<S1, u64, FnComputedMapper<S1, u64>> {
+    Computed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadSignal.derive_i64<S1: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<S1>,
+    func: fn(S1) -> i64,
+) -> Computed1<S1, i64, FnComputedMapper<S1, i64>> {
+    Computed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadSignal.derive_bool<S1: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<S1>,
+    func: fn(S1) -> bool,
+) -> Computed1<S1, bool, FnComputedMapper<S1, bool>> {
+    Computed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadSignal.derive_str<S1: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<S1>,
+    func: fn(S1) -> str,
+) -> Computed1<S1, str, FnComputedMapper<S1, str>> {
+    Computed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadSignal.combine2<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: Combiner2<A, B, T>>(
+    move s: ReadSignal<A>,
+    move other: ReadSignal<B>,
+    move combiner: F,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, T, F> {
+    Computed2.from_signals(move s, move other, move combiner)
+}
+
+pub fn ReadSignal.combine2_u64<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<A>,
+    move other: ReadSignal<B>,
+    func: fn(A, B) -> u64,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, u64, FnCombiner2<A, B, u64>> {
+    Computed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn ReadSignal.combine2_i64<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<A>,
+    move other: ReadSignal<B>,
+    func: fn(A, B) -> i64,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, i64, FnCombiner2<A, B, i64>> {
+    Computed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn ReadSignal.combine2_bool<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<A>,
+    move other: ReadSignal<B>,
+    func: fn(A, B) -> bool,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, bool, FnCombiner2<A, B, bool>> {
+    Computed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn ReadSignal.combine2_str<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move s: ReadSignal<A>,
+    move other: ReadSignal<B>,
+    func: fn(A, B) -> str,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, str, FnCombiner2<A, B, str>> {
+    Computed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn ReadAtomicSignal.derive<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ComputedMapper<S1, T>>(
+    move s: ReadAtomicSignal<S1>,
+    move mapper: F,
+) -> AtomicComputed1<S1, T, F> {
+    AtomicComputed1.new(move s, move mapper)
+}
+
+pub fn ReadAtomicSignal.derive_distinct<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Eq + std.Portable, F: ComputedMapper<S1, T>>(
+    move s: ReadAtomicSignal<S1>,
+    move mapper: F,
+) -> AtomicComputed1<S1, T, F> {
+    AtomicComputed1.new_distinct(move s, move mapper)
+}
+
+pub fn ReadAtomicSignal.derive_u64<S1: AtomicScalar + std.Copy + std.Portable>(
+    move s: ReadAtomicSignal<S1>,
+    func: fn(S1) -> u64,
+) -> AtomicComputed1<S1, u64, FnComputedMapper<S1, u64>> {
+    AtomicComputed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadAtomicSignal.derive_i64<S1: AtomicScalar + std.Copy + std.Portable>(
+    move s: ReadAtomicSignal<S1>,
+    func: fn(S1) -> i64,
+) -> AtomicComputed1<S1, i64, FnComputedMapper<S1, i64>> {
+    AtomicComputed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadAtomicSignal.derive_bool<S1: AtomicScalar + std.Copy + std.Portable>(
+    move s: ReadAtomicSignal<S1>,
+    func: fn(S1) -> bool,
+) -> AtomicComputed1<S1, bool, FnComputedMapper<S1, bool>> {
+    AtomicComputed1.new(move s, FnComputedMapper.new(func))
+}
+
+pub fn ReadAtomicSignal.combine2<A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: Combiner2<A, B, T>>(
+    move s: ReadAtomicSignal<A>,
+    move other: ReadAtomicSignal<B>,
+    move combiner: F,
+) -> AtomicComputed2<ReadAtomicSignal<A>, ReadAtomicSignal<B>, A, B, T, F> {
+    AtomicComputed2.from_signals(move s, move other, move combiner)
+}
+
+pub fn ReadAtomicSignal.combine2_u64<A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable>(
+    move s: ReadAtomicSignal<A>,
+    move other: ReadAtomicSignal<B>,
+    func: fn(A, B) -> u64,
+) -> AtomicComputed2<ReadAtomicSignal<A>, ReadAtomicSignal<B>, A, B, u64, FnCombiner2<A, B, u64>> {
+    AtomicComputed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn ReadAtomicSignal.combine2_i64<A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable>(
+    move s: ReadAtomicSignal<A>,
+    move other: ReadAtomicSignal<B>,
+    func: fn(A, B) -> i64,
+) -> AtomicComputed2<ReadAtomicSignal<A>, ReadAtomicSignal<B>, A, B, i64, FnCombiner2<A, B, i64>> {
+    AtomicComputed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn ReadAtomicSignal.combine2_bool<A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable>(
+    move s: ReadAtomicSignal<A>,
+    move other: ReadAtomicSignal<B>,
+    func: fn(A, B) -> bool,
+) -> AtomicComputed2<ReadAtomicSignal<A>, ReadAtomicSignal<B>, A, B, bool, FnCombiner2<A, B, bool>> {
+    AtomicComputed2.from_signals(move s, move other, FnCombiner2.new(func))
+}
+
+pub fn CellSignal.derive<S1: std.Copy + std.Storable, T: std.Copy + std.Storable, F: ComputedMapper<S1, T>>(
+    s: CellSignal<S1>,
+    move mapper: F,
+) -> CellComputed1<T, F> {
+    CellComputed1.new(s, move mapper)
+}
+
+pub fn CellSignal.derive_u64<S1: std.Copy + std.Storable>(
+    s: CellSignal<S1>,
+    func: fn(S1) -> u64,
+) -> CellComputed1<u64, FnComputedMapper<S1, u64>> {
+    CellComputed1.new(s, FnComputedMapper.new(func))
+}
+
+pub fn CellSignal.derive_i64<S1: std.Copy + std.Storable>(
+    s: CellSignal<S1>,
+    func: fn(S1) -> i64,
+) -> CellComputed1<i64, FnComputedMapper<S1, i64>> {
+    CellComputed1.new(s, FnComputedMapper.new(func))
+}
+
+pub fn CellSignal.derive_bool<S1: std.Copy + std.Storable>(
+    s: CellSignal<S1>,
+    func: fn(S1) -> bool,
+) -> CellComputed1<bool, FnComputedMapper<S1, bool>> {
+    CellComputed1.new(s, FnComputedMapper.new(func))
+}
+
+pub fn CellSignal.combine2<A: std.Copy + std.Storable, B: std.Copy + std.Storable, T: std.Copy + std.Storable, F: Combiner2<A, B, T>>(
+    s: CellSignal<A>,
+    other: CellSignal<B>,
+    move combiner: F,
+) -> CellComputed2<T, F> {
+    CellComputed2.new(s, other, move combiner)
+}
+
+pub fn CellSignal.combine2_u64<A: std.Copy + std.Storable, B: std.Copy + std.Storable>(
+    s: CellSignal<A>,
+    other: CellSignal<B>,
+    func: fn(A, B) -> u64,
+) -> CellComputed2<u64, FnCombiner2<A, B, u64>> {
+    CellComputed2.new(s, other, FnCombiner2.new(func))
+}
+
+pub fn CellSignal.combine2_i64<A: std.Copy + std.Storable, B: std.Copy + std.Storable>(
+    s: CellSignal<A>,
+    other: CellSignal<B>,
+    func: fn(A, B) -> i64,
+) -> CellComputed2<i64, FnCombiner2<A, B, i64>> {
+    CellComputed2.new(s, other, FnCombiner2.new(func))
+}
+
+pub fn CellSignal.combine2_bool<A: std.Copy + std.Storable, B: std.Copy + std.Storable>(
+    s: CellSignal<A>,
+    other: CellSignal<B>,
+    func: fn(A, B) -> bool,
+) -> CellComputed2<bool, FnCombiner2<A, B, bool>> {
+    CellComputed2.new(s, other, FnCombiner2.new(func))
+}
