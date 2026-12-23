@@ -69,9 +69,26 @@ priv fn bench_seed_rows(count: u64, version: u64) -> ChangeSet<CacheChange<u64, 
     ChangeSet.new(move changes, version)
 }
 
+priv linear struct BenchAtomicSink {
+    total: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+impl EventSink<u64> for BenchAtomicSink {
+    fn on_event(s: BenchAtomicSink, item: u64) {
+        let _p: u64 = s.total.with { p => p.value.fetch_add(item, .Relaxed) }
+    }
+}
+
+impl LinearSink for BenchAtomicSink {
+    fn close_sink(move s: BenchAtomicSink) {
+        let BenchAtomicSink { total } = s
+        Shared.release(move total)
+    }
+}
+
 pub fn bench_signal_write_read(mut b: std.perf.Bencher) -> u64 {
-    let sig: Signal<u64> = Signal.new(0u64)
-    let ro: ReadSignal<u64> = sig.read_only()
+    let sig: AtomicSignal<u64> = AtomicSignal.new(0u64)
+    let ro: ReadAtomicSignal<u64> = sig.read_only()
     let step: u64 = 1
     let acc: u64 = 0
     while b.step() {
@@ -79,23 +96,23 @@ pub fn bench_signal_write_read(mut b: std.perf.Bencher) -> u64 {
         acc = acc.wrapping_add(ro.get())
         step = step.wrapping_add(1)
     }
-    ReadSignal.close(move ro)
-    Signal.close(move sig)
+    ReadAtomicSignal.close(move ro)
+    AtomicSignal.close(move sig)
     acc
 }
 
 pub fn bench_computed_diamond_epoch(mut b: std.perf.Bencher) -> u64 {
-    let root: Signal<u64> = Signal.new(10u64)
-    let ro_a: ReadSignal<u64> = root.read_only()
-    let ro_b: ReadSignal<u64> = root.read_only()
-    let left: Computed1<u64, u64, BenchAddOne> = Computed1.new(move ro_b, BenchAddOne {})
+    let root: AtomicSignal<u64> = AtomicSignal.new(10u64)
+    let ro_a: ReadAtomicSignal<u64> = root.read_only()
+    let ro_b: ReadAtomicSignal<u64> = root.read_only()
+    let left: AtomicComputed1<u64, u64, BenchAddOne> = AtomicComputed1.new(move ro_b, BenchAddOne {})
     let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
     watches.push_linear(EpochWatch.new(root.epoch_share(), std.u64.MAX))
     let out_epoch: ReactiveEpoch = root.epoch_share()
-    let d_res: Result<Computed2<ReadSignal<u64>, Computed1<u64, u64, BenchAddOne>, u64, u64, u64, BenchSumTwo>, ReactiveError> =
-        try { Computed2.from_diamond_1(move ro_a, move left, move watches, move out_epoch, BenchSumTwo {})? }
+    let d_res: Result<AtomicComputed2<ReadAtomicSignal<u64>, AtomicComputed1<u64, u64, BenchAddOne>, u64, u64, u64, BenchSumTwo>, ReactiveError> =
+        try { AtomicComputed2.from_diamond_1(move ro_a, move left, move watches, move out_epoch, BenchSumTwo {})? }
     let .Ok(diamond) = d_res else {
-        Signal.close(move root)
+        AtomicSignal.close(move root)
         return 0
     }
     let acc: u64 = 0
@@ -104,49 +121,50 @@ pub fn bench_computed_diamond_epoch(mut b: std.perf.Bencher) -> u64 {
         let v: u64 = diamond.get() ?? 0
         acc = acc.wrapping_add(v)
     }
-    Computed2.close_diamond_1(move diamond)
-    Signal.close(move root)
+    AtomicComputed2.close_diamond_1(move diamond)
+    AtomicSignal.close(move root)
     acc
 }
 
 pub fn bench_delivery_single_sub(mut b: std.perf.Bencher) -> u64 {
-    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
-    let m: DeliveryMailbox<u64> = q.subscribe()
-    q.push(0u64)
-    let _w: u64 = m.pop() ?? 0
-    let acc: u64 = 0
+    let q: SyncLinearDelivery<u64, BenchAtomicSink> = SyncLinearDelivery.new<u64, BenchAtomicSink>()
+    let t1: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let _id1: SubscriberId = q.subscribe(BenchAtomicSink { total: t1.share() })
     let step: u64 = 1
     while b.step() {
         q.push(step)
-        acc = acc.wrapping_add(m.pop() ?? 0)
         step = step.wrapping_add(1)
     }
-    DeliveryMailbox.close(move m)
-    DeliveryQueue.close(move q)
+    SyncLinearDelivery.close(move q)
+    let acc: u64 = t1.with { p => p.value.load(.Relaxed) }
+    Shared.release(move t1)
     acc
 }
 
 pub fn bench_delivery_fanout_4(mut b: std.perf.Bencher) -> u64 {
-    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
-    let m1: DeliveryMailbox<u64> = q.subscribe()
-    let m2: DeliveryMailbox<u64> = q.subscribe()
-    let m3: DeliveryMailbox<u64> = q.subscribe()
-    let m4: DeliveryMailbox<u64> = q.subscribe()
-    let acc: u64 = 0
+    let q: SyncLinearDelivery<u64, BenchAtomicSink> = SyncLinearDelivery.new<u64, BenchAtomicSink>()
+    let t1: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let t2: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let t3: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let t4: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let _id1: SubscriberId = q.subscribe(BenchAtomicSink { total: t1.share() })
+    let _id2: SubscriberId = q.subscribe(BenchAtomicSink { total: t2.share() })
+    let _id3: SubscriberId = q.subscribe(BenchAtomicSink { total: t3.share() })
+    let _id4: SubscriberId = q.subscribe(BenchAtomicSink { total: t4.share() })
     let step: u64 = 1
     while b.step() {
         q.push(step)
-        acc = acc.wrapping_add(m1.pop() ?? 0)
-        acc = acc.wrapping_add(m2.pop() ?? 0)
-        acc = acc.wrapping_add(m3.pop() ?? 0)
-        acc = acc.wrapping_add(m4.pop() ?? 0)
         step = step.wrapping_add(1)
     }
-    DeliveryMailbox.close(move m4)
-    DeliveryMailbox.close(move m3)
-    DeliveryMailbox.close(move m2)
-    DeliveryMailbox.close(move m1)
-    DeliveryQueue.close(move q)
+    SyncLinearDelivery.close(move q)
+    let acc: u64 = t1.with({ p => p.value.load(.Relaxed) })
+        .wrapping_add(t2.with({ p => p.value.load(.Relaxed) }))
+        .wrapping_add(t3.with({ p => p.value.load(.Relaxed) }))
+        .wrapping_add(t4.with({ p => p.value.load(.Relaxed) }))
+    Shared.release(move t4)
+    Shared.release(move t3)
+    Shared.release(move t2)
+    Shared.release(move t1)
     acc
 }
 

@@ -1,0 +1,390 @@
+namespace breactive
+
+@derive(Copy)
+priv struct NativeDouble {}
+
+impl ComputedMapper<u64, u64> for NativeDouble {
+    fn map_value(s: NativeDouble, item: u64) -> u64 {
+        let _s: NativeDouble = s
+        item * 2
+    }
+}
+
+@derive(Copy)
+priv struct NativeParity {}
+
+impl ComputedMapper<u64, u64> for NativeParity {
+    fn map_value(s: NativeParity, item: u64) -> u64 {
+        let _s: NativeParity = s
+        item % 2
+    }
+}
+
+@derive(Copy)
+priv struct NativeSum2 {}
+
+impl Combiner2<u64, u64, u64> for NativeSum2 {
+    fn combine(s: NativeSum2, a: u64, b: u64) -> u64 {
+        let _s: NativeSum2 = s
+        a + b
+    }
+}
+
+priv struct CellAccSink {
+    total: std.cell.Cell<u64>
+    count: std.cell.Cell<u64>
+}
+
+impl EventSink<u64> for CellAccSink {
+    fn on_event(s: CellAccSink, item: u64) {
+        s.total.set(s.total.get().wrapping_add(item))
+        s.count.set(s.count.get().wrapping_add(1))
+    }
+}
+
+priv linear struct TestAtomicAccSink {
+    total: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+impl EventSink<u64> for TestAtomicAccSink {
+    fn on_event(s: TestAtomicAccSink, item: u64) {
+        let _prev: u64 = s.total.with { p => p.value.fetch_add(item, .AcqRel) }
+    }
+}
+
+impl LinearSink for TestAtomicAccSink {
+    fn close_sink(move s: TestAtomicAccSink) {
+        let TestAtomicAccSink { total } = s
+        Shared.release(move total)
+    }
+}
+
+@derive(Copy)
+priv struct NoopPortableSink {}
+
+impl EventSink<u64> for NoopPortableSink {
+    fn on_event(s: NoopPortableSink, item: u64) {
+        let _s: NoopPortableSink = s
+        let _i: u64 = item
+    }
+}
+
+test "blood native: AtomicSignal supports u64, i64, bool, f64, equality suppression, and streams" {
+    let s: AtomicSignal<u64> = AtomicSignal.new(10u64)
+    let ro: ReadAtomicSignal<u64> = s.read_only()
+    let cs: SignalChangeStream<u64> = s.changes()
+    let vs: SignalValueStream<u64> = ro.values()
+    assert_eq_u64(ro.get(), 10)
+    assert_eq_u64(ro.version(), 0)
+    assert s.set(10u64).is_none()
+    assert_eq_u64(s.version(), 0)
+    assert !cs.has_pending()
+
+    let ch1: Option<SignalChange<u64>> = s.set(25u64)
+    assert ch1 is .Some(c1) && c1.previous == 10 && c1.current == 25 && c1.version == 1
+    let ch2: Option<SignalChange<u64>> = s.set_single_writer(25u64)
+    assert ch2.is_none()
+    let ch3: Option<SignalChange<u64>> = s.set_single_writer(40u64)
+    assert ch3 is .Some(c3) && c3.previous == 25 && c3.current == 40 && c3.version == 2
+    let ch4: SignalChange<u64> = s.replace(40u64)
+    assert_eq_u64(ch4.version, 3)
+
+    let c_items: Vec<SignalChange<u64>> = []
+    let _cn: u64 = cs.drain_into(mut c_items)
+    assert_eq_u64(c_items.len(), 3)
+    assert_eq_u64(c_items[0].current, 25)
+    assert_eq_u64(c_items[1].current, 40)
+    assert_eq_u64(c_items[2].version, 3)
+
+    let v_items: Vec<u64> = []
+    let _vn: u64 = vs.drain_into(mut v_items)
+    assert_eq_u64(v_items.len(), 4)
+    assert_eq_u64(v_items[0], 10)
+    assert_eq_u64(v_items[1], 25)
+    assert_eq_u64(v_items[2], 40)
+    assert_eq_u64(v_items[3], 40)
+
+    SignalValueStream.close(move vs)
+    SignalChangeStream.close(move cs)
+    ReadAtomicSignal.close(move ro)
+    AtomicSignal.close(move s)
+
+    let sf: AtomicSignal<f64> = AtomicSignal.new(1.5f64)
+    assert sf.set(1.5f64).is_none()
+    assert sf.set(2.25f64).is_some()
+    assert sf.get() == 2.25f64
+    AtomicSignal.close(move sf)
+
+    let sb: AtomicSignal<bool> = AtomicSignal.new(false)
+    assert !sb.get()
+    assert sb.set(true).is_some()
+    assert sb.get()
+    AtomicSignal.close(move sb)
+
+    let si: AtomicSignal<i64> = AtomicSignal.new(-7i64)
+    assert si.get() == -7i64
+    assert si.set(-42i64).is_some()
+    assert si.get() == -42i64
+    AtomicSignal.close(move si)
+}
+
+priv fn atomic_signal_worker(ch: std.sync.Channel<AtomicSignal<u64>>, base: u64) {
+    if ch.try_recv() is .Ok(sig) {
+        for i in 0..64u64 {
+            let _ch: Option<SignalChange<u64>> = sig.set(base + i)
+        }
+        AtomicSignal.close(move sig)
+    }
+}
+
+test "blood native: AtomicSignal multi-thread PoolTasks writers advance versions monotonically" {
+    provide { std.tasks.PoolTasks } {
+        let sig: AtomicSignal<u64> = AtomicSignal.new(0u64)
+        let ch: std.sync.Channel<AtomicSignal<u64>> = std.sync.Channel.new<AtomicSignal<u64>>(4)
+        match ch.try_send(sig.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => AtomicSignal.close(move item)
+            .Err(.Closed { item }) => AtomicSignal.close(move item)
+        }
+        match ch.try_send(sig.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => AtomicSignal.close(move item)
+            .Err(.Closed { item }) => AtomicSignal.close(move item)
+        }
+        scope {
+            let t1 = fork { atomic_signal_worker(ch, 1000u64) }
+            let t2 = fork { atomic_signal_worker(ch, 2000u64) }
+            t1.join_ok()
+            t2.join_ok()
+        }
+        std.sync.Channel.close_drain(move ch) { move s => AtomicSignal.close(move s) }
+        assert sig.version() == 128
+        AtomicSignal.close(move sig)
+    }
+}
+
+test "blood native: AtomicComputed1 distinct and AtomicComputed2 glitch-free diamond" {
+    let root: AtomicSignal<u64> = AtomicSignal.new(4u64)
+    let ro_a: ReadAtomicSignal<u64> = root.read_only()
+    let ro_b: ReadAtomicSignal<u64> = root.read_only()
+    let ro_p: ReadAtomicSignal<u64> = root.read_only()
+    let parity: AtomicComputed1<u64, u64, NativeParity> = AtomicComputed1.new_distinct(move ro_p, NativeParity {})
+    let doubled: AtomicComputed1<u64, u64, NativeDouble> = AtomicComputed1.new(move ro_b, NativeDouble {})
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    watches.push_linear(EpochWatch.new(root.epoch_share(), std.u64.MAX))
+    let out_epoch: ReactiveEpoch = root.epoch_share()
+    let diamond: AtomicComputed2<ReadAtomicSignal<u64>, AtomicComputed1<u64, u64, NativeDouble>, u64, u64, u64, NativeSum2> =
+        AtomicComputed2.from_diamond_1(move ro_a, move doubled, move watches, move out_epoch, NativeSum2 {}) catch {
+            ReactiveError.Cycle => {
+                assert false
+                AtomicComputed1.close(move parity)
+                AtomicSignal.close(move root)
+                return
+            }
+            _ => {
+                assert false
+                AtomicComputed1.close(move parity)
+                AtomicSignal.close(move root)
+                return
+            }
+        }
+    let d_changes: SignalChangeStream<u64> = diamond.changes()
+    let p_changes: SignalChangeStream<u64> = parity.changes()
+
+    assert_eq_u64(diamond.get() ?? 0, 12)
+    assert diamond.is_verified_fresh()
+    assert_eq_u64(parity.get() ?? 9, 0)
+
+    let _w1: Option<SignalChange<u64>> = root.set(6u64)
+    assert !diamond.is_verified_fresh()
+    assert_eq_u64(diamond.get() ?? 0, 18)
+    assert diamond.is_verified_fresh()
+    assert_eq_u64(parity.get() ?? 9, 0)
+    assert !p_changes.has_pending()
+
+    let _w2: Option<SignalChange<u64>> = root.set(7u64)
+    assert_eq_u64(diamond.get() ?? 0, 21)
+    assert_eq_u64(parity.get() ?? 9, 1)
+    assert p_changes.has_pending()
+
+    let dc: Vec<SignalChange<u64>> = []
+    let _dn: u64 = d_changes.drain_into(mut dc)
+    assert_eq_u64(dc.len(), 2)
+    assert_eq_u64(dc[0].current, 18)
+    assert_eq_u64(dc[1].current, 21)
+
+    SignalChangeStream.close(move p_changes)
+    SignalChangeStream.close(move d_changes)
+    AtomicComputed2.close_diamond_1(move diamond)
+    AtomicComputed1.close(move parity)
+    AtomicSignal.close(move root)
+}
+
+test "blood native: CellSignal, CellEpoch, CellComputed1, and CellComputed2 diamond" {
+    let ep: CellEpoch = CellEpoch.new()
+    let root: CellSignal<u64> = CellSignal.new(5u64)
+    let doubled: CellComputed1<u64, NativeDouble> = CellComputed1.new(root, NativeDouble {})
+    let parity: CellComputed1<u64, NativeParity> = CellComputed1.new_distinct(root, NativeParity {})
+    let diamond: CellComputed2<u64, NativeSum2> = CellComputed2.new_diamond(root, doubled, root, NativeSum2 {})
+
+    assert_eq_u64(diamond.get_diamond(root, doubled, root), 15)
+    assert_eq_u64(parity.get(root), 1)
+    assert root.set_in(ep, 5u64).is_none()
+    assert_eq_u64(ep.load(), 0)
+
+    assert root.set_in(ep, 7u64).is_some()
+    assert_eq_u64(ep.load(), 1)
+    assert_eq_u64(diamond.get_diamond(root, doubled, root), 21)
+    assert_eq_u64(parity.get(root), 1)
+    assert_eq_u64(parity.version(), 0)
+
+    let _r: SignalChange<u64> = root.replace(8u64)
+    assert_eq_u64(diamond.get_diamond(root, doubled, root), 24)
+    assert_eq_u64(parity.get(root), 0)
+    assert_eq_u64(parity.version(), 1)
+}
+
+priv fn sync_delivery_worker(ch: std.sync.Channel<SyncLinearDelivery<u64, TestAtomicAccSink>>) {
+    if ch.try_recv() is .Ok(bus) {
+        for i in 1..=50u64 {
+            bus.push(i)
+        }
+        SyncLinearDelivery.close(move bus)
+    }
+}
+
+test "blood native: SyncDelivery, SyncLinearDelivery, LocalDelivery, and LocalDeliveryQueue" {
+    // SyncDelivery (non-linear Copy/Portable sink)
+    let plain_bus: SyncDelivery<u64, NoopPortableSink> = SyncDelivery.new<u64, NoopPortableSink>()
+    let pid: SubscriberId = plain_bus.subscribe(NoopPortableSink {})
+    assert plain_bus.has_subscribers()
+    assert_eq_u64(plain_bus.subscriber_count(), 1)
+    plain_bus.push(42u64)
+    assert plain_bus.unsubscribe(pid)
+    assert !plain_bus.has_subscribers()
+    SyncDelivery.close(move plain_bus)
+
+    // SyncLinearDelivery (thread-safe 4-sub fanout + PoolTasks concurrency)
+    provide { std.tasks.PoolTasks } {
+        let bus: SyncLinearDelivery<u64, TestAtomicAccSink> = SyncLinearDelivery.new<u64, TestAtomicAccSink>()
+        let t1: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+        let t2: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+        let id1: SubscriberId = bus.subscribe(TestAtomicAccSink { total: t1.share() })
+        let _id2: SubscriberId = bus.subscribe(TestAtomicAccSink { total: t2.share() })
+        let ch: std.sync.Channel<SyncLinearDelivery<u64, TestAtomicAccSink>> = std.sync.Channel.new<SyncLinearDelivery<u64, TestAtomicAccSink>>(2)
+        match ch.try_send(bus.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => SyncLinearDelivery.close(move item)
+            .Err(.Closed { item }) => SyncLinearDelivery.close(move item)
+        }
+        match ch.try_send(bus.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => SyncLinearDelivery.close(move item)
+            .Err(.Closed { item }) => SyncLinearDelivery.close(move item)
+        }
+        scope {
+            let w1 = fork { sync_delivery_worker(ch) }
+            let w2 = fork { sync_delivery_worker(ch) }
+            w1.join_ok()
+            w2.join_ok()
+        }
+        std.sync.Channel.close_drain(move ch) { move b =>
+            SyncLinearDelivery.close(move b)
+        }
+        // Sum(1..=50) * 2 workers = 1275 * 2 = 2550 per subscriber
+        assert_eq_u64(t1.with { p => p.value.load(.Acquire) }, 2550)
+        assert_eq_u64(t2.with { p => p.value.load(.Acquire) }, 2550)
+        assert bus.unsubscribe(id1)
+        bus.push(100u64)
+        assert_eq_u64(t1.with { p => p.value.load(.Acquire) }, 2550)
+        assert_eq_u64(t2.with { p => p.value.load(.Acquire) }, 2650)
+        SyncLinearDelivery.close(move bus)
+        Shared.release(move t2)
+        Shared.release(move t1)
+    }
+
+    // LocalDelivery (single-thread zero-lock monomorphized fanout)
+    let local: LocalDelivery<u64, CellAccSink> = LocalDelivery.new<u64, CellAccSink>()
+    let l1: SubscriberId = local.subscribe(CellAccSink { total: std.cell.Cell.new(0u64), count: std.cell.Cell.new(0u64) })
+    let _l2: SubscriberId = local.subscribe(CellAccSink { total: std.cell.Cell.new(0u64), count: std.cell.Cell.new(0u64) })
+    assert_eq_u64(local.subscriber_count(), 2)
+    local.push(10u64)
+    assert local.unsubscribe(l1)
+    assert_eq_u64(local.subscriber_count(), 1)
+    local.push(20u64)
+
+    // LocalDeliveryQueue (single-thread FIFO multi-sub VecDeque)
+    let lq: LocalDeliveryQueue<u64> = LocalDeliveryQueue.new<u64>()
+    let q1: SubscriberId = lq.subscribe()
+    let q2: SubscriberId = lq.subscribe()
+    lq.push(1u64)
+    lq.push(2u64)
+    assert_eq_u64(lq.pending_count(), 4)
+    assert_eq_u64(lq.sub_pending_count(q1), 2)
+    assert_eq_u64(lq.pop(q1) ?? 0, 1)
+    let drained: Vec<u64> = []
+    assert_eq_u64(lq.drain_into(q2, mut drained), 2)
+    assert_eq_u64(drained[0], 1)
+    assert_eq_u64(drained[1], 2)
+    assert lq.unsubscribe(q1)
+    assert_eq_u64(lq.pending_count(), 0)
+    assert !lq.has_pending()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_atomic_signal_and_computed_step(
+    sig: AtomicSignal<u64>,
+    ro: ReadAtomicSignal<u64>,
+    diamond: AtomicComputed2<ReadAtomicSignal<u64>, AtomicComputed1<u64, u64, NativeDouble>, u64, u64, u64, NativeSum2>,
+) -> u64 {
+    let acc: u64 = 0
+    for i in 1..=16u64 {
+        let _ch: Option<SignalChange<u64>> = sig.set(i)
+        acc = acc.wrapping_add(ro.get())
+        acc = acc.wrapping_add(diamond.get() ?? 0)
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_sync_delivery_step(bus: SyncLinearDelivery<u64, TestAtomicAccSink>) {
+    for i in 1..=16u64 {
+        bus.push(i)
+    }
+}
+
+test "perf budget: Blood-native AtomicSignal, AtomicComputed, and SyncLinearDelivery allocate 0 bytes" {
+    let sig: AtomicSignal<u64> = AtomicSignal.new(0u64)
+    let ro: ReadAtomicSignal<u64> = sig.read_only()
+    let root: AtomicSignal<u64> = AtomicSignal.new(10u64)
+    let ra: ReadAtomicSignal<u64> = root.read_only()
+    let rb: ReadAtomicSignal<u64> = root.read_only()
+    let left: AtomicComputed1<u64, u64, NativeDouble> = AtomicComputed1.new(move rb, NativeDouble {})
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    watches.push_linear(EpochWatch.new(root.epoch_share(), std.u64.MAX))
+    let out_ep: ReactiveEpoch = root.epoch_share()
+    let d_res: Result<AtomicComputed2<ReadAtomicSignal<u64>, AtomicComputed1<u64, u64, NativeDouble>, u64, u64, u64, NativeSum2>, ReactiveError> =
+        try { AtomicComputed2.from_diamond_1(move ra, move left, move watches, move out_ep, NativeSum2 {})? }
+    let .Ok(diamond) = d_res else {
+        assert false
+        ReadAtomicSignal.close(move ro)
+        AtomicSignal.close(move sig)
+        AtomicSignal.close(move root)
+        return
+    }
+    let _warm: u64 = diamond.get() ?? 0
+    let acc: u64 = budget_atomic_signal_and_computed_step(sig, ro, diamond)
+    assert acc > 0
+    AtomicComputed2.close_diamond_1(move diamond)
+    AtomicSignal.close(move root)
+    ReadAtomicSignal.close(move ro)
+    AtomicSignal.close(move sig)
+
+    let bus: SyncLinearDelivery<u64, TestAtomicAccSink> = SyncLinearDelivery.new<u64, TestAtomicAccSink>()
+    let t1: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let _id: SubscriberId = bus.subscribe(TestAtomicAccSink { total: t1.share() })
+    budget_sync_delivery_step(bus)
+    assert_eq_u64(t1.with { p => p.value.load(.Acquire) }, 136)
+    SyncLinearDelivery.close(move bus)
+    Shared.release(move t1)
+}

@@ -1,0 +1,508 @@
+// Lock-free cross-thread AtomicSignal<T> and ReadAtomicSignal<T> backed by Atomic<u64> via AtomicScalar.
+namespace breactive
+
+priv const ATOMIC_FLAG_FEEDS_COMPUTED: u64 = 1u64
+priv const ATOMIC_FLAG_HAS_SUBS: u64 = 2u64
+
+/// Bit-level encoding trait allowing any 64-bit scalar or Copy handle to live in a lock-free AtomicSignal<T>.
+pub trait AtomicScalar {
+    fn to_atomic_bits(s: Self) -> u64
+    fn from_atomic_bits(bits: u64) -> Self
+}
+
+impl AtomicScalar for u64 {
+    fn to_atomic_bits(s: u64) -> u64 { s }
+    fn from_atomic_bits(bits: u64) -> u64 { bits }
+}
+
+impl AtomicScalar for i64 {
+    fn to_atomic_bits(s: i64) -> u64 { s.to_u64() }
+    fn from_atomic_bits(bits: u64) -> i64 { bits.to_i64() }
+}
+
+impl AtomicScalar for u32 {
+    fn to_atomic_bits(s: u32) -> u64 { s.to_u64() }
+    fn from_atomic_bits(bits: u64) -> u32 { bits.to_u32() }
+}
+
+impl AtomicScalar for i32 {
+    fn to_atomic_bits(s: i32) -> u64 { s.to_i64().to_u64() }
+    fn from_atomic_bits(bits: u64) -> i32 { bits.to_i32() }
+}
+
+impl AtomicScalar for u16 {
+    fn to_atomic_bits(s: u16) -> u64 { s.to_u64() }
+    fn from_atomic_bits(bits: u64) -> u16 { bits.to_u16() }
+}
+
+impl AtomicScalar for i16 {
+    fn to_atomic_bits(s: i16) -> u64 { s.to_i64().to_u64() }
+    fn from_atomic_bits(bits: u64) -> i16 { bits.to_i16() }
+}
+
+impl AtomicScalar for u8 {
+    fn to_atomic_bits(s: u8) -> u64 { s.to_u64() }
+    fn from_atomic_bits(bits: u64) -> u8 { bits.to_u8() }
+}
+
+impl AtomicScalar for i8 {
+    fn to_atomic_bits(s: i8) -> u64 { s.to_i64().to_u64() }
+    fn from_atomic_bits(bits: u64) -> i8 { bits.to_i8() }
+}
+
+impl AtomicScalar for bool {
+    fn to_atomic_bits(s: bool) -> u64 { if s { 1u64 } else { 0u64 } }
+    fn from_atomic_bits(bits: u64) -> bool { bits != 0u64 }
+}
+
+impl AtomicScalar for f64 {
+    fn to_atomic_bits(s: f64) -> u64 { s.to_bits() }
+    fn from_atomic_bits(bits: u64) -> f64 { std.f64.from_bits(bits) }
+}
+
+impl AtomicScalar for f32 {
+    fn to_atomic_bits(s: f32) -> u64 { s.to_bits().to_u64() }
+    fn from_atomic_bits(bits: u64) -> f32 { std.f32.from_bits(bits.to_u32()) }
+}
+
+priv struct AtomicSignalInner {
+    value: Atomic<u64>
+    version: Atomic<u64>
+    flags: Atomic<u64>
+}
+
+/// Lock-free, thread-safe linear handle to an observable atomic scalar value (`u64`, `i64`, `u32`, `i32`,
+/// `u16`, `i16`, `u8`, `i8`, `bool`, `f64`, `f32`, or any user `AtomicScalar`).
+/// Zero Mutex and zero staging Channel on get()/set()/replace().
+pub linear struct AtomicSignal<T> {
+    priv inner: Shared<std.sync.CachePadded<AtomicSignalInner>>
+    priv changes: DeliveryQueue<SignalChange<T>>
+    priv epoch: ReactiveEpoch
+    priv owner_computed_id: u64
+}
+
+/// Lock-free, thread-safe read-only linear handle to an AtomicSignal's state.
+pub linear struct ReadAtomicSignal<T> {
+    priv inner: Shared<std.sync.CachePadded<AtomicSignalInner>>
+    priv changes: DeliveryQueue<SignalChange<T>>
+    priv epoch: ReactiveEpoch
+    priv owner_computed_id: u64
+}
+
+priv fn make_atomic_signal<T: AtomicScalar + std.Copy + std.Portable>(
+    move epoch: ReactiveEpoch,
+    value: T,
+    computed_id: u64,
+) -> AtomicSignal<T> {
+    let bits: u64 = AtomicScalar.to_atomic_bits(value)
+    AtomicSignal {
+        inner: Shared.new(std.sync.CachePadded.new(AtomicSignalInner {
+            value: Atomic.new(bits),
+            version: Atomic.new(0u64),
+            flags: Atomic.new(0u64),
+        })),
+        changes: DeliveryQueue.new<SignalChange<T>>(),
+        epoch: move epoch,
+        owner_computed_id: computed_id,
+    }
+}
+
+/// Creates an AtomicSignal holding value at version 0 with its own ReactiveEpoch.
+pub fn AtomicSignal.new<T: AtomicScalar + std.Copy + std.Portable>(value: T) -> AtomicSignal<T> {
+    AtomicSignal.new_in(ReactiveEpoch.new(), value)
+}
+
+/// Creates an AtomicSignal sharing an explicit ReactiveEpoch for O(1) Computed epoch checks.
+pub fn AtomicSignal.new_in<T: AtomicScalar + std.Copy + std.Portable>(
+    move epoch: ReactiveEpoch,
+    value: T,
+) -> AtomicSignal<T> {
+    make_atomic_signal(move epoch, value, 0)
+}
+
+pub fn AtomicSignal.new_for_computed<T: AtomicScalar + std.Copy + std.Portable>(
+    move epoch: ReactiveEpoch,
+    value: T,
+    computed_id: u64,
+) -> AtomicSignal<T> {
+    make_atomic_signal(move epoch, value, computed_id)
+}
+
+pub fn AtomicSignal.share<T: std.Portable>(s: AtomicSignal<T>) -> AtomicSignal<T> {
+    AtomicSignal {
+        inner: s.inner.share(),
+        changes: s.changes.share(),
+        epoch: s.epoch.share(),
+        owner_computed_id: s.owner_computed_id,
+    }
+}
+
+pub fn AtomicSignal.read_only<T: std.Portable>(s: AtomicSignal<T>) -> ReadAtomicSignal<T> {
+    ReadAtomicSignal {
+        inner: s.inner.share(),
+        changes: s.changes.share(),
+        epoch: s.epoch.share(),
+        owner_computed_id: s.owner_computed_id,
+    }
+}
+
+pub fn AtomicSignal.close<T: std.Portable>(move s: AtomicSignal<T>) {
+    let AtomicSignal { inner, changes, epoch, owner_computed_id: _oid } = s
+    Shared.release(move inner)
+    DeliveryQueue.close(move changes)
+    ReactiveEpoch.close(move epoch)
+}
+
+pub fn AtomicSignal.epoch_share<T: std.Portable>(s: AtomicSignal<T>) -> ReactiveEpoch {
+    s.epoch.share()
+}
+
+pub fn AtomicSignal.epoch_id<T: std.Portable>(s: AtomicSignal<T>) -> u64 {
+    s.epoch.id()
+}
+
+pub fn AtomicSignal.epoch_load<T: std.Portable>(s: AtomicSignal<T>) -> u64 {
+    s.epoch.load()
+}
+
+pub fn AtomicSignal.owner_computed_id<T: std.Portable>(s: AtomicSignal<T>) -> u64 {
+    s.owner_computed_id
+}
+
+pub fn AtomicSignal.mark_computed_input<T: std.Portable>(s: AtomicSignal<T>) {
+    let _prev: u64 = s.inner.with { p => p.value.flags.fetch_or(ATOMIC_FLAG_FEEDS_COMPUTED, .AcqRel) }
+}
+
+/// Lock-free acquire load of the current value.
+@inline pub fn AtomicSignal.get<T: AtomicScalar + std.Copy + std.Portable>(s: AtomicSignal<T>) -> T {
+    let bits: u64 = s.inner.with { p => p.value.value.load(.Acquire) }
+    AtomicScalar.from_atomic_bits(bits)
+}
+
+/// Lock-free acquire load of the current monotonic version.
+@inline pub fn AtomicSignal.version<T: std.Portable>(s: AtomicSignal<T>) -> u64 {
+    s.inner.with { p => p.value.version.load(.Acquire) }
+}
+
+/// Reads value and version consistently via a lock-free version-value-version check.
+pub fn AtomicSignal.read_versioned_direct<T: AtomicScalar + std.Copy + std.Portable>(
+    s: AtomicSignal<T>,
+) -> VersionedValue<T> {
+    loop {
+        let v1: u64 = s.inner.with { p => p.value.version.load(.Acquire) }
+        let bits: u64 = s.inner.with { p => p.value.value.load(.Acquire) }
+        let v2: u64 = s.inner.with { p => p.value.version.load(.Acquire) }
+        if v1 == v2 {
+            return VersionedValue { version: v1, value: AtomicScalar.from_atomic_bits(bits) }
+        }
+    }
+}
+
+pub fn AtomicSignal.read_versioned_checked_direct<T: AtomicScalar + std.Copy + std.Portable>(
+    s: AtomicSignal<T>,
+    stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if s.owner_computed_id != 0 && !stack.is_empty() && stack.contains(s.owner_computed_id) {
+        fail .Cycle
+    }
+    s.read_versioned_direct()
+}
+
+/// Lock-free multi-writer set: publishes only when value differs from current value.
+/// Returns None (without advancing version or epoch) when equal.
+@inline pub fn AtomicSignal.set<T: AtomicScalar + std.Copy + std.Eq + std.Portable>(
+    s: AtomicSignal<T>,
+    value: T,
+) -> Option<SignalChange<T>> {
+    let next_bits: u64 = AtomicScalar.to_atomic_bits(value)
+    let cur_bits: u64 = s.inner.with { p => p.value.value.load(.Acquire) }
+    let cur_val: T = AtomicScalar.from_atomic_bits(cur_bits)
+    if cur_bits == next_bits || cur_val == value {
+        return .None
+    }
+    let (old_bits, ver, flags) = s.inner.with { p =>
+        let o: u64 = p.value.value.swap(next_bits, .AcqRel)
+        if o == next_bits {
+            (o, 0u64, 0u64)
+        } else {
+            let nv: u64 = p.value.version.fetch_add(1, .AcqRel).wrapping_add(1)
+            let vv: u64 = if nv == 0 { 1 } else { nv }
+            (o, vv, p.value.flags.load(.Acquire))
+        }
+    }
+    if ver == 0 {
+        return .None
+    }
+    if (flags & ATOMIC_FLAG_FEEDS_COMPUTED) != 0 {
+        let _pe: u64 = s.epoch.advance()
+    }
+    let ch: SignalChange<T> = SignalChange {
+        previous: AtomicScalar.from_atomic_bits(old_bits),
+        current: value,
+        version: ver,
+    }
+    if (flags & ATOMIC_FLAG_HAS_SUBS) != 0 && s.changes.has_subscribers() {
+        s.changes.push(ch.clone())
+    }
+    .Some(ch)
+}
+
+/// Lock-free single-writer fast path: uses Acquire/Release loads & stores without RMW instructions.
+/// Call only when external ownership guarantees a single concurrent writer (readers remain lock-free).
+@inline pub fn AtomicSignal.set_single_writer<T: AtomicScalar + std.Copy + std.Eq + std.Portable>(
+    s: AtomicSignal<T>,
+    value: T,
+) -> Option<SignalChange<T>> {
+    let next_bits: u64 = AtomicScalar.to_atomic_bits(value)
+    let prev_bits: u64 = s.inner.with { p => p.value.value.load(.Relaxed) }
+    let prev_val: T = AtomicScalar.from_atomic_bits(prev_bits)
+    if prev_bits == next_bits || prev_val == value {
+        return .None
+    }
+    let (ver, flags) = s.inner.with { p =>
+        p.value.value.store(next_bits, .Release)
+        let nv: u64 = p.value.version.load(.Relaxed).wrapping_add(1)
+        let vv: u64 = if nv == 0 { 1 } else { nv }
+        p.value.version.store(vv, .Release)
+        (vv, p.value.flags.load(.Acquire))
+    }
+    if (flags & ATOMIC_FLAG_FEEDS_COMPUTED) != 0 {
+        let _pe: u64 = s.epoch.advance()
+    }
+    let ch: SignalChange<T> = SignalChange {
+        previous: AtomicScalar.from_atomic_bits(prev_bits),
+        current: value,
+        version: ver,
+    }
+    if (flags & ATOMIC_FLAG_HAS_SUBS) != 0 && s.changes.has_subscribers() {
+        s.changes.push(ch.clone())
+    }
+    .Some(ch)
+}
+
+/// Lock-free unconditional store that always advances version and notifies subscribers.
+pub fn AtomicSignal.replace<T: AtomicScalar + std.Copy + std.Portable>(
+    s: AtomicSignal<T>,
+    value: T,
+) -> SignalChange<T> {
+    let next_bits: u64 = AtomicScalar.to_atomic_bits(value)
+    let (old_bits, ver, flags) = s.inner.with { p =>
+        let o: u64 = p.value.value.swap(next_bits, .AcqRel)
+        let nv: u64 = p.value.version.fetch_add(1, .AcqRel).wrapping_add(1)
+        let vv: u64 = if nv == 0 { 1 } else { nv }
+        (o, vv, p.value.flags.load(.Acquire))
+    }
+    if (flags & ATOMIC_FLAG_FEEDS_COMPUTED) != 0 {
+        let _pe: u64 = s.epoch.advance()
+    }
+    let ch: SignalChange<T> = SignalChange {
+        previous: AtomicScalar.from_atomic_bits(old_bits),
+        current: value,
+        version: ver,
+    }
+    if (flags & ATOMIC_FLAG_HAS_SUBS) != 0 && s.changes.has_subscribers() {
+        s.changes.push(ch.clone())
+    }
+    ch
+}
+
+/// Commits value without pushing to subscribers (used by AtomicComputed when coordinating epoch).
+pub fn AtomicSignal.commit_replace_quiet<T: AtomicScalar + std.Copy + std.Portable>(
+    s: AtomicSignal<T>,
+    value: T,
+) -> (SignalChange<T>, bool) {
+    let next_bits: u64 = AtomicScalar.to_atomic_bits(value)
+    let (old_bits, ver, flags) = s.inner.with { p =>
+        let o: u64 = p.value.value.swap(next_bits, .AcqRel)
+        let nv: u64 = p.value.version.fetch_add(1, .AcqRel).wrapping_add(1)
+        let vv: u64 = if nv == 0 { 1 } else { nv }
+        (o, vv, p.value.flags.load(.Acquire))
+    }
+    let adv: bool = if (flags & ATOMIC_FLAG_FEEDS_COMPUTED) != 0 {
+        let _pe: u64 = s.epoch.advance()
+        true
+    } else {
+        false
+    }
+    (SignalChange { previous: AtomicScalar.from_atomic_bits(old_bits), current: value, version: ver }, adv)
+}
+
+/// Commits value if changed without pushing to subscribers (used by AtomicComputed distinct mode).
+pub fn AtomicSignal.commit_set_quiet<T: AtomicScalar + std.Copy + std.Eq + std.Portable>(
+    s: AtomicSignal<T>,
+    value: T,
+) -> (Option<SignalChange<T>>, bool) {
+    let next_bits: u64 = AtomicScalar.to_atomic_bits(value)
+    let cur_bits: u64 = s.inner.with { p => p.value.value.load(.Acquire) }
+    let cur_val: T = AtomicScalar.from_atomic_bits(cur_bits)
+    if cur_bits == next_bits || cur_val == value {
+        return (.None, false)
+    }
+    let (old_bits, ver, flags) = s.inner.with { p =>
+        let o: u64 = p.value.value.swap(next_bits, .AcqRel)
+        if o == next_bits {
+            (o, 0u64, 0u64)
+        } else {
+            let nv: u64 = p.value.version.fetch_add(1, .AcqRel).wrapping_add(1)
+            let vv: u64 = if nv == 0 { 1 } else { nv }
+            (o, vv, p.value.flags.load(.Acquire))
+        }
+    }
+    if ver == 0 {
+        return (.None, false)
+    }
+    let adv: bool = if (flags & ATOMIC_FLAG_FEEDS_COMPUTED) != 0 {
+        let _pe: u64 = s.epoch.advance()
+        true
+    } else {
+        false
+    }
+    (.Some(SignalChange { previous: AtomicScalar.from_atomic_bits(old_bits), current: value, version: ver }), adv)
+}
+
+pub fn AtomicSignal.publish_change<T: std.Copy + std.Portable>(
+    s: AtomicSignal<T>,
+    move change: SignalChange<T>,
+) {
+    if s.changes.has_subscribers() {
+        s.changes.push(move change)
+    }
+}
+
+pub fn AtomicSignal.changes<T: std.Portable>(
+    s: AtomicSignal<T>,
+) -> SignalChangeStream<T> {
+    let _prev: u64 = s.inner.with { p => p.value.flags.fetch_or(ATOMIC_FLAG_HAS_SUBS, .AcqRel) }
+    SignalChangeStream { mailbox: s.changes.subscribe() }
+}
+
+pub fn AtomicSignal.values<T: AtomicScalar + std.Copy + std.Portable>(
+    s: AtomicSignal<T>,
+) -> SignalValueStream<T> {
+    let _prev: u64 = s.inner.with { p => p.value.flags.fetch_or(ATOMIC_FLAG_HAS_SUBS, .AcqRel) }
+    let mailbox: DeliveryMailbox<SignalChange<T>> = s.changes.subscribe()
+    let snap: VersionedValue<T> = s.read_versioned_direct()
+    SignalValueStream {
+        mailbox: move mailbox,
+        baseline: .Some(snap.value),
+        delivered: snap.version,
+    }
+}
+
+pub fn ReadAtomicSignal.share<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> ReadAtomicSignal<T> {
+    ReadAtomicSignal {
+        inner: s.inner.share(),
+        changes: s.changes.share(),
+        epoch: s.epoch.share(),
+        owner_computed_id: s.owner_computed_id,
+    }
+}
+
+pub fn ReadAtomicSignal.close<T: std.Portable>(
+    move s: ReadAtomicSignal<T>,
+) {
+    let ReadAtomicSignal { inner, changes, epoch, owner_computed_id: _oid } = s
+    Shared.release(move inner)
+    DeliveryQueue.close(move changes)
+    ReactiveEpoch.close(move epoch)
+}
+
+pub fn ReadAtomicSignal.epoch_share<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> ReactiveEpoch {
+    s.epoch.share()
+}
+
+pub fn ReadAtomicSignal.epoch_id<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> u64 {
+    s.epoch.id()
+}
+
+pub fn ReadAtomicSignal.epoch_load<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> u64 {
+    s.epoch.load()
+}
+
+pub fn ReadAtomicSignal.mark_computed_input<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) {
+    let _prev: u64 = s.inner.with { p => p.value.flags.fetch_or(ATOMIC_FLAG_FEEDS_COMPUTED, .AcqRel) }
+}
+
+@inline pub fn ReadAtomicSignal.get<T: AtomicScalar + std.Copy + std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> T {
+    let bits: u64 = s.inner.with { p => p.value.value.load(.Acquire) }
+    AtomicScalar.from_atomic_bits(bits)
+}
+
+@inline pub fn ReadAtomicSignal.version<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> u64 {
+    s.inner.with { p => p.value.version.load(.Acquire) }
+}
+
+pub fn ReadAtomicSignal.read_versioned_value<T: AtomicScalar + std.Copy + std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> VersionedValue<T> {
+    loop {
+        let v1: u64 = s.inner.with { p => p.value.version.load(.Acquire) }
+        let bits: u64 = s.inner.with { p => p.value.value.load(.Acquire) }
+        let v2: u64 = s.inner.with { p => p.value.version.load(.Acquire) }
+        if v1 == v2 {
+            return VersionedValue { version: v1, value: AtomicScalar.from_atomic_bits(bits) }
+        }
+    }
+}
+
+pub fn ReadAtomicSignal.read_versioned_checked<T: AtomicScalar + std.Copy + std.Portable>(
+    s: ReadAtomicSignal<T>,
+    stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if s.owner_computed_id != 0 && !stack.is_empty() && stack.contains(s.owner_computed_id) {
+        fail .Cycle
+    }
+    s.read_versioned_value()
+}
+
+pub fn ReadAtomicSignal.changes<T: std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> SignalChangeStream<T> {
+    let _prev: u64 = s.inner.with { p => p.value.flags.fetch_or(ATOMIC_FLAG_HAS_SUBS, .AcqRel) }
+    SignalChangeStream { mailbox: s.changes.subscribe() }
+}
+
+pub fn ReadAtomicSignal.values<T: AtomicScalar + std.Copy + std.Portable>(
+    s: ReadAtomicSignal<T>,
+) -> SignalValueStream<T> {
+    let _prev: u64 = s.inner.with { p => p.value.flags.fetch_or(ATOMIC_FLAG_HAS_SUBS, .AcqRel) }
+    let mailbox: DeliveryMailbox<SignalChange<T>> = s.changes.subscribe()
+    let snap: VersionedValue<T> = s.read_versioned_value()
+    SignalValueStream {
+        mailbox: move mailbox,
+        baseline: .Some(snap.value),
+        delivered: snap.version,
+    }
+}
+
+impl<T: AtomicScalar + std.Copy + std.Portable> Readable<T> for AtomicSignal<T> {
+    fn read_versioned(s: AtomicSignal<T>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_checked_direct(stack)?
+    }
+    fn version(s: AtomicSignal<T>) -> u64 fails { ReactiveError } {
+        s.version()
+    }
+}
+
+impl<T: AtomicScalar + std.Copy + std.Portable> Readable<T> for ReadAtomicSignal<T> {
+    fn read_versioned(s: ReadAtomicSignal<T>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_checked(stack)?
+    }
+    fn version(s: ReadAtomicSignal<T>) -> u64 fails { ReactiveError } {
+        s.version()
+    }
+}

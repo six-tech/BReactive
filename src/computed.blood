@@ -182,13 +182,31 @@ priv fn snapshot_watches(watches: Vec<EpochWatch>) -> Vec<u64> {
     snap
 }
 
-priv fn watches_fresh(watches: Vec<EpochWatch>) -> bool {
-    for i in 0..watches.len_linear() {
+@inline priv fn watches_fresh(watches: Vec<EpochWatch>) -> bool {
+    let n: u64 = watches.len_linear()
+    if n == 1 {
+        return watches[0].is_fresh()
+    }
+    for i in 0..n {
         if !watches[i].is_fresh() {
             return false
         }
     }
     true
+}
+
+priv fn make_fast_cache<T: std.Clone + std.Portable>(val: T) -> std.sync.Channel<T> {
+    let ch: std.sync.Channel<T> = std.sync.Channel.new<T>(1)
+    let _put: std.Result<(), std.sync.SendError<T>> = ch.try_send(val.clone())
+    move ch
+}
+
+priv fn refresh_fast_cache<T: std.Clone + std.Portable>(
+    fast_ch: std.sync.Channel<T>,
+    val: T,
+) {
+    let _old: std.Result<T, std.sync.TryRecvError> = fast_ch.try_recv()
+    let _put: std.Result<(), std.sync.SendError<T>> = fast_ch.try_send(val.clone())
 }
 
 priv fn record_watches(watches: Vec<EpochWatch>, snap: [u64]) {
@@ -239,6 +257,7 @@ priv fn eval_stack_leave(mut stack: Vec<u64>, computed_id: u64) {
 pub linear struct Computed1<S1, T, F> {
     priv id: u64
     priv output: Signal<T>
+    priv fast_ch: std.sync.Channel<T>
     priv core: Shared<Mutex<ComputedCoreState>>
     priv watches: Vec<EpochWatch>
     priv source: ReadSignal<S1>
@@ -258,11 +277,13 @@ pub fn Computed1.new<S1: std.Clone + std.Portable + std.Storable, T: std.Clone +
     let snap: Vec<u64> = snapshot_watches(watches)
     let first: VersionedValue<S1> = source.read_versioned_value()
     let initial: T = ComputedMapper.map_value(mapper, first.value)
+    let fast_ch: std.sync.Channel<T> = make_fast_cache(initial)
     let output: Signal<T> = Signal.new_for_computed(source.epoch_share(), move initial, id)
     record_watches(watches, snap)
     Computed1 {
         id,
         output: move output,
+        fast_ch: move fast_ch,
         core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.one(first.version) }),
         watches: move watches,
         source: move source,
@@ -351,15 +372,15 @@ priv fn read_output_value<T: std.Clone + std.Portable + std.Storable>(
 }
 
 pub fn Computed1.close<S1: std.Portable, T: std.Portable, F>(move c: Computed1<S1, T, F>) {
-    let Computed1 { id: _id, output, core, watches, source, mapper: _m, distinct: _d } = c
+    let Computed1 { id: _id, output, fast_ch, core, watches, source, mapper: _m, distinct: _d } = c
+    std.sync.Channel.release(move fast_ch)
     Signal.close(move output)
     Shared.release_mutex(move core)
     close_watches(move watches)
     ReadSignal.close(move source)
 }
 
-/// Refreshes the computed value if stale (O(1) fast path when verified epochs match) and returns it.
-pub fn Computed1.get<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+priv fn computed1_get_slow<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
     c: Computed1<S1, T, F>,
 ) -> T fails { ReactiveError } {
     if watches_fresh(c.watches) {
@@ -370,13 +391,43 @@ pub fn Computed1.get<S1: std.Clone + std.Portable + std.Storable, T: std.Clone +
     vv.value
 }
 
+priv fn computed1_get_any_slow<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_value(c.output).value
+    }
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_any(mut stack)?
+    vv.value
+}
+
+/// Refreshes the computed value if stale (O(1) fast path when verified epochs match) and returns it.
+@inline pub fn Computed1.get<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        if c.fast_ch.try_recv() is .Ok(v) {
+            let out: T = v.clone()
+            let _put: std.Result<(), std.sync.SendError<T>> = c.fast_ch.try_send(move v)
+            return move out
+        }
+    }
+    computed1_get_slow(c)?
+}
+
 /// Refreshes Computed1 without requiring T: Eq (always publishes when input version advances).
 pub fn Computed1.get_any<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
     c: Computed1<S1, T, F>,
 ) -> T fails { ReactiveError } {
-    let stack: Vec<u64> = []
-    let vv: VersionedValue<T> = c.read_versioned_any(mut stack)?
-    vv.value
+    if watches_fresh(c.watches) {
+        if c.fast_ch.try_recv() is .Ok(v) {
+            let out: T = v.clone()
+            let _put: std.Result<(), std.sync.SendError<T>> = c.fast_ch.try_send(move v)
+            return move out
+        }
+    }
+    computed1_get_any_slow(c)?
 }
 
 pub fn Computed1.read_versioned_any<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
@@ -411,6 +462,7 @@ pub fn Computed1.read_versioned_any<S1: std.Clone + std.Portable + std.Storable,
                 move next_val,
             )
             if committed is .Some(ch) {
+                refresh_fast_cache(c.fast_ch, ch.current)
                 c.output.publish_change(move ch)
             }
             break read_output_value(c.output)
@@ -452,6 +504,7 @@ pub fn Computed1.read_versioned_with_stack<S1: std.Clone + std.Portable + std.St
                 commit_computed_replace(c.core, cand, c.output, c.watches, epoch_snap, move next_val)
             }
             if committed is .Some(ch) {
+                refresh_fast_cache(c.fast_ch, ch.current)
                 c.output.publish_change(move ch)
             }
             break read_output_value(c.output)
@@ -486,6 +539,7 @@ impl<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + 
 pub linear struct Computed2<SrcA, SrcB, A, B, T, F> {
     priv id: u64
     priv output: Signal<T>
+    priv fast_ch: std.sync.Channel<T>
     priv core: Shared<Mutex<ComputedCoreState>>
     priv watches: Vec<EpochWatch>
     priv first: SrcA
@@ -510,11 +564,13 @@ pub fn Computed2.from_signals<A: std.Clone + std.Portable + std.Storable, B: std
     let va: VersionedValue<A> = first.read_versioned_value()
     let vb: VersionedValue<B> = second.read_versioned_value()
     let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let fast_ch: std.sync.Channel<T> = make_fast_cache(initial)
     let output: Signal<T> = Signal.new_for_computed(first.epoch_share(), move initial, id)
     record_watches(watches, snap)
     Computed2 {
         id,
         output: move output,
+        fast_ch: move fast_ch,
         core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
         watches: move watches,
         first: move first,
@@ -610,11 +666,13 @@ pub fn Computed2.from_diamond_1<S1: std.Clone + std.Portable + std.Storable, A: 
         }
     }
     let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let fast_ch: std.sync.Channel<T> = make_fast_cache(initial)
     let output: Signal<T> = Signal.new_for_computed(move output_epoch, move initial, id)
     record_watches(watches, snap)
     Computed2 {
         id,
         output: move output,
+        fast_ch: move fast_ch,
         core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
         watches: move watches,
         first: move first,
@@ -637,11 +695,13 @@ pub fn Computed2.from_readable_init<SrcA: ?Discard + Readable<A>, SrcB: ?Discard
     let id: u64 = std.sync.next_unique_id()
     let snap: Vec<u64> = snapshot_watches(watches)
     let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let fast_ch: std.sync.Channel<T> = make_fast_cache(initial)
     let output: Signal<T> = Signal.new_for_computed(move output_epoch, move initial, id)
     record_watches(watches, snap)
     Computed2 {
         id,
         output: move output,
+        fast_ch: move fast_ch,
         core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
         watches: move watches,
         first: move first,
@@ -696,7 +756,7 @@ pub fn Computed2.values<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard
     c.output.values()
 }
 
-pub fn Computed2.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
+priv fn computed2_get_slow<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
     c: Computed2<SrcA, SrcB, A, B, T, F>,
 ) -> T fails { ReactiveError } {
     if watches_fresh(c.watches) {
@@ -705,6 +765,19 @@ pub fn Computed2.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>,
     let stack: Vec<u64> = []
     let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
     vv.value
+}
+
+@inline pub fn Computed2.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
+    c: Computed2<SrcA, SrcB, A, B, T, F>,
+) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        if c.fast_ch.try_recv() is .Ok(v) {
+            let out: T = v.clone()
+            let _put: std.Result<(), std.sync.SendError<T>> = c.fast_ch.try_send(move v)
+            return move out
+        }
+    }
+    computed2_get_slow(c)?
 }
 
 pub fn Computed2.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
@@ -741,6 +814,7 @@ pub fn Computed2.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?
                 move next_val,
             )
             if committed is .Some(ch) {
+                refresh_fast_cache(c.fast_ch, ch.current)
                 c.output.publish_change(move ch)
             }
             break read_output_value(c.output)
@@ -756,7 +830,8 @@ pub fn Computed2.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?
 pub fn Computed2.close_diamond_1<S1: std.Portable, A: std.Portable, B: std.Portable, T: std.Portable, F1, F2>(
     move c: Computed2<ReadSignal<A>, Computed1<S1, B, F1>, A, B, T, F2>,
 ) {
-    let Computed2 { id: _id, output, core, watches, first, second, combiner: _cb, distinct: _d } = c
+    let Computed2 { id: _id, output, fast_ch, core, watches, first, second, combiner: _cb, distinct: _d } = c
+    std.sync.Channel.release(move fast_ch)
     Signal.close(move output)
     Shared.release_mutex(move core)
     close_watches(move watches)
@@ -767,7 +842,8 @@ pub fn Computed2.close_diamond_1<S1: std.Portable, A: std.Portable, B: std.Porta
 pub fn Computed2.close_signals<A: std.Portable, B: std.Portable, T: std.Portable, F>(
     move c: Computed2<ReadSignal<A>, ReadSignal<B>, A, B, T, F>,
 ) {
-    let Computed2 { id: _id, output, core, watches, first, second, combiner: _cb, distinct: _d } = c
+    let Computed2 { id: _id, output, fast_ch, core, watches, first, second, combiner: _cb, distinct: _d } = c
+    std.sync.Channel.release(move fast_ch)
     Signal.close(move output)
     Shared.release_mutex(move core)
     close_watches(move watches)
@@ -790,6 +866,7 @@ impl<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + 
 pub linear struct Computed3<SrcA, SrcB, SrcC, A, B, C, T, F> {
     priv id: u64
     priv output: Signal<T>
+    priv fast_ch: std.sync.Channel<T>
     priv core: Shared<Mutex<ComputedCoreState>>
     priv watches: Vec<EpochWatch>
     priv first: SrcA
@@ -817,11 +894,13 @@ pub fn Computed3.from_signals<A: std.Clone + std.Portable + std.Storable, B: std
     let vb: VersionedValue<B> = second.read_versioned_value()
     let vc: VersionedValue<C> = third.read_versioned_value()
     let initial: T = Combiner3.combine(combiner, va.value, vb.value, vc.value)
+    let fast_ch: std.sync.Channel<T> = make_fast_cache(initial)
     let output: Signal<T> = Signal.new_for_computed(first.epoch_share(), move initial, id)
     record_watches(watches, snap)
     Computed3 {
         id,
         output: move output,
+        fast_ch: move fast_ch,
         core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.three(va.version, vb.version, vc.version) }),
         watches: move watches,
         first: move first,
@@ -861,7 +940,7 @@ pub fn Computed3.changes<SrcA: ?Discard, SrcB: ?Discard, SrcC: ?Discard, A: ?Dis
     c.output.changes()
 }
 
-pub fn Computed3.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
+priv fn computed3_get_slow<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
     c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>,
 ) -> T fails { ReactiveError } {
     if watches_fresh(c.watches) {
@@ -870,6 +949,19 @@ pub fn Computed3.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>,
     let stack: Vec<u64> = []
     let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
     vv.value
+}
+
+@inline pub fn Computed3.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
+    c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>,
+) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        if c.fast_ch.try_recv() is .Ok(v) {
+            let out: T = v.clone()
+            let _put: std.Result<(), std.sync.SendError<T>> = c.fast_ch.try_send(move v)
+            return move out
+        }
+    }
+    computed3_get_slow(c)?
 }
 
 pub fn Computed3.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
@@ -908,6 +1000,7 @@ pub fn Computed3.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?
                 move next_val,
             )
             if committed is .Some(ch) {
+                refresh_fast_cache(c.fast_ch, ch.current)
                 c.output.publish_change(move ch)
             }
             break read_output_value(c.output)
@@ -923,7 +1016,8 @@ pub fn Computed3.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?
 pub fn Computed3.close_signals<A: std.Portable, B: std.Portable, C: std.Portable, T: std.Portable, F>(
     move c: Computed3<ReadSignal<A>, ReadSignal<B>, ReadSignal<C>, A, B, C, T, F>,
 ) {
-    let Computed3 { id: _id, output, core, watches, first, second, third, combiner: _cb } = c
+    let Computed3 { id: _id, output, fast_ch, core, watches, first, second, third, combiner: _cb } = c
+    std.sync.Channel.release(move fast_ch)
     Signal.close(move output)
     Shared.release_mutex(move core)
     close_watches(move watches)

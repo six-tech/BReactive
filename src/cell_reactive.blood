@@ -1,0 +1,237 @@
+// Thread-confined zero-atomic CellSignal<T> and CellComputed1/CellComputed2 backed by std.cell.Cell<T>.
+namespace breactive
+
+/// Single-thread monotonic epoch counter backed by std.cell.Cell<u64> (zero atomics, non-linear).
+pub struct CellEpoch {
+    priv counter: std.cell.Cell<u64>
+}
+
+pub fn CellEpoch.new() -> CellEpoch {
+    CellEpoch { counter: std.cell.Cell.new(0u64) }
+}
+
+@inline pub fn CellEpoch.load(e: CellEpoch) -> u64 {
+    e.counter.get()
+}
+
+@inline pub fn CellEpoch.advance(e: CellEpoch) -> u64 {
+    let prev: u64 = e.counter.get()
+    e.counter.set(prev.wrapping_add(1))
+    prev
+}
+
+/// Thread-confined reactive signal for any Copy + Storable type backed by std.cell.Cell<T>.
+/// Zero Mutex, zero atomics, zero channels, and non-linear (no close() required).
+pub struct CellSignal<T> {
+    priv value: std.cell.Cell<T>
+    priv version: std.cell.Cell<u64>
+}
+
+pub fn CellSignal.new<T: std.Copy + std.Storable>(move value: T) -> CellSignal<T> {
+    CellSignal {
+        value: std.cell.Cell.new(move value),
+        version: std.cell.Cell.new(0u64),
+    }
+}
+
+@inline pub fn CellSignal.get<T: std.Copy + std.Storable>(s: CellSignal<T>) -> T {
+    s.value.get()
+}
+
+@inline pub fn CellSignal.version<T: std.Copy + std.Storable>(s: CellSignal<T>) -> u64 {
+    s.version.get()
+}
+
+@inline pub fn CellSignal.read_versioned<T: std.Copy + std.Storable>(s: CellSignal<T>) -> VersionedValue<T> {
+    VersionedValue { version: s.version.get(), value: s.value.get() }
+}
+
+/// Updates value only when different according to Eq, advancing version and returning SignalChange.
+@inline pub fn CellSignal.set<T: std.Copy + std.Eq + std.Storable>(
+    s: CellSignal<T>,
+    move value: T,
+) -> Option<SignalChange<T>> {
+    let prev: T = s.value.get()
+    if prev == value {
+        return .None
+    }
+    s.value.set(move value)
+    let nv: u64 = s.version.get().wrapping_add(1)
+    let ver: u64 = if nv == 0 { 1 } else { nv }
+    s.version.set(ver)
+    .Some(SignalChange { previous: prev, current: s.value.get(), version: ver })
+}
+
+/// Updates value and advances an external CellEpoch when changed.
+@inline pub fn CellSignal.set_in<T: std.Copy + std.Eq + std.Storable>(
+    s: CellSignal<T>,
+    epoch: CellEpoch,
+    move value: T,
+) -> Option<SignalChange<T>> {
+    let ch: Option<SignalChange<T>> = s.set(move value)
+    if ch.is_some() {
+        let _pe: u64 = epoch.advance()
+    }
+    ch
+}
+
+/// Unconditionally replaces value and advances version.
+@inline pub fn CellSignal.replace<T: std.Copy + std.Storable>(
+    s: CellSignal<T>,
+    move value: T,
+) -> SignalChange<T> {
+    let prev: T = s.value.replace(move value)
+    let nv: u64 = s.version.get().wrapping_add(1)
+    let ver: u64 = if nv == 0 { 1 } else { nv }
+    s.version.set(ver)
+    SignalChange { previous: prev, current: s.value.get(), version: ver }
+}
+
+/// Single-thread derived cache over one CellSignal<S1> (zero Mutex, zero atomics, non-linear).
+pub struct CellComputed1<T, F> {
+    priv cached: std.cell.Cell<T>
+    priv src_ver: std.cell.Cell<u64>
+    priv out_ver: std.cell.Cell<u64>
+    priv mapper: F
+    priv distinct: bool
+}
+
+pub fn CellComputed1.new<S1: std.Copy + std.Storable, T: std.Copy + std.Storable, F: ComputedMapper<S1, T>>(
+    source: CellSignal<S1>,
+    move mapper: F,
+) -> CellComputed1<T, F> {
+    let initial: T = ComputedMapper.map_value(mapper, source.get())
+    CellComputed1 {
+        cached: std.cell.Cell.new(initial),
+        src_ver: std.cell.Cell.new(source.version()),
+        out_ver: std.cell.Cell.new(0u64),
+        mapper: move mapper,
+        distinct: false,
+    }
+}
+
+pub fn CellComputed1.new_distinct<S1: std.Copy + std.Storable, T: std.Copy + std.Eq + std.Storable, F: ComputedMapper<S1, T>>(
+    source: CellSignal<S1>,
+    move mapper: F,
+) -> CellComputed1<T, F> {
+    let c: CellComputed1<T, F> = CellComputed1.new(source, move mapper)
+    c.distinct = true
+    c
+}
+
+@inline pub fn CellComputed1.version<T: std.Copy + std.Storable, F>(c: CellComputed1<T, F>) -> u64 {
+    c.out_ver.get()
+}
+
+@inline pub fn CellComputed1.is_verified_fresh<S1: std.Copy + std.Storable, T: std.Copy + std.Storable, F>(
+    c: CellComputed1<T, F>,
+    source: CellSignal<S1>,
+) -> bool {
+    c.src_ver.get() == source.version()
+}
+
+@inline pub fn CellComputed1.get<S1: std.Copy + std.Storable, T: std.Copy + std.Eq + std.Storable, F: ComputedMapper<S1, T>>(
+    c: CellComputed1<T, F>,
+    source: CellSignal<S1>,
+) -> T {
+    let sv: u64 = source.version()
+    if c.src_ver.get() == sv {
+        return c.cached.get()
+    }
+    let next_val: T = ComputedMapper.map_value(c.mapper, source.get())
+    c.src_ver.set(sv)
+    if !c.distinct || !(c.cached.get() == next_val) {
+        c.cached.set(next_val)
+        let nv: u64 = c.out_ver.get().wrapping_add(1)
+        c.out_ver.set(if nv == 0 { 1 } else { nv })
+    }
+    c.cached.get()
+}
+
+/// Single-thread derived cache over two inputs (supports glitch-free diamonds over CellSignal + CellComputed1).
+pub struct CellComputed2<T, F> {
+    priv cached: std.cell.Cell<T>
+    priv v1: std.cell.Cell<u64>
+    priv v2: std.cell.Cell<u64>
+    priv out_ver: std.cell.Cell<u64>
+    priv combiner: F
+}
+
+pub fn CellComputed2.new<A: std.Copy + std.Storable, B: std.Copy + std.Storable, T: std.Copy + std.Storable, F: Combiner2<A, B, T>>(
+    first: CellSignal<A>,
+    second: CellSignal<B>,
+    move combiner: F,
+) -> CellComputed2<T, F> {
+    let initial: T = Combiner2.combine(combiner, first.get(), second.get())
+    CellComputed2 {
+        cached: std.cell.Cell.new(initial),
+        v1: std.cell.Cell.new(first.version()),
+        v2: std.cell.Cell.new(second.version()),
+        out_ver: std.cell.Cell.new(0u64),
+        combiner: move combiner,
+    }
+}
+
+pub fn CellComputed2.new_diamond<S1: std.Copy + std.Storable, A: std.Copy + std.Storable, B: std.Copy + std.Eq + std.Storable, T: std.Copy + std.Storable, F1: ComputedMapper<S1, B>, F2: Combiner2<A, B, T>>(
+    first: CellSignal<A>,
+    branch: CellComputed1<B, F1>,
+    branch_source: CellSignal<S1>,
+    move combiner: F2,
+) -> CellComputed2<T, F2> {
+    let b_val: B = branch.get(branch_source)
+    let initial: T = Combiner2.combine(combiner, first.get(), b_val)
+    CellComputed2 {
+        cached: std.cell.Cell.new(initial),
+        v1: std.cell.Cell.new(first.version()),
+        v2: std.cell.Cell.new(branch.version()),
+        out_ver: std.cell.Cell.new(0u64),
+        combiner: move combiner,
+    }
+}
+
+@inline pub fn CellComputed2.version<T: std.Copy + std.Storable, F>(c: CellComputed2<T, F>) -> u64 {
+    c.out_ver.get()
+}
+
+@inline pub fn CellComputed2.get<A: std.Copy + std.Storable, B: std.Copy + std.Storable, T: std.Copy + std.Storable, F: Combiner2<A, B, T>>(
+    c: CellComputed2<T, F>,
+    first: CellSignal<A>,
+    second: CellSignal<B>,
+) -> T {
+    let va: u64 = first.version()
+    let vb: u64 = second.version()
+    if c.v1.get() == va && c.v2.get() == vb {
+        return c.cached.get()
+    }
+    let next_val: T = Combiner2.combine(c.combiner, first.get(), second.get())
+    c.v1.set(va)
+    c.v2.set(vb)
+    c.cached.set(next_val)
+    let nv: u64 = c.out_ver.get().wrapping_add(1)
+    c.out_ver.set(if nv == 0 { 1 } else { nv })
+    next_val
+}
+
+@inline pub fn CellComputed2.get_diamond<S1: std.Copy + std.Storable, A: std.Copy + std.Storable, B: std.Copy + std.Eq + std.Storable, T: std.Copy + std.Storable, F1: ComputedMapper<S1, B>, F2: Combiner2<A, B, T>>(
+    c: CellComputed2<T, F2>,
+    first: CellSignal<A>,
+    branch: CellComputed1<B, F1>,
+    branch_source: CellSignal<S1>,
+) -> T {
+    let va: u64 = first.version()
+    if c.v1.get() == va && branch.is_verified_fresh(branch_source) && c.v2.get() == branch.version() {
+        return c.cached.get()
+    }
+    let b_val: B = branch.get(branch_source)
+    let vb: u64 = branch.version()
+    if c.v1.get() == va && c.v2.get() == vb {
+        return c.cached.get()
+    }
+    let next_val: T = Combiner2.combine(c.combiner, first.get(), b_val)
+    c.v1.set(va)
+    c.v2.set(vb)
+    c.cached.set(next_val)
+    let nv: u64 = c.out_ver.get().wrapping_add(1)
+    c.out_ver.set(if nv == 0 { 1 } else { nv })
+    next_val
+}

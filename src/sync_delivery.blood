@@ -1,0 +1,515 @@
+// Blood-native monomorphized synchronous fan-out (EventSink, SyncDelivery, LocalDelivery)
+// and single-thread FIFO LocalDeliveryQueue<T>.
+namespace breactive
+
+/// Monomorphized event sink functor trait replacing Rust's `Arc<dyn Fn(&T)>` callbacks.
+pub trait EventSink<T> {
+    fn on_event(s: Self, item: T)
+}
+
+/// Explicit destructor trait for linear EventSink handlers stored inside SyncLinearDelivery.
+pub trait LinearSink {
+    fn close_sink(move s: Self)
+}
+
+priv struct SyncPushSlot {
+    locked: Atomic<bool>
+    bits: Atomic<u64>
+}
+
+@inline priv fn acquire_push_slot(slot: Shared<std.sync.CachePadded<SyncPushSlot>>, bits: u64) {
+    let (_prev, won) = slot.with { p =>
+        p.value.locked.compare_exchange(false, true, .AcqRel, .Acquire)
+    }
+    if won {
+        slot.with { p => p.value.bits.store(bits, .Relaxed) }
+        return
+    }
+    acquire_push_slot_contended(slot, bits)
+}
+
+priv fn acquire_push_slot_contended(slot: Shared<std.sync.CachePadded<SyncPushSlot>>, bits: u64) {
+    let spins: u64 = 0
+    loop {
+        let (_prev, won) = slot.with { p =>
+            p.value.locked.compare_exchange(false, true, .AcqRel, .Acquire)
+        }
+        if won {
+            slot.with { p => p.value.bits.store(bits, .Relaxed) }
+            break
+        }
+        spins += 1
+        if spins >= 64 {
+            std.sync.fence(.SeqCst)
+            spins = 0
+        }
+    }
+}
+
+@inline priv fn release_push_slot(slot: Shared<std.sync.CachePadded<SyncPushSlot>>) {
+    slot.with { p => p.value.locked.store(false, .Release) }
+}
+
+@derive(Copy)
+priv struct SyncSubEntry<S> {
+    id: u64
+    sink: S
+}
+
+priv linear struct SyncDeliveryState<S> {
+    slot: Shared<std.sync.CachePadded<SyncPushSlot>>
+    entries: Vec<SyncSubEntry<S>>
+    next_id: u64
+}
+
+priv fn release_sync_delivery_state<S>(move st: SyncDeliveryState<S>) {
+    let SyncDeliveryState { slot, entries: _e, next_id: _n } = st
+    Shared.release(move slot)
+}
+
+/// Thread-safe monomorphized synchronous fan-out bus.
+/// Dispatches directly to all subscribed `EventSink<T>` handlers under one lock acquisition (zero per-sub
+/// channel round-trips). Handlers must not re-enter the same SyncDelivery instance (non-reentrant contract).
+pub linear struct SyncDelivery<T, S> {
+    priv state: Shared<Mutex<SyncDeliveryState<S>>>
+    priv slot: Shared<std.sync.CachePadded<SyncPushSlot>>
+    priv active_subs: Shared<std.sync.CachePadded<Atomic<u64>>>
+    priv _marker: Option<T>
+}
+
+pub fn SyncDelivery.new<T, S: std.Portable>() -> SyncDelivery<T, S> {
+    let slot: Shared<std.sync.CachePadded<SyncPushSlot>> = Shared.new(std.sync.CachePadded.new(SyncPushSlot {
+        locked: Atomic.new(false),
+        bits: Atomic.new(0u64),
+    }))
+    let st: SyncDeliveryState<S> = SyncDeliveryState {
+        slot: slot.share(),
+        entries: [],
+        next_id: 1,
+    }
+    SyncDelivery {
+        state: Shared.new_mutex(move st),
+        slot: move slot,
+        active_subs: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+        _marker: .None,
+    }
+}
+
+pub fn SyncDelivery.share<T, S: std.Portable>(d: SyncDelivery<T, S>) -> SyncDelivery<T, S> {
+    SyncDelivery {
+        state: d.state.share(),
+        slot: d.slot.share(),
+        active_subs: d.active_subs.share(),
+        _marker: .None,
+    }
+}
+
+pub fn SyncDelivery.close<T, S: std.Portable>(move d: SyncDelivery<T, S>) {
+    let SyncDelivery { state, slot, active_subs, _marker: _m } = d
+    Shared.release_mutex_with(move state) { move st =>
+        release_sync_delivery_state(move st)
+    }
+    Shared.release(move slot)
+    Shared.release(move active_subs)
+}
+
+pub fn SyncDelivery.has_subscribers<T, S: std.Portable>(d: SyncDelivery<T, S>) -> bool {
+    d.active_subs.with { p => p.value.load(.Acquire) > 0 }
+}
+
+pub fn SyncDelivery.subscriber_count<T, S: std.Portable>(d: SyncDelivery<T, S>) -> u64 {
+    d.active_subs.with { p => p.value.load(.Acquire) }
+}
+
+pub fn SyncDelivery.subscribe<T, S: std.Portable>(d: SyncDelivery<T, S>, move sink: S) -> SubscriberId {
+    let reg_ch: std.sync.Channel<S> = std.sync.Channel.new<S>(1)
+    let _sr: std.Result<(), std.sync.SendError<S>> = reg_ch.try_send(move sink)
+    let id: u64 = Shared.with_mutex(d.state) { mut st =>
+        let sid: u64 = st.next_id
+        st.next_id += 1
+        if reg_ch.try_recv() is .Ok(sk) {
+            st.entries.push(SyncSubEntry { id: sid, sink: move sk })
+        }
+        sid
+    }
+    std.sync.Channel.release(move reg_ch)
+    let _prev: u64 = d.active_subs.with { p => p.value.fetch_add(1, .AcqRel) }
+    SubscriberId { raw: id }
+}
+
+pub fn SyncDelivery.unsubscribe<T, S: std.Portable>(d: SyncDelivery<T, S>, id: SubscriberId) -> bool {
+    let target: u64 = id.raw
+    let removed: bool = Shared.with_mutex(d.state) { mut st =>
+        let n: u64 = st.entries.len()
+        let found: bool = false
+        for i in 0..n {
+            if st.entries[i].id == target {
+                let _rm: SyncSubEntry<S> = st.entries.remove(i) catch { NotFound { .. } => break }
+                found = true
+                break
+            }
+        }
+        found
+    }
+    if removed {
+        let _prev: u64 = d.active_subs.with { p => p.value.fetch_sub(1, .AcqRel) }
+    }
+    removed
+}
+
+@inline priv fn dispatch_sync_slot<T: AtomicScalar + std.Copy, S: EventSink<T> + std.Portable>(
+    state: Shared<Mutex<SyncDeliveryState<S>>>,
+) {
+    Shared.with_mutex(state) { mut st =>
+        let bits: u64 = st.slot.with { p => p.value.bits.load(.Relaxed) }
+        let ev: T = AtomicScalar.from_atomic_bits(bits)
+        for i in 0..st.entries.len() {
+            EventSink.on_event(st.entries[i].sink, ev)
+        }
+    }
+}
+
+/// Pushes item synchronously to all active EventSink<T> subscribers in subscription order.
+@inline pub fn SyncDelivery.push<T: AtomicScalar + std.Copy, S: EventSink<T> + std.Portable>(d: SyncDelivery<T, S>, item: T) {
+    if d.active_subs.with({ p => p.value.load(.Relaxed) }) == 0 {
+        return
+    }
+    acquire_push_slot(d.slot, AtomicScalar.to_atomic_bits(item))
+    dispatch_sync_slot<T, S>(d.state)
+    release_push_slot(d.slot)
+}
+
+/// Thread-safe synchronous fan-out bus for linear EventSink<T> handlers (e.g. holding Shared<Atomic<...>>).
+pub linear struct SyncLinearDelivery<T, S> {
+    priv state: Shared<Mutex<SyncLinearState<S>>>
+    priv slot: Shared<std.sync.CachePadded<SyncPushSlot>>
+    priv active_subs: Shared<std.sync.CachePadded<Atomic<u64>>>
+    priv _marker: Option<T>
+}
+
+priv linear struct SyncLinearEntry<S> {
+    id: u64
+    sink: S
+}
+
+priv linear struct SyncLinearState<S> {
+    slot: Shared<std.sync.CachePadded<SyncPushSlot>>
+    entries: Vec<SyncLinearEntry<S>>
+    next_id: u64
+}
+
+pub fn SyncLinearDelivery.new<T, S: ?Discard + std.Portable>() -> SyncLinearDelivery<T, S> {
+    let slot: Shared<std.sync.CachePadded<SyncPushSlot>> = Shared.new(std.sync.CachePadded.new(SyncPushSlot {
+        locked: Atomic.new(false),
+        bits: Atomic.new(0u64),
+    }))
+    let st: SyncLinearState<S> = SyncLinearState {
+        slot: slot.share(),
+        entries: Vec.new_linear<SyncLinearEntry<S>>(),
+        next_id: 1,
+    }
+    SyncLinearDelivery {
+        state: Shared.new_mutex(move st),
+        slot: move slot,
+        active_subs: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+        _marker: .None,
+    }
+}
+
+pub fn SyncLinearDelivery.share<T, S: ?Discard + std.Portable>(d: SyncLinearDelivery<T, S>) -> SyncLinearDelivery<T, S> {
+    SyncLinearDelivery {
+        state: d.state.share(),
+        slot: d.slot.share(),
+        active_subs: d.active_subs.share(),
+        _marker: .None,
+    }
+}
+
+pub fn SyncLinearDelivery.close<T, S: ?Discard + LinearSink + std.Portable>(
+    move d: SyncLinearDelivery<T, S>,
+) {
+    let SyncLinearDelivery { state, slot, active_subs, _marker: _m } = d
+    Shared.release_mutex_with(move state) { move st =>
+        let SyncLinearState { slot: st_slot, entries, next_id: _n } = st
+        Shared.release(move st_slot)
+        Vec.drain_with(move entries) { move e =>
+            let SyncLinearEntry { id: _id, sink } = e
+            LinearSink.close_sink(move sink)
+        }
+    }
+    Shared.release(move slot)
+    Shared.release(move active_subs)
+}
+
+pub fn SyncLinearDelivery.has_subscribers<T, S: ?Discard + std.Portable>(d: SyncLinearDelivery<T, S>) -> bool {
+    d.active_subs.with { p => p.value.load(.Acquire) > 0 }
+}
+
+pub fn SyncLinearDelivery.subscriber_count<T, S: ?Discard + std.Portable>(d: SyncLinearDelivery<T, S>) -> u64 {
+    d.active_subs.with { p => p.value.load(.Acquire) }
+}
+
+pub fn SyncLinearDelivery.subscribe<T, S: ?Discard + LinearSink + std.Portable>(
+    d: SyncLinearDelivery<T, S>,
+    move sink: S,
+) -> SubscriberId {
+    let reg_ch: std.sync.Channel<S> = std.sync.Channel.new<S>(1)
+    match reg_ch.try_send(move sink) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => LinearSink.close_sink(move item)
+        .Err(.Closed { item }) => LinearSink.close_sink(move item)
+    }
+    let id: u64 = Shared.with_mutex(d.state) { mut st =>
+        let sid: u64 = st.next_id
+        st.next_id += 1
+        if reg_ch.try_recv() is .Ok(sk) {
+            st.entries.push_linear(SyncLinearEntry { id: sid, sink: move sk })
+        }
+        sid
+    }
+    std.sync.Channel.close_drain(move reg_ch) { move item => LinearSink.close_sink(move item) }
+    let _prev: u64 = d.active_subs.with { p => p.value.fetch_add(1, .AcqRel) }
+    SubscriberId { raw: id }
+}
+
+pub fn SyncLinearDelivery.unsubscribe<T, S: ?Discard + LinearSink + std.Portable + std.Storable>(
+    d: SyncLinearDelivery<T, S>,
+    id: SubscriberId,
+) -> bool {
+    let target: u64 = id.raw
+    let drop_ch: std.sync.Channel<S> = std.sync.Channel.new<S>(1)
+    let drop_sink_ch: std.sync.Sink<S> = drop_ch.sink()
+    let removed: bool = Shared.with_mutex(d.state) { mut st =>
+        let n: u64 = st.entries.len_linear()
+        let found: bool = false
+        for i in 0..n {
+            if st.entries[i].id == target {
+                let last_idx: u64 = n - 1
+                let popped: SyncLinearEntry<S> = st.entries.pop_linear() catch { NotFound { .. } => break }
+                let victim: SyncLinearEntry<S> = if i == last_idx {
+                    move popped
+                } else {
+                    std.mem.replace(mut st.entries[i], move popped)
+                }
+                let SyncLinearEntry { id: _vid, sink } = victim
+                match drop_sink_ch.try_send(move sink) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) => {
+                        st.entries.push_linear(SyncLinearEntry { id: 0, sink: move item })
+                    }
+                    .Err(.Closed { item }) => {
+                        st.entries.push_linear(SyncLinearEntry { id: 0, sink: move item })
+                    }
+                }
+                found = true
+                break
+            }
+        }
+        found
+    }
+    std.sync.Sink.release(move drop_sink_ch)
+    std.sync.Channel.close_drain(move drop_ch) { move item => LinearSink.close_sink(move item) }
+    if removed {
+        let _prev: u64 = d.active_subs.with { p => p.value.fetch_sub(1, .AcqRel) }
+    }
+    removed
+}
+
+@inline priv fn dispatch_sync_linear_slot<T: AtomicScalar + std.Copy, S: ?Discard + EventSink<T> + std.Portable>(
+    state: Shared<Mutex<SyncLinearState<S>>>,
+) {
+    Shared.with_mutex(state) { mut st =>
+        let bits: u64 = st.slot.with { p => p.value.bits.load(.Relaxed) }
+        let ev: T = AtomicScalar.from_atomic_bits(bits)
+        for i in 0..st.entries.len_linear() {
+            EventSink.on_event(st.entries[i].sink, ev)
+        }
+    }
+}
+
+@inline pub fn SyncLinearDelivery.push<T: AtomicScalar + std.Copy, S: ?Discard + EventSink<T> + std.Portable>(
+    d: SyncLinearDelivery<T, S>,
+    item: T,
+) {
+    if d.active_subs.with({ p => p.value.load(.Relaxed) }) == 0 {
+        return
+    }
+    acquire_push_slot(d.slot, AtomicScalar.to_atomic_bits(item))
+    dispatch_sync_linear_slot<T, S>(d.state)
+    release_push_slot(d.slot)
+}
+
+/// Thread-confined zero-lock monomorphized synchronous fan-out bus.
+pub struct LocalDelivery<T, S> {
+    priv entries: Vec<SyncSubEntry<S>>
+    priv next_id: u64
+    priv _marker: Option<T>
+}
+
+pub fn LocalDelivery.new<T, S>() -> LocalDelivery<T, S> {
+    LocalDelivery {
+        entries: [],
+        next_id: 1,
+        _marker: .None,
+    }
+}
+
+pub fn LocalDelivery.has_subscribers<T, S>(d: LocalDelivery<T, S>) -> bool {
+    !d.entries.is_empty()
+}
+
+pub fn LocalDelivery.subscriber_count<T, S>(d: LocalDelivery<T, S>) -> u64 {
+    d.entries.len()
+}
+
+pub fn LocalDelivery.subscribe<T, S>(mut d: LocalDelivery<T, S>, move sink: S) -> SubscriberId {
+    let sid: u64 = d.next_id
+    d.next_id += 1
+    d.entries.push(SyncSubEntry { id: sid, sink: move sink })
+    SubscriberId { raw: sid }
+}
+
+pub fn LocalDelivery.unsubscribe<T, S>(mut d: LocalDelivery<T, S>, id: SubscriberId) -> bool {
+    let target: u64 = id.raw
+    for i in 0..d.entries.len() {
+        if d.entries[i].id == target {
+            let _rm: SyncSubEntry<S> = d.entries.remove(i) catch { NotFound { .. } => return false }
+            return true
+        }
+    }
+    false
+}
+
+@inline pub fn LocalDelivery.push<T: std.Copy, S: EventSink<T>>(d: LocalDelivery<T, S>, item: T) {
+    for i in 0..d.entries.len() {
+        EventSink.on_event(d.entries[i].sink, item)
+    }
+}
+
+priv struct LocalSubQueue<T> {
+    id: u64
+    items: std.VecDeque<T>
+}
+
+/// Thread-confined zero-lock multi-subscriber FIFO mailbox queue backed by VecDeque<T>.
+/// Zero Mutex, zero atomics, zero channels, and zero-clone direct move when 1 subscriber is active.
+pub struct LocalDeliveryQueue<T> {
+    priv subs: Vec<LocalSubQueue<T>>
+    priv next_id: u64
+    priv total_pending: u64
+}
+
+pub fn LocalDeliveryQueue.new<T>() -> LocalDeliveryQueue<T> {
+    LocalDeliveryQueue {
+        subs: [],
+        next_id: 1,
+        total_pending: 0,
+    }
+}
+
+pub fn LocalDeliveryQueue.has_subscribers<T>(q: LocalDeliveryQueue<T>) -> bool {
+    !q.subs.is_empty()
+}
+
+pub fn LocalDeliveryQueue.subscriber_count<T>(q: LocalDeliveryQueue<T>) -> u64 {
+    q.subs.len()
+}
+
+pub fn LocalDeliveryQueue.has_pending<T>(q: LocalDeliveryQueue<T>) -> bool {
+    q.total_pending > 0
+}
+
+pub fn LocalDeliveryQueue.pending_count<T>(q: LocalDeliveryQueue<T>) -> u64 {
+    q.total_pending
+}
+
+pub fn LocalDeliveryQueue.subscribe<T>(mut q: LocalDeliveryQueue<T>) -> SubscriberId {
+    let sid: u64 = q.next_id
+    q.next_id += 1
+    q.subs.push(LocalSubQueue {
+        id: sid,
+        items: std.VecDeque.with_capacity<T>(16),
+    })
+    SubscriberId { raw: sid }
+}
+
+pub fn LocalDeliveryQueue.unsubscribe<T>(mut q: LocalDeliveryQueue<T>, id: SubscriberId) -> bool {
+    let target: u64 = id.raw
+    for i in 0..q.subs.len() {
+        if q.subs[i].id == target {
+            let dropped: u64 = q.subs[i].items.len()
+            let _rm: LocalSubQueue<T> = q.subs.remove(i) catch { NotFound { .. } => return false }
+            q.total_pending = q.total_pending.saturating_sub(dropped)
+            return true
+        }
+    }
+    false
+}
+
+@inline pub fn LocalDeliveryQueue.push<T: std.Clone>(mut q: LocalDeliveryQueue<T>, move item: T) {
+    let n: u64 = q.subs.len()
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        q.subs[0].items.push_back(move item)
+        q.total_pending += 1
+        return
+    }
+    let last: u64 = n - 1
+    for i in 0..last {
+        q.subs[i].items.push_back(item.clone())
+    }
+    q.subs[last].items.push_back(move item)
+    q.total_pending += n
+}
+
+pub fn LocalDeliveryQueue.sub_pending_count<T>(q: LocalDeliveryQueue<T>, id: SubscriberId) -> u64 {
+    let target: u64 = id.raw
+    for i in 0..q.subs.len() {
+        if q.subs[i].id == target {
+            return q.subs[i].items.len()
+        }
+    }
+    0
+}
+
+@inline pub fn LocalDeliveryQueue.pop<T>(mut q: LocalDeliveryQueue<T>, id: SubscriberId) -> Option<T> {
+    if q.total_pending == 0 {
+        return .None
+    }
+    let target: u64 = id.raw
+    for i in 0..q.subs.len() {
+        if q.subs[i].id == target {
+            if q.subs[i].items.pop_front() is .Some(val) {
+                q.total_pending -= 1
+                return .Some(move val)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn LocalDeliveryQueue.drain_into<T>(mut q: LocalDeliveryQueue<T>, id: SubscriberId, mut out: Vec<T>) -> u64 {
+    if q.total_pending == 0 {
+        return 0
+    }
+    let target: u64 = id.raw
+    for i in 0..q.subs.len() {
+        if q.subs[i].id == target {
+            let count: u64 = 0
+            loop {
+                if q.subs[i].items.pop_front() is .Some(val) {
+                    out.push(move val)
+                    count += 1
+                } else {
+                    break
+                }
+            }
+            q.total_pending = q.total_pending.saturating_sub(count)
+            return count
+        }
+    }
+    0
+}

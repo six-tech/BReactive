@@ -1,0 +1,455 @@
+// Lock-free thread-safe AtomicComputed1 and AtomicComputed2 with O(1) epoch check + atomic cached output.
+namespace breactive
+
+priv fn commit_atomic_replace<T: AtomicScalar + std.Copy + std.Portable>(
+    core: Shared<Mutex<ComputedCoreState>>,
+    cand: InputVersions,
+    output: AtomicSignal<T>,
+    watches: Vec<EpochWatch>,
+    epoch_snap: [u64],
+    next_val: T,
+) -> Option<SignalChange<T>> {
+    let should_commit: bool = Shared.with_mutex(core) { mut st =>
+        if !InputVersions.supersedes(cand, st.versions) {
+            false
+        } else {
+            st.versions = cand
+            true
+        }
+    }
+    if !should_commit {
+        return .None
+    }
+    let (ch, adv) = output.commit_replace_quiet(next_val)
+    if adv && epoch_snap.len() == 1 && output.epoch_id() == watches[0].id() {
+        let expected: u64 = epoch_snap[0].wrapping_add(1)
+        if watches[0].current() == expected {
+            watches[0].record(expected)
+        }
+    } else {
+        record_watches(watches, epoch_snap)
+    }
+    .Some(ch)
+}
+
+priv fn commit_atomic_set<T: AtomicScalar + std.Copy + std.Eq + std.Portable>(
+    core: Shared<Mutex<ComputedCoreState>>,
+    cand: InputVersions,
+    output: AtomicSignal<T>,
+    watches: Vec<EpochWatch>,
+    epoch_snap: [u64],
+    next_val: T,
+) -> Option<SignalChange<T>> {
+    let should_commit: bool = Shared.with_mutex(core) { mut st =>
+        if !InputVersions.supersedes(cand, st.versions) {
+            false
+        } else {
+            st.versions = cand
+            true
+        }
+    }
+    if !should_commit {
+        return .None
+    }
+    let (maybe_ch, adv) = output.commit_set_quiet(next_val)
+    if adv && epoch_snap.len() == 1 && output.epoch_id() == watches[0].id() {
+        let expected: u64 = epoch_snap[0].wrapping_add(1)
+        if watches[0].current() == expected {
+            watches[0].record(expected)
+        }
+    } else {
+        record_watches(watches, epoch_snap)
+    }
+    maybe_ch
+}
+
+/// Thread-safe single-input glitch-free Computed node caching an AtomicScalar T.
+/// Unchanged-epoch reads execute 2 atomic loads (zero Mutex, zero Channel, zero heap allocations).
+pub linear struct AtomicComputed1<S1, T, F> {
+    priv id: u64
+    priv output: AtomicSignal<T>
+    priv core: Shared<Mutex<ComputedCoreState>>
+    priv watches: Vec<EpochWatch>
+    priv source: ReadAtomicSignal<S1>
+    priv mapper: F
+    priv distinct: bool
+}
+
+pub fn AtomicComputed1.new<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ComputedMapper<S1, T>>(
+    move source: ReadAtomicSignal<S1>,
+    move mapper: F,
+) -> AtomicComputed1<S1, T, F> {
+    source.mark_computed_input()
+    let id: u64 = std.sync.next_unique_id()
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    add_epoch_watch(mut watches, source.epoch_share())
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let first: VersionedValue<S1> = source.read_versioned_value()
+    let initial: T = ComputedMapper.map_value(mapper, first.value)
+    let output: AtomicSignal<T> = AtomicSignal.new_for_computed(source.epoch_share(), initial, id)
+    record_watches(watches, snap)
+    AtomicComputed1 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.one(first.version) }),
+        watches: move watches,
+        source: move source,
+        mapper: move mapper,
+        distinct: false,
+    }
+}
+
+pub fn AtomicComputed1.new_distinct<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Eq + std.Portable, F: ComputedMapper<S1, T>>(
+    move source: ReadAtomicSignal<S1>,
+    move mapper: F,
+) -> AtomicComputed1<S1, T, F> {
+    let c: AtomicComputed1<S1, T, F> = AtomicComputed1.new(move source, move mapper)
+    c.distinct = true
+    c
+}
+
+pub fn AtomicComputed1.id<S1: ?Discard, T: ?Discard, F: ?Discard>(c: AtomicComputed1<S1, T, F>) -> u64 {
+    c.id
+}
+
+pub fn AtomicComputed1.is_verified_fresh<S1: ?Discard, T: ?Discard, F: ?Discard>(c: AtomicComputed1<S1, T, F>) -> bool {
+    watches_fresh(c.watches)
+}
+
+pub fn AtomicComputed1.read_signal<S1: ?Discard, T: std.Portable, F: ?Discard>(
+    c: AtomicComputed1<S1, T, F>,
+) -> ReadAtomicSignal<T> {
+    c.output.read_only()
+}
+
+pub fn AtomicComputed1.changes<S1: ?Discard, T: std.Portable, F: ?Discard>(
+    c: AtomicComputed1<S1, T, F>,
+) -> SignalChangeStream<T> {
+    c.output.changes()
+}
+
+pub fn AtomicComputed1.values<S1: ?Discard, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard>(
+    c: AtomicComputed1<S1, T, F>,
+) -> SignalValueStream<T> {
+    c.output.values()
+}
+
+pub fn AtomicComputed1.close<S1: std.Portable, T: std.Portable, F>(
+    move c: AtomicComputed1<S1, T, F>,
+) {
+    let AtomicComputed1 { id: _id, output, core, watches, source, mapper: _m, distinct: _d } = c
+    AtomicSignal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadAtomicSignal.close(move source)
+}
+
+priv fn atomic_computed1_get_slow<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Eq + std.Portable, F: ComputedMapper<S1, T>>(
+    c: AtomicComputed1<S1, T, F>,
+) -> T fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
+    vv.value
+}
+
+@inline pub fn AtomicComputed1.get<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Eq + std.Portable, F: ComputedMapper<S1, T>>(
+    c: AtomicComputed1<S1, T, F>,
+) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return c.output.get()
+    }
+    atomic_computed1_get_slow(c)?
+}
+
+pub fn AtomicComputed1.read_versioned_with_stack<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Eq + std.Portable, F: ComputedMapper<S1, T>>(
+    c: AtomicComputed1<S1, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return c.output.read_versioned_checked_direct(stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let sv: VersionedValue<S1> = c.source.read_versioned_checked(stack)?
+            let cand: InputVersions = InputVersions.one(sv.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break c.output.read_versioned_direct()
+            }
+            let next_val: T = ComputedMapper.map_value(c.mapper, sv.value)
+            let recheck: u64 = c.source.version()
+            if recheck != sv.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = if c.distinct {
+                commit_atomic_set(c.core, cand, c.output, c.watches, epoch_snap, next_val)
+            } else {
+                commit_atomic_replace(c.core, cand, c.output, c.watches, epoch_snap, next_val)
+            }
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break c.output.read_versioned_direct()
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+pub fn AtomicComputed1.read_versioned_any<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ComputedMapper<S1, T>>(
+    c: AtomicComputed1<S1, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return c.output.read_versioned_checked_direct(stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let sv: VersionedValue<S1> = c.source.read_versioned_checked(stack)?
+            let cand: InputVersions = InputVersions.one(sv.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break c.output.read_versioned_direct()
+            }
+            let next_val: T = ComputedMapper.map_value(c.mapper, sv.value)
+            let recheck: u64 = c.source.version()
+            if recheck != sv.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = commit_atomic_replace(
+                c.core,
+                cand,
+                c.output,
+                c.watches,
+                epoch_snap,
+                next_val,
+            )
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break c.output.read_versioned_direct()
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+impl<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ComputedMapper<S1, T>> Readable<T> for AtomicComputed1<S1, T, F> {
+    fn read_versioned(s: AtomicComputed1<S1, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_any(mut stack)?
+    }
+    fn version(s: AtomicComputed1<S1, T, F>) -> u64 fails { ReactiveError } {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<T> = s.read_versioned_any(mut stack)?
+        vv.version
+    }
+}
+
+/// Thread-safe two-input glitch-free Computed node caching an AtomicScalar T.
+/// Supports glitch-free diamond graphs over ReadAtomicSignal + AtomicComputed1 with ~1 ns fresh reads.
+pub linear struct AtomicComputed2<SrcA, SrcB, A, B, T, F> {
+    priv id: u64
+    priv output: AtomicSignal<T>
+    priv core: Shared<Mutex<ComputedCoreState>>
+    priv watches: Vec<EpochWatch>
+    priv first: SrcA
+    priv second: SrcB
+    priv combiner: F
+}
+
+pub fn AtomicComputed2.from_signals<A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: Combiner2<A, B, T>>(
+    move first: ReadAtomicSignal<A>,
+    move second: ReadAtomicSignal<B>,
+    move combiner: F,
+) -> AtomicComputed2<ReadAtomicSignal<A>, ReadAtomicSignal<B>, A, B, T, F> {
+    first.mark_computed_input()
+    second.mark_computed_input()
+    let id: u64 = std.sync.next_unique_id()
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    add_epoch_watch(mut watches, first.epoch_share())
+    add_epoch_watch(mut watches, second.epoch_share())
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let va: VersionedValue<A> = first.read_versioned_value()
+    let vb: VersionedValue<B> = second.read_versioned_value()
+    let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let output: AtomicSignal<T> = AtomicSignal.new_for_computed(first.epoch_share(), initial, id)
+    record_watches(watches, snap)
+    AtomicComputed2 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
+        watches: move watches,
+        first: move first,
+        second: move second,
+        combiner: move combiner,
+    }
+}
+
+pub fn AtomicComputed2.from_diamond_1<S1: AtomicScalar + std.Copy + std.Portable, A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F1: ComputedMapper<S1, B>, F2: Combiner2<A, B, T>>(
+    move first: ReadAtomicSignal<A>,
+    move second: AtomicComputed1<S1, B, F1>,
+    move watches: Vec<EpochWatch>,
+    move output_epoch: ReactiveEpoch,
+    move combiner: F2,
+) -> AtomicComputed2<ReadAtomicSignal<A>, AtomicComputed1<S1, B, F1>, A, B, T, F2> fails { ReactiveError } {
+    first.mark_computed_input()
+    let id: u64 = std.sync.next_unique_id()
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let va: VersionedValue<A> = first.read_versioned_value()
+    let st_b: Vec<u64> = []
+    let vb_res: Result<VersionedValue<B>, ReactiveError> = try { second.read_versioned_any(mut st_b)? }
+    let vb: VersionedValue<B> = match vb_res {
+        .Ok(v) => v
+        .Err(e) => {
+            ReadAtomicSignal.close(move first)
+            AtomicComputed1.close(move second)
+            close_watches(move watches)
+            ReactiveEpoch.close(move output_epoch)
+            fail e
+        }
+    }
+    let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let output: AtomicSignal<T> = AtomicSignal.new_for_computed(move output_epoch, initial, id)
+    record_watches(watches, snap)
+    AtomicComputed2 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
+        watches: move watches,
+        first: move first,
+        second: move second,
+        combiner: move combiner,
+    }
+}
+
+pub fn AtomicComputed2.id<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: ?Discard, F: ?Discard>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> u64 {
+    c.id
+}
+
+pub fn AtomicComputed2.is_verified_fresh<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: ?Discard, F: ?Discard>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> bool {
+    watches_fresh(c.watches)
+}
+
+pub fn AtomicComputed2.read_signal<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: std.Portable, F: ?Discard>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> ReadAtomicSignal<T> {
+    c.output.read_only()
+}
+
+pub fn AtomicComputed2.changes<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: std.Portable, F: ?Discard>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> SignalChangeStream<T> {
+    c.output.changes()
+}
+
+priv fn atomic_computed2_get_slow<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + std.Portable, B: std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard + Combiner2<A, B, T>>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> T fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
+    vv.value
+}
+
+@inline pub fn AtomicComputed2.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + std.Portable, B: std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard + Combiner2<A, B, T>>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return c.output.get()
+    }
+    atomic_computed2_get_slow(c)?
+}
+
+pub fn AtomicComputed2.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + std.Portable, B: std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard + Combiner2<A, B, T>>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return c.output.read_versioned_checked_direct(stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let va: VersionedValue<A> = c.first.read_versioned(mut stack)?
+            let vb: VersionedValue<B> = c.second.read_versioned(mut stack)?
+            let cand: InputVersions = InputVersions.two(va.version, vb.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break c.output.read_versioned_direct()
+            }
+            let next_val: T = Combiner2.combine(c.combiner, va.value, vb.value)
+            let re_a: u64 = c.first.version()?
+            let re_b: u64 = c.second.version()?
+            if re_a != va.version || re_b != vb.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = commit_atomic_replace(
+                c.core,
+                cand,
+                c.output,
+                c.watches,
+                epoch_snap,
+                next_val,
+            )
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break c.output.read_versioned_direct()
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+pub fn AtomicComputed2.close_diamond_1<S1: std.Portable, A: std.Portable, B: std.Portable, T: std.Portable, F1, F2>(
+    move c: AtomicComputed2<ReadAtomicSignal<A>, AtomicComputed1<S1, B, F1>, A, B, T, F2>,
+) {
+    let AtomicComputed2 { id: _id, output, core, watches, first, second, combiner: _cb } = c
+    AtomicSignal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadAtomicSignal.close(move first)
+    AtomicComputed1.close(move second)
+}
+
+pub fn AtomicComputed2.close_signals<A: std.Portable, B: std.Portable, T: std.Portable, F>(
+    move c: AtomicComputed2<ReadAtomicSignal<A>, ReadAtomicSignal<B>, A, B, T, F>,
+) {
+    let AtomicComputed2 { id: _id, output, core, watches, first, second, combiner: _cb } = c
+    AtomicSignal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadAtomicSignal.close(move first)
+    ReadAtomicSignal.close(move second)
+}
+
+impl<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + std.Portable, B: std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard + Combiner2<A, B, T>> Readable<T> for AtomicComputed2<SrcA, SrcB, A, B, T, F> {
+    fn read_versioned(s: AtomicComputed2<SrcA, SrcB, A, B, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_with_stack(mut stack)?
+    }
+    fn version(s: AtomicComputed2<SrcA, SrcB, A, B, T, F>) -> u64 fails { ReactiveError } {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<T> = s.read_versioned_with_stack(mut stack)?
+        vv.version
+    }
+}
