@@ -22,27 +22,30 @@ To materialize any `ChangePipe` without allocating a backing `SourceList` or `So
 
 Expose observable wrappers as the public surface of a service or ViewModel while keeping the mutable `SourceList` or `SourceCache` private.
 
+For ergonomic pipelines, open a fluent `ListStream` or `CacheStream` via `source.stream()?` (`src/fluent.blood`), chain operators (`.filter_fn`, `.transform`, `.sort_fn`, `.sort_keyed_fn`, `.page`, `.virtualize`, `.limit_size_to`, `.distinct`), materialize with `.as_observable_list()` / `.as_observable_cache()`, and close the entire pipeline in one call via `ClosePipe`:
+
 ```blood
 namespace breactive_docs_example
 
-priv fn identity_i64(n: i64) -> i64 { n }
+priv fn asc_i64(a: i64, b: i64) -> Ordering { a.cmp(b) }
 
-priv fn example_observable_view() fails { CollectionError } {
-    let source = SourceList.new([3i64, 1i64, 2i64])
-    let conn = source.connect()?
-    let sorted = sort_list_by_key_fn(move conn, identity_i64)
-    let view = ObservableListView.new(move sorted)
-    let _pulled = view.sync()?
-    assert view.items() == [1i64, 2i64, 3i64]
+priv fn example_observable_view() -> () fails { CollectionError } {
+    // 1. Seed a SourceList with defer cleanup.
+    let source: SourceList<i64> = SourceList.new([3i64, 1i64, 2i64])
+    defer SourceList.close(move source)
 
+    // 2. Chain sort -> live view; ObservableListView.close closes every upstream stage.
+    let view = source
+        .stream()?
+        .sort_fn(asc_i64)
+        .as_observable_list()
+    defer ObservableListView.close(move view)
+
+    assert view.items()? == [1i64, 2i64, 3i64]
+
+    // 3. Subsequent source edits flow incrementally into the view.
     let _b = source.push(0i64)?
-    let _pulled2 = view.sync()?
-    assert view.items() == [0i64, 1i64, 2i64, 3i64]
-
-    let sorted_back = view.into_pipe()
-    let conn_back = sorted_back.into_upstream()
-    conn_back.close()
-    source.close()
+    assert view.items()? == [0i64, 1i64, 2i64, 3i64]
 }
 ```
 

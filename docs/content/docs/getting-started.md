@@ -17,7 +17,10 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "breactive", git: "https://github.com/six-tech/BReactive", tag: "v0.1.0" }
+        Dep {
+            name: "breactive"
+            source: .Git { url: "https://github.com/six-tech/BReactive", tag: "v0.1.0" }
+        }
     ]
     batches: [
         Batch { name: "my_app", include: ["src/*.blood"] }
@@ -52,12 +55,13 @@ See [Performance](./performance.md) and [Testing](./testing.md) for using `Diagn
 
 ## Key differences from Rust `dXn.Reactive`
 
-If you know the upstream Rust crate, four Blood-native design choices shape every example:
+If you know the upstream Rust crate, five Blood-native design choices shape every example:
 
-1. **Explicit linear lifetimes.** Handles such as `Signal`, `ReadSignal`, `Computed1`..`Computed3`, `SourceList`, `SourceCache`, `EventBus`, `Subscription`, `DisposeBag`, `ViewModelActivator`, `Effect`, and `DeliveryQueue` are `linear struct` types. Duplicate handles with `.share()` and release them with `.close()` or `.dispose()`. The compiler prevents forgotten teardowns.
-2. **Proposition 3 Dual API.** Collection and value operators offer both affine Layer A state machines (`CacheFilter`, `CacheKeyedSort`, `CachePage`, `CacheGroup`, `CacheJoin`, etc.) accepting inline second-class closures `{ x => ... }`, and composable Layer B pipes (`ChangePipe<C>`, `ValuePipe<T>`) accepting functor traits (`Predicate`, `Mapper`, `KeySelector`, `Comparer`) plus `*_fn` shorthands.
-3. **Typed effect errors, no unwinding.** Fallible operations declare `fails { ReactiveError }`, `fails { CommandError }`, or `fails { CollectionError }`. Direct signal reads and writes (`Signal.get`, `Signal.set`) do not return a `Result` wrapper because Blood avoids poisoned `std::sync::Mutex` wrappers on pure scalar access.
-4. **Deliberate non-goals.** `breactive` omits `rxrust` (`changes_rx`), open `dyn Any` downcasting (`of_type`/`AnyItem`), legacy `SortReason`, and `ConnectionStatus::{Errored, Completed}`.
+1. **Explicit linear lifetimes (with `defer`).** Thread-safe handles (`AtomicSignal`, `Signal`, `Computed1..3`, `SourceList`, `SourceCache`, `EventBus`, `Subscription`, `DisposeBag`, `ViewModelActivator`, `DeliveryQueue`, `SyncDelivery`) are `linear struct` types. Duplicate handles with `.share()` and pair creation with `defer Type.close(move handle)` so the compiler verifies zero leaks on every exit path.
+2. **Blood-native fast primitives.** For scalar values (`u8`..`u64`, `i8`..`i64`, `bool`, `f32`, `f64`), use lock-free `AtomicSignal<T>` / `AtomicComputed1..2` (5.3 ns R/W, 7.9 ns diamond read) across threads or zero-atomic non-linear `CellSignal<T>` / `CellComputed1..2` on a single UI thread. For monomorphized synchronous fan-out, use `EventSink<T>` with `SyncDelivery` / `SyncLinearDelivery` / `LocalDelivery`.
+3. **Fluent streams + Dual API.** Call `source.stream()?` to dot-chain operators (`.filter_fn(...)`, `.sort_fn(...)`, `.page(...)`, `.as_observable_list()`) with a single `ObservableListView.close(move view)` via `ClosePipe`. Under the hood, every operator also exposes zero-allocation Layer A state machines (`apply_into` with inline `{ x => ... }` closures) and Layer B `ChangePipe`/`ValuePipe` functor wrappers.
+4. **Typed effect errors, no unwinding.** Fallible operations declare `fails { ReactiveError }`, `fails { CommandError }`, or `fails { CollectionError }`. Direct signal reads and writes (`Signal.get`, `Signal.set`, `AtomicSignal.get`, `AtomicSignal.set`) return values directly without `PoisonError` wrappers.
+5. **Deliberate non-goals.** `breactive` omits `rxrust` (`changes_rx`), open `dyn Any` downcasting (`of_type`/`AnyItem`), legacy `SortReason`, and `ConnectionStatus::{Errored, Completed}`.
 
 ## A first ViewModel
 

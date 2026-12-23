@@ -394,6 +394,38 @@ priv fn fluent_is_passing(score: u64) -> bool { score >= 50 }
 priv fn fluent_desc_u64(a: u64, b: u64) -> Ordering { b.cmp(a) }
 priv fn fluent_score_key(x: u64) -> u64 { x }
 
+@derive(Copy, Eq, Hash, Show)
+priv struct HeroPerson {
+    id: u64
+    score: u64
+}
+
+priv fn hero_person_id(p: HeroPerson) -> u64 { p.id }
+priv fn hero_is_passing(p: HeroPerson) -> bool { p.score >= 50 }
+priv fn hero_highest_score(a: HeroPerson, b: HeroPerson) -> Ordering { b.score.cmp(a.score) }
+
+priv fn docs_hero_top_passing() -> Vec<HeroPerson> fails { CollectionError } {
+    let people: SourceCache<u64, HeroPerson> = SourceCache.new()
+    defer SourceCache.close(move people)
+
+    let top_two = people
+        .stream()?
+        .filter_fn(hero_is_passing)
+        .sort_keyed_fn(hero_highest_score)
+        .page(PageRequest.new(0, 2))
+        .as_observable_cache()
+    defer ObservableCacheView.close(move top_two)
+
+    let _batch = people.add_or_update_range([
+        HeroPerson { id: 1, score: 90 },
+        HeroPerson { id: 2, score: 35 },
+        HeroPerson { id: 3, score: 98 },
+        HeroPerson { id: 4, score: 75 },
+    ], hero_person_id)?
+
+    top_two.items()?
+}
+
 test "blood native: fluent AtomicSignal and CellSignal combine2_u64 and derive_u64" {
     let price = AtomicSignal.new(1250u64)
     let qty = AtomicSignal.new(4u64)
@@ -447,6 +479,9 @@ priv fn fluent_price_demo() -> u64 fails { ReactiveError } {
 }
 
 test "blood native: fluent SourceList.stream and SourceCache.stream dot-chaining with single close" {
+    let hero_res: Result<Vec<HeroPerson>, CollectionError> = try { docs_hero_top_passing()? }
+    assert hero_res is .Ok(hp) && hp.len() == 2 && hp[0].id == 3 && hp[1].id == 1
+
     let price_res: Result<u64, ReactiveError> = try { fluent_price_demo()? }
     assert price_res is .Ok(2500)
 

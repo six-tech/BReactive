@@ -171,13 +171,64 @@ pub fn diamond_demo() -> () fails { ReactiveError } {
 
 `Computed1`..`Computed3` are linear and not implicitly cloned. Close them with `Computed1.close`, `Computed2.close_signals` (or `close_diamond_1`), and `Computed3.close_signals`. Any `ReadSignal` previously taken via `read_signal()` remains safely readable, frozen at its last derived value.
 
+## Lock-free `AtomicSignal<T>` & `AtomicComputed1..2`
+
+For any 64-bit atomic scalar (`u8`..`u64`, `i8`..`i64`, `bool`, `f32`, `f64`, or any user type implementing `AtomicScalar`), `AtomicSignal<T>` (`src/atomic_signal.blood`) stores values in a cache-padded `Atomic<u64>` with **zero `Mutex`** and **zero staging `Channel`** (`5.33 ns` multi-writer `set` + `get`, `0.96 ns` single-writer):
+
+```blood
+priv fn multiply(a: u64, b: u64) -> u64 { a * b }
+
+pub fn atomic_price_demo() -> u64 fails { ReactiveError } {
+    // Lock-free cross-thread signals with automatic defer cleanup.
+    let price = AtomicSignal.new(1250u64)
+    defer AtomicSignal.close(move price)
+
+    let qty = AtomicSignal.new(4u64)
+    defer AtomicSignal.close(move qty)
+
+    // Fluent derivation on ReadAtomicSignal (zero Mutex, zero Channel).
+    let total = price.read_only().combine2_u64(qty.read_only(), multiply)
+    defer AtomicComputed2.close_signals(move total)
+
+    let _ch = qty.set(2u64)
+    total.get()? // 2500
+}
+```
+
+`AtomicSignal<T>` and `ReadAtomicSignal<T>` implement `Readable<T>`, support `set`, `set_single_writer`, `replace`, `version`, `changes()`, `values()`, and pair with `AtomicComputed1` / `AtomicComputed2` (`src/atomic_computed.blood`) for `7.91 ns` glitch-free diamond reads.
+
+## Single-thread `CellSignal<T>` & `CellComputed1..2`
+
+When state stays on a single thread (such as a UI loop), `CellSignal<T>`, `CellEpoch`, `CellComputed1`, and `CellComputed2` (`src/cell_reactive.blood`) use `std.cell.Cell<T>` (`T: Copy + Storable`) with **zero atomics**, **zero locks**, and **non-linear value semantics** (no `.close()` required):
+
+```blood
+priv fn multiply(a: u64, b: u64) -> u64 { a * b }
+
+pub fn cell_price_demo() -> u64 {
+    // Non-linear single-thread signals (~0.24 ns R/W, zero close() ceremony).
+    let price = CellSignal.new(1250u64)
+    let qty = CellSignal.new(4u64)
+    let total = price.combine2_u64(qty, multiply)
+
+    let _ch = qty.set(2u64)
+    total.get(price, qty) // 2500
+}
+```
+
+## Fluent derivation methods (`src/fluent.blood`)
+
+All three read handles expose fluent dot-chaining methods:
+- `ReadSignal`: `.derive(move f)`, `.derive_distinct(move f)`, `.derive_{u64,i64,bool,str}(fn)`, `.combine2(move other, move f)`, `.combine2_{u64,i64,bool,str}(move other, fn)`
+- `ReadAtomicSignal`: `.derive(move f)`, `.derive_distinct(move f)`, `.derive_{u64,i64,bool}(fn)`, `.combine2(move other, move f)`, `.combine2_{u64,i64,bool}(move other, fn)`
+- `CellSignal`: `.derive(move f)`, `.derive_{u64,i64,bool}(fn)`, `.combine2(other, move f)`, `.combine2_{u64,i64,bool}(other, fn)`
+
 ## Choosing a shape
 
 | Situation | Use |
 |---|---|
-| One value that changes over time | `Signal<T>` |
-| Read-only handle to a value | `ReadSignal<T>` |
-| Derived value from 1 to 3 inputs | `Computed1`..`Computed3` |
+| Cross-thread scalar (`u64`, `i64`, `bool`, `f64`, `AtomicScalar`) | `AtomicSignal<T>` / `ReadAtomicSignal<T>` + `AtomicComputed1..2` |
+| Single-thread / UI-thread `Copy` value (zero atomics, no `close()`) | `CellSignal<T>` + `CellComputed1..2` |
+| Cross-thread arbitrary heap/struct value (`str`, `Vec`, structs) | `Signal<T>` / `ReadSignal<T>` + `Computed1..3` |
 | Moment that must not replay ("saved") | [`EventBus<T>`](./commands-events.md) |
 | Many items with identity, filtering, or sorting | [`SourceCache` or `SourceList`](./collections-model.md) |
 

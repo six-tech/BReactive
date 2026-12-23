@@ -136,6 +136,19 @@ DeliveryMailbox.close(move rx)
 DeliveryQueue.close(move queue)
 ```
 
+## Monomorphized synchronous delivery (`src/sync_delivery.blood`)
+
+When you want Rust-style inline synchronous fan-out without per-subscriber channel round-trips, implement `EventSink<T>` (plus `LinearSink` for linear handlers owning `Shared<...>` handles):
+
+| Type | Thread safety | Use case |
+|---|---|---|
+| `SyncDelivery<T, S>` | Cross-thread (`linear`) | Inline fan-out to non-linear `Portable` `EventSink<T>` handlers |
+| `SyncLinearDelivery<T, S>` | Cross-thread (`linear`) | Inline fan-out to linear `EventSink<T> + LinearSink` handlers (`15.85 ns` 1-sub / `21.65 ns` 4-sub) |
+| `LocalDelivery<T, S>` | Single-thread | Zero-lock inline fan-out (`~2.19 ns` 4-sub, non-linear) |
+| `LocalDeliveryQueue<T>` | Single-thread | Zero-lock `VecDeque<T>` FIFO mailbox queue (`~6.22 ns` 4-sub, non-linear) |
+
+> **Non-reentrant contract for `SyncDelivery` / `SyncLinearDelivery`:** handlers run under the bus's single lock, so handlers must not push back into or unsubscribe from the same bus instance (use `DeliveryQueue<T>` when re-entrant pushes are needed).
+
 ## Non-goals and pitfalls
 
 - **No `rxrust` bridge.** `breactive` does not expose `changes_rx()`; compose with `ValuePipe<T>` and `ChangePipe<C>` directly.

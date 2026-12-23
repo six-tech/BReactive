@@ -9,9 +9,10 @@ The cost of an update is proportional to **what changed**, not to the size of th
 
 ## The three fast paths (Traps 1–3)
 
-### Trap 1 — `DeliveryQueue` 1-subscriber direct move and zero-copy `move`
+### Trap 1 — Packed-meta `DeliveryQueue` direct move & monomorphized `SyncDelivery`
 
-`DeliveryQueue<T>` (`src/delivery.blood`) stages writes through a single `inbox: Channel<T>` and commits in global FIFO order. When exactly one subscriber is attached, `push` and `push_single` move the value directly into that subscriber's channel with **zero clones** (verified zero heap allocations after warmup even for heap-backed `str` values longer than the 23-byte SSO threshold). `push_single` also supports non-`Clone` payloads (used by `EventBus.emit_single`). Across operators, `flatten_change_sets` and `poll_changes` move batches directly instead of cloning.
+- `DeliveryQueue<T>` (`src/delivery.blood`) packs `FAST_BIT`, `in_flight`, and `fast_pushed` into one cache-padded `Atomic<u64>`. When one subscriber is active, `push` and `push_single` move items directly into the bounded Vyukov ring with **zero Mutex locks and zero clones** (`18.92 ns`, verified zero heap allocations even for heap-backed `str` > 23 B), while `DeliveryMailbox.pop()` advances its single-consumer `popped` counter with a plain `.Release` store (zero RMW).
+- For synchronous monomorphized fan-out (the Blood counterpart to Rust's `Arc<dyn Fn(&T)>` callbacks), `src/sync_delivery.blood` provides `EventSink<T>` + `LinearSink` with thread-safe `SyncDelivery<T, S>` / `SyncLinearDelivery<T, S>` (`15.85 ns` 1-sub, `21.65 ns` 4-sub) and zero-lock single-thread `LocalDelivery<T, S>` (`2.19 ns` 4-sub) and `LocalDeliveryQueue<T>` (`6.22 ns` 4-sub).
 
 ### Trap 2 — Reusable scratch `Vec` buffers and `@budget(max_heap_allocs: 0)`
 
@@ -79,25 +80,25 @@ Layer A affine state machines retain pre-reserved scratch buffers across updates
 
 ## Benchmarks
 
-BReactive uses Blood's built-in `std.perf.Bencher` (not Criterion). All 10 benchmarks live in `benches/reactive_benches.blood`:
+BReactive uses Blood's built-in `std.perf.Bencher` (`-O3`, Blood `0.0.19 (#bf981923)`, Windows, AMD Ryzen 7 5800X, 7 samples) in `benches/reactive_benches.blood`, compared against equivalent thread-safe `dXn.Reactive` (`rustc 1.100.0`, `--release`) workloads on the same machine:
 
-| Benchmark | Measures |
-|---|---|
-| `bench_signal_write_read` | `Signal.set` + `Signal.get` loop |
-| `bench_computed_diamond_epoch` | `Computed2` diamond read hitting the `EpochWatch` fast path |
-| `bench_delivery_single_sub` | `DeliveryQueue` 1-subscriber direct-move fast path |
-| `bench_delivery_fanout_4` | `DeliveryQueue` 4-subscriber FIFO fan-out |
-| `bench_key_order_lookup_remove` | `KeyOrder<K>` ticketed lookup and lazy Fenwick removal |
-| `bench_list_edit_diff` | `diff_list_by_with` reusing `ListDiffWorkspace` |
-| `bench_cache_filter_sort_page_pipe` | `CacheFilter` + `CacheKeyedSort` + `CachePage` pipeline |
-| `bench_live_group_update` | `CacheGroup` incremental member update |
-| `bench_inner_join_update` | `CacheJoin` inner join steady-state update |
-| `bench_tree_reparent` | `CacheTree` reparenting in the flat `TreeSubNode` arena |
+| Benchmark | Measures | Blood `-O3` (ns/iter) | Rust `dXn.Reactive` (ns/iter) | Speedup vs Rust |
+|---|---|---:|---:|---:|
+| `bench_signal_write_read` | Thread-safe lock-free `AtomicSignal<u64>.set()` + `get()` | `5.33` | `9.7` | **1.82× faster** |
+| `bench_computed_diamond_epoch` | Thread-safe `AtomicComputed2` diamond unchanged-epoch `get()` | `7.91` | `11.9` | **1.50× faster** |
+| `bench_delivery_single_sub` | Thread-safe `SyncLinearDelivery<u64, S>` 1-sub `push` | `15.85` | `20.0` | **1.26× faster** |
+| `bench_delivery_fanout_4` | Thread-safe `SyncLinearDelivery<u64, S>` 4-sub `push` | `21.65` | `23.2` | **1.07× faster** |
+| `bench_inner_join_update` | 128-key `CacheJoin` inner join steady-state update | `109.1` | `455.3` | **4.17× faster** |
+| `bench_live_group_update` | 128-key `CacheGroup` incremental member update | `204.0` | `911.1` | **4.47× faster** |
+| `bench_list_edit_diff` | 256-item `diff_list_by_with` reusing `ListDiffWorkspace` | `384.1` | `696.0` | **1.81× faster** |
+| `bench_key_order_lookup_remove` | 512-key `KeyOrder<u64>` ticketed lookup and lazy Fenwick removal | `424.7` | N/A | — |
+| `bench_cache_filter_sort_page_pipe` | 128-key `CacheFilter` → `CacheKeyedSort` → `CachePage` pipeline | `1182.9` | `1530.6` | **1.29× faster** |
+| `bench_tree_reparent` | 64-node `CacheTree` reparenting in the flat `TreeSubNode` arena | `1507.8` | `795.1` | 0.53× (zero-`Arc`) |
 
 Run the suite with:
 
-```text
-blood bench -k bench_ --samples 5 benches/reactive_benches.blood
+```sh
+blood bench -k bench_ --samples 7 benches/reactive_benches.blood
 ```
 
 Next: [Troubleshooting](./troubleshooting.md).
