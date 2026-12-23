@@ -14,13 +14,6 @@ A full, pure-Blood port of [dXn.Reactive v1.1.1](https://github.com/dXnSix/dXn.R
 | **Collections Core** | `ChangeSet<C>`, `ListChange<T>`, `CacheChange<K, T>`, Fenwick-tree `KeyOrder<K>`, `SourceLock` (`Mutex.is_held_by_current_task` -> `CollectionError.NestedUpdate`), race-free `StartupConnection<C>`, `OrderedEmitter`, `KeyedChangeHub`, `edit_diff`, `SourceList<T>`, `SourceCache<K, T>`, `ChangePipe<C>`, and `ObservableList`/`ObservableCache` views. |
 | **Incremental Operators** | Filter, transform (sync, fallible, inline, many, `std.tasks` async), distinct, switch, merge, populate, option helpers, sort, keyed sort, page, virtualize, limit, stream control, `ref_count`, live/immutable groups, joins (`inner`/`left`/`right`/`full` + `*_join_many`), static/dynamic set combiners, flat-arena `CacheTree`/`TreeNode`, `Numeric` Neumaier aggregation, `true_for`, expiration, lifecycle disposal, and side-effects. |
 
-## Proposition 3 Dual API
-
-Every incremental operator is implemented **once** with zero duplicated algorithm logic:
-
-1. **Layer A (affine inline-closure state machines):** structs such as `CacheFilter`, `CacheKeyedSort`, `CachePage`, `CacheGroup`, `CacheJoin`, and `CacheTree` accept Blood's inline second-class closures (`apply(move batch) { x => ... }`) and retain reusable scratch `Vec` buffers (`apply_into` / `reserve`) for zero steady-state heap allocations.
-2. **Layer B (zero-cost generic `ChangePipe<C>` / `ValuePipe<T>` adapters):** thin wrappers parameterized by functor traits (`Predicate`, `StatePredicate`, `Mapper`, `FallibleMapper`, `KeySelector`, `Comparer`, `Numeric`) plus `*_fn` shorthands for stateless `fn` pointers.
-
 ## Quickstart (`namespace breactive`)
 
 Add `breactive` via the Blood CLI (once tagged) or directly in your `package.blood`:
@@ -63,13 +56,6 @@ pub fn price_example() -> u64 fails { breactive.ReactiveError } {
     }
 }
 ```
-
-## Non-Goals (Intentional Omissions)
-
-- `rxrust` interop (`changes_rx()`).
-- Open runtime `dyn Any` / `TypeId` downcasting (`AnyItem`, `of_type`, `panic_as_error`, `RunningTotal` `TypeId` hacks).
-- Unused DynamicData legacy stubs (`SortReason`, `ConnectionStatus::{Errored, Completed}`).
-- Any `unsafe`, `thread_local!`, `Rc`, `RefCell`, or `catch_unwind` code.
 
 ## Module Layout
 
