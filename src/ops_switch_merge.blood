@@ -1,0 +1,898 @@
+namespace breactive
+
+// ============================================================================
+// Private helpers (prefixed op_sw_)
+// ============================================================================
+
+priv fn op_sw_insert_key<K: std.Clone + std.Eq + std.Hash>(
+    mut order: KeyOrder<K>,
+    move key: K,
+    index: Option<u64>,
+) {
+    let target: u64 = index ?? order.len()
+    let _p: u64 = order.insert(target, move key)
+}
+
+priv fn op_sw_move_key<K: std.Clone + std.Eq + std.Hash>(
+    mut order: KeyOrder<K>,
+    key: K,
+    target_index: u64,
+) {
+    if order.index_of(key) is .Some(from) {
+        let _p: u64 = order.move_to(from, target_index)
+    } else {
+        let _p: u64 = order.insert(target_index, key.clone())
+    }
+}
+
+// ============================================================================
+// Layer A: Generation-gated Switch state machines (exact parity with switch.rs)
+// ============================================================================
+
+/// Materialized list switch state rejecting stale batches by generation.
+pub struct ListSwitchState<T> {
+    priv items: Vec<T>
+    priv version: u64
+    priv generation: u64
+    priv disposed: bool
+}
+
+pub fn ListSwitchState.new<T>() -> ListSwitchState<T> {
+    ListSwitchState { items: [], version: 0, generation: 0, disposed: false }
+}
+
+pub fn ListSwitchState.generation<T>(st: ListSwitchState<T>) -> u64 {
+    st.generation
+}
+
+pub fn ListSwitchState.is_disposed<T>(st: ListSwitchState<T>) -> bool {
+    st.disposed
+}
+
+/// Advances generation and returns a Clear batch when the previous inner held items.
+pub fn ListSwitchState.switch_next<T: std.Storable>(mut st: ListSwitchState<T>) -> (u64, Option<ChangeSet<ListChange<T>>>) {
+    if st.disposed {
+        return (st.generation, .None)
+    }
+    st.generation = st.generation.wrapping_add(1)
+    let clear_batch: Option<ChangeSet<ListChange<T>>> = if st.items.is_empty() {
+        .None
+    } else {
+        st.version = std.u64.saturating_add(st.version, 1)
+        let old: Vec<T> = std.mem.take(mut st.items)
+        .Some(ChangeSet.new([.Clear { old: move old }], st.version))
+    }
+    (st.generation, move clear_batch)
+}
+
+/// Applies an inner batch only if gen matches the active generation and not disposed.
+pub fn ListSwitchState.apply_inner<T: std.Clone>(
+    mut st: ListSwitchState<T>,
+    gen: u64,
+    move batch: ChangeSet<ListChange<T>>,
+) -> Option<ChangeSet<ListChange<T>>> {
+    if st.disposed || gen != st.generation || batch.changes.is_empty() {
+        return .None
+    }
+    apply_list_changes(mut st.items, batch.changes.view_of())
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move batch.changes, st.version))
+}
+
+pub fn ListSwitchState.dispose<T>(mut st: ListSwitchState<T>) {
+    st.disposed = true
+    st.items.clear()
+}
+
+/// Materialized cache switch state rejecting stale batches by generation.
+pub struct CacheSwitchState<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv version: u64
+    priv generation: u64
+    priv disposed: bool
+}
+
+pub fn CacheSwitchState.new<K, T>() -> CacheSwitchState<K, T> {
+    CacheSwitchState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        version: 0,
+        generation: 0,
+        disposed: false,
+    }
+}
+
+pub fn CacheSwitchState.generation<K, T>(st: CacheSwitchState<K, T>) -> u64 {
+    st.generation
+}
+
+pub fn CacheSwitchState.is_disposed<K, T>(st: CacheSwitchState<K, T>) -> bool {
+    st.disposed
+}
+
+pub fn CacheSwitchState.switch_next<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheSwitchState<K, T>,
+) -> (u64, Option<ChangeSet<CacheChange<K, T>>>) {
+    if st.disposed {
+        return (st.generation, .None)
+    }
+    st.generation = st.generation.wrapping_add(1)
+    let clear_batch: Option<ChangeSet<CacheChange<K, T>>> = if st.order.is_empty() {
+        .None
+    } else {
+        let prev: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(st.order.len())
+        let n: u64 = st.order.len()
+        for i in 0..n {
+            if st.order.get_view(i) is .Some(kv) {
+                let kc: K = clone_detached(kv)
+                if st.items.get_view(kc) is .Some(val) {
+                    prev.push(CacheEntry.new(move kc, clone_detached(val)))
+                }
+            }
+        }
+        st.items.clear()
+        st.order.clear()
+        st.version = std.u64.saturating_add(st.version, 1)
+        .Some(ChangeSet.new([.Clear { previous: move prev }], st.version))
+    }
+    (st.generation, move clear_batch)
+}
+
+pub fn CacheSwitchState.apply_inner<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut st: CacheSwitchState<K, T>,
+    gen: u64,
+    move batch: ChangeSet<CacheChange<K, T>>,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    if st.disposed || gen != st.generation || batch.changes.is_empty() {
+        return .None
+    }
+    apply_cache_changes(mut st.items, mut st.order, batch.changes.view_of())
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move batch.changes, st.version))
+}
+
+pub fn CacheSwitchState.dispose<K, T>(mut st: CacheSwitchState<K, T>) {
+    st.disposed = true
+    st.items.clear()
+    st.order.clear()
+}
+
+// ============================================================================
+// Layer B: Linear SourceSwitch pipes (clean previous-inner teardown + OrderedEmitter)
+// ============================================================================
+
+/// Switches between SourceList connections with clean previous-inner disposal and OrderedEmitter.
+pub linear struct ListSourceSwitch<T> {
+    priv state: ListSwitchState<T>
+    priv active: Option<ListConnection<T>>
+    priv active_gen: u64
+    priv emitter: OrderedEmitter<ChangeSet<ListChange<T>>>
+    priv output: DeliveryMailbox<ChangeSet<ListChange<T>>>
+}
+
+pub fn ListSourceSwitch.new<T: std.Portable>() -> ListSourceSwitch<T> {
+    let emitter: OrderedEmitter<ChangeSet<ListChange<T>>> = OrderedEmitter.new<ChangeSet<ListChange<T>>>()
+    let output: DeliveryMailbox<ChangeSet<ListChange<T>>> = emitter.subscribe()
+    ListSourceSwitch {
+        state: ListSwitchState.new<T>(),
+        active: .None,
+        active_gen: 0,
+        emitter,
+        output,
+    }
+}
+
+/// Switches to src, clearing previous items and closing the previous connection first.
+/// On connect() failure, reports error to on_error and leaves the switch empty until next switch_to.
+pub fn ListSourceSwitch.switch_to_with_errors<T: std.Clone + std.Portable + std.Storable>(
+    mut sw: ListSourceSwitch<T>,
+    src: SourceList<T>,
+    on_error: CollectionError -> (),
+) {
+    if sw.state.disposed {
+        return
+    }
+    let (gen, clear_opt) = sw.state.switch_next()
+    if clear_opt is .Some(clear_batch) {
+        sw.emitter.push(move clear_batch)
+    }
+    if std.mem.take(mut sw.active) is .Some(prev_conn) {
+        prev_conn.close()
+    }
+    match try { src.connect()? } {
+        .Ok(conn) => {
+            sw.active_gen = gen
+            match std.mem.replace(mut sw.active, .Some(move conn)) {
+                .Some(stale) => stale.close()
+                .None => {}
+            }
+        }
+        .Err(err) => {
+            sw.active_gen = gen
+            on_error(err)
+        }
+    }
+}
+
+pub fn ListSourceSwitch.switch_to<T: std.Clone + std.Portable + std.Storable>(
+    mut sw: ListSourceSwitch<T>,
+    src: SourceList<T>,
+) {
+    sw.switch_to_with_errors(src) { _err => {} }
+}
+
+pub fn ListSourceSwitch.has_pending<T: std.Portable + std.Storable>(sw: ListSourceSwitch<T>) -> bool {
+    if sw.output.has_pending() {
+        return true
+    }
+    match sw.active {
+        .Some(conn) => ChangePipe.has_pending(conn)
+        .None => false
+    }
+}
+
+pub fn ListSourceSwitch.poll<T: std.Clone + std.Portable + std.Storable>(
+    mut sw: ListSourceSwitch<T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if std.mem.take(mut sw.active) is .Some(conn) {
+        if ChangePipe.has_pending(conn) {
+            let poll_res: Result<Vec<ChangeSet<ListChange<T>>>, CollectionError> = try {
+                ChangePipe.poll_changes(mut conn)?
+            }
+            match move poll_res {
+                .Ok(incoming) => {
+                    for batch in move incoming {
+                        let cs_opt: Option<ChangeSet<ListChange<T>>> = sw.state.apply_inner(sw.active_gen, move batch)
+                        sw.emitter.push_some(move cs_opt)
+                    }
+                    match std.mem.replace(mut sw.active, .Some(move conn)) {
+                        .Some(stale) => stale.close()
+                        .None => {}
+                    }
+                }
+                .Err(err) => {
+                    match std.mem.replace(mut sw.active, .Some(move conn)) {
+                        .Some(stale) => stale.close()
+                        .None => {}
+                    }
+                    fail err
+                }
+            }
+        } else {
+            match std.mem.replace(mut sw.active, .Some(move conn)) {
+                .Some(stale) => stale.close()
+                .None => {}
+            }
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let _n: u64 = sw.output.drain_into(mut out)
+    out
+}
+
+impl<T: std.Clone + std.Portable + std.Storable> ChangePipe<ListChange<T>> for ListSourceSwitch<T> {
+    fn has_pending(s: ListSourceSwitch<T>) -> bool {
+        s.has_pending()
+    }
+
+    fn poll_changes(mut s: ListSourceSwitch<T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn ListSourceSwitch.close<T: std.Portable>(move sw: ListSourceSwitch<T>) {
+    let ListSourceSwitch { state: st, active, active_gen: _g, emitter, output } = sw
+    st.dispose()
+    match move active {
+        .Some(conn) => conn.close()
+        .None => {}
+    }
+    output.close()
+    emitter.close()
+}
+
+/// Switches between SourceCache connections with clean previous-inner disposal and OrderedEmitter.
+pub linear struct CacheSourceSwitch<K, T> {
+    priv state: CacheSwitchState<K, T>
+    priv active: Option<CacheConnection<K, T>>
+    priv active_gen: u64
+    priv emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>>
+    priv output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>>
+}
+
+pub fn CacheSourceSwitch.new<K: std.Portable, T: std.Portable>() -> CacheSourceSwitch<K, T> {
+    let emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>> = OrderedEmitter.new<ChangeSet<CacheChange<K, T>>>()
+    let output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>> = emitter.subscribe()
+    CacheSourceSwitch {
+        state: CacheSwitchState.new<K, T>(),
+        active: .None,
+        active_gen: 0,
+        emitter,
+        output,
+    }
+}
+
+pub fn CacheSourceSwitch.switch_to_with_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    mut sw: CacheSourceSwitch<K, T>,
+    src: SourceCache<K, T>,
+    on_error: CollectionError -> (),
+) {
+    if sw.state.disposed {
+        return
+    }
+    let (gen, clear_opt) = sw.state.switch_next()
+    if clear_opt is .Some(clear_batch) {
+        sw.emitter.push(move clear_batch)
+    }
+    if std.mem.take(mut sw.active) is .Some(prev_conn) {
+        prev_conn.close()
+    }
+    match try { src.connect()? } {
+        .Ok(conn) => {
+            sw.active_gen = gen
+            match std.mem.replace(mut sw.active, .Some(move conn)) {
+                .Some(stale) => stale.close()
+                .None => {}
+            }
+        }
+        .Err(err) => {
+            sw.active_gen = gen
+            on_error(err)
+        }
+    }
+}
+
+pub fn CacheSourceSwitch.switch_to<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    mut sw: CacheSourceSwitch<K, T>,
+    src: SourceCache<K, T>,
+) {
+    sw.switch_to_with_errors(src) { _err => {} }
+}
+
+pub fn CacheSourceSwitch.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    sw: CacheSourceSwitch<K, T>,
+) -> bool {
+    if sw.output.has_pending() {
+        return true
+    }
+    match sw.active {
+        .Some(conn) => ChangePipe.has_pending(conn)
+        .None => false
+    }
+}
+
+pub fn CacheSourceSwitch.poll<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    mut sw: CacheSourceSwitch<K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if std.mem.take(mut sw.active) is .Some(conn) {
+        if ChangePipe.has_pending(conn) {
+            let poll_res: Result<Vec<ChangeSet<CacheChange<K, T>>>, CollectionError> = try {
+                ChangePipe.poll_changes(mut conn)?
+            }
+            match move poll_res {
+                .Ok(incoming) => {
+                    for batch in move incoming {
+                        let cs_opt: Option<ChangeSet<CacheChange<K, T>>> = sw.state.apply_inner(sw.active_gen, move batch)
+                        sw.emitter.push_some(move cs_opt)
+                    }
+                    match std.mem.replace(mut sw.active, .Some(move conn)) {
+                        .Some(stale) => stale.close()
+                        .None => {}
+                    }
+                }
+                .Err(err) => {
+                    match std.mem.replace(mut sw.active, .Some(move conn)) {
+                        .Some(stale) => stale.close()
+                        .None => {}
+                    }
+                    fail err
+                }
+            }
+        } else {
+            match std.mem.replace(mut sw.active, .Some(move conn)) {
+                .Some(stale) => stale.close()
+                .None => {}
+            }
+        }
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let _n: u64 = sw.output.drain_into(mut out)
+    out
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable> ChangePipe<CacheChange<K, T>> for CacheSourceSwitch<K, T> {
+    fn has_pending(s: CacheSourceSwitch<K, T>) -> bool {
+        s.has_pending()
+    }
+
+    fn poll_changes(mut s: CacheSourceSwitch<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn CacheSourceSwitch.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(move sw: CacheSourceSwitch<K, T>) {
+    let CacheSourceSwitch { state: st, active, active_gen: _g, emitter, output } = sw
+    st.dispose()
+    match move active {
+        .Some(conn) => conn.close()
+        .None => {}
+    }
+    output.close()
+    emitter.close()
+}
+
+// ============================================================================
+// Layer A: Merge / MergeMany state machines (exact parity with merge.rs)
+// ============================================================================
+
+/// Merges multiple list streams in source order, preserving per-source contiguous offsets.
+pub struct ListMergeState<T> {
+    priv buckets: Vec<Vec<T>>
+    priv version: u64
+}
+
+pub fn ListMergeState.new<T>(source_count: u64) -> ListMergeState<T> {
+    let buckets: Vec<Vec<T>> = Vec.with_capacity<Vec<T>>(source_count)
+    for _ in 0..source_count {
+        buckets.push([])
+    }
+    ListMergeState { buckets, version: 0 }
+}
+
+priv fn op_sw_bucket_offset<T>(buckets: [Vec<T>], source_index: u64) -> u64 {
+    let limit: u64 = if source_index < buckets.len() { source_index } else { buckets.len() }
+    let sum: u64 = 0
+    for i in 0..limit {
+        sum += buckets[i].len()
+    }
+    sum
+}
+
+pub fn ListMergeState.apply_from<T: std.Clone + std.Storable>(
+    mut st: ListMergeState<T>,
+    source_index: u64,
+    batch: ChangeSet<ListChange<T>>,
+) -> Option<ChangeSet<ListChange<T>>> {
+    if source_index >= st.buckets.len() || batch.changes.is_empty() {
+        return .None
+    }
+    let off: u64 = op_sw_bucket_offset(st.buckets.view_of(), source_index)
+    let out: Vec<ListChange<T>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let n: u64 = st.buckets[source_index].len()
+                let idx: u64 = if index < n { index } else { n }
+                let _ok: bool = try {
+                    st.buckets[source_index].insert(idx, item.clone())?
+                    true
+                } catch { NotFound { .. } => false }
+                out.push(.Add { index: off + idx, item: item.clone() })
+            }
+            .AddRange { index, items } => {
+                if !items.is_empty() {
+                    let n: u64 = st.buckets[source_index].len()
+                    let idx: u64 = if index < n { index } else { n }
+                    let i_off: u64 = 0
+                    for x in items {
+                        let _ok: bool = try {
+                            st.buckets[source_index].insert(idx + i_off, x.clone())?
+                            true
+                        } catch { NotFound { .. } => false }
+                        i_off += 1
+                    }
+                    out.push(.AddRange { index: off + idx, items: items.clone() })
+                }
+            }
+            .Replace { index, old, new } => {
+                if index < st.buckets[source_index].len() {
+                    st.buckets[source_index][index] = new.clone()
+                    out.push(.Replace { index: off + index, old: old.clone(), new: new.clone() })
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.buckets[source_index].len() {
+                    st.buckets[source_index][index] = item.clone()
+                    out.push(.Refresh { index: off + index, item: item.clone() })
+                }
+            }
+            .Move { from, to, item } => {
+                let n: u64 = st.buckets[source_index].len()
+                if from < n && to < n && from != to {
+                    if st.buckets[source_index].try_remove(from) is .Some(moved) {
+                        let dst: u64 = if to < st.buckets[source_index].len() { to } else { st.buckets[source_index].len() }
+                        let _ok: bool = try {
+                            st.buckets[source_index].insert(dst, move moved)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        out.push(.Move { from: off + from, to: off + dst, item: item.clone() })
+                    }
+                }
+            }
+            .Remove { index, old } => {
+                if index < st.buckets[source_index].len() {
+                    let _rm: Option<T> = st.buckets[source_index].try_remove(index)
+                    out.push(.Remove { index: off + index, old: old.clone() })
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.buckets[source_index].len()
+                if index < n && !old.is_empty() {
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    let removed: Vec<T> = []
+                    for i in index..end_idx {
+                        removed.push(st.buckets[source_index][i].clone())
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.buckets[source_index].swap(index + i, end_idx + i)
+                    }
+                    st.buckets[source_index].truncate(n - rem_len)
+                    out.push(.RemoveRange { index: off + index, old: move removed })
+                }
+            }
+            .Clear { .. } => {
+                if !st.buckets[source_index].is_empty() {
+                    let removed: Vec<T> = std.mem.take(mut st.buckets[source_index])
+                    out.push(.RemoveRange { index: off, old: move removed })
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        st.version = std.u64.saturating_add(st.version, 1)
+        .Some(ChangeSet.new(move out, st.version))
+    }
+}
+
+/// Merges multiple keyed cache streams. Duplicate keys resolve by stream order (first wins)
+/// or by custom comparator in apply_from_by.
+pub struct CacheMergeState<K, T> {
+    priv sources: Vec<Map<K, T>>
+    priv orders: Vec<KeyOrder<K>>
+    priv result: Map<K, T>
+    priv version: u64
+}
+
+pub fn CacheMergeState.new<K, T>(source_count: u64) -> CacheMergeState<K, T> {
+    let sources: Vec<Map<K, T>> = Vec.with_capacity<Map<K, T>>(source_count)
+    let orders: Vec<KeyOrder<K>> = Vec.with_capacity<KeyOrder<K>>(source_count)
+    for _ in 0..source_count {
+        sources.push(Map.new<K, T>())
+        orders.push(KeyOrder.new<K>())
+    }
+    CacheMergeState {
+        sources,
+        orders,
+        result: Map.new<K, T>(),
+        version: 0,
+    }
+}
+
+priv fn op_sw_collect_touched_cache_keys<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    batch: ChangeSet<CacheChange<K, T>>,
+    existing_order: KeyOrder<K>,
+) -> Vec<K> {
+    let touched: Vec<K> = []
+    let seen: Set<K> = Set.new<K>()
+    for ch in batch.changes {
+        match ch {
+            .Add { key, .. } => {
+                if seen.insert(key.clone()) { touched.push(key.clone()) }
+            }
+            .Update { key, .. } => {
+                if seen.insert(key.clone()) { touched.push(key.clone()) }
+            }
+            .Refresh { key, .. } => {
+                if seen.insert(key.clone()) { touched.push(key.clone()) }
+            }
+            .Move { key, .. } => {
+                if seen.insert(key.clone()) { touched.push(key.clone()) }
+            }
+            .Remove { key, .. } => {
+                if seen.insert(key.clone()) { touched.push(key.clone()) }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let n: u64 = existing_order.len()
+                    for i in 0..n {
+                        if existing_order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if seen.insert(kc.clone()) {
+                                touched.push(move kc)
+                            }
+                        }
+                    }
+                } else {
+                    for entry in previous {
+                        if seen.insert(entry.key.clone()) {
+                            touched.push(entry.key.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    touched
+}
+
+pub fn CacheMergeState.apply_from_by<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut st: CacheMergeState<K, T>,
+    source_index: u64,
+    batch: ChangeSet<CacheChange<K, T>>,
+    use_cmp: bool,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    if source_index >= st.sources.len() || batch.changes.is_empty() {
+        return .None
+    }
+    let touched: Vec<K> = op_sw_collect_touched_cache_keys(batch, st.orders[source_index])
+    apply_cache_changes(mut st.sources[source_index], mut st.orders[source_index], batch.changes.view_of())
+    let out: Vec<CacheChange<K, T>> = []
+    for key in move touched {
+        let winner: Option<T> = .None
+        for s_idx in 0..st.sources.len() {
+            let cand_opt: Option<T> = match st.sources[s_idx].get_view(key) {
+                .Some(c) => .Some(clone_detached(c))
+                .None => .None
+            }
+            if cand_opt is .Some(cand) {
+                match winner {
+                    .None => winner = .Some(move cand)
+                    .Some(best) => {
+                        if use_cmp && (cmp(cand, best) is .Less) {
+                            winner = .Some(move cand)
+                        }
+                    }
+                }
+            }
+        }
+        let prev: Option<T> = st.result.get_cloned(key)
+        match (move prev, move winner) {
+            (.None, .None) => {}
+            (.None, .Some(cur)) => {
+                st.result.insert(key.clone(), cur.clone())
+                out.push(.Add { key: move key, current: move cur, current_index: .None })
+            }
+            (.Some(p), .None) => {
+                let _rm: Option<T> = st.result.remove(key)
+                out.push(.Remove { key: move key, previous: move p, previous_index: .None })
+            }
+            (.Some(p), .Some(cur)) => {
+                if p != cur {
+                    st.result.insert(key.clone(), cur.clone())
+                    out.push(.Update {
+                        key: move key,
+                        current: move cur,
+                        previous: move p,
+                        current_index: .None,
+                        previous_index: .None,
+                    })
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        st.version = std.u64.saturating_add(st.version, 1)
+        .Some(ChangeSet.new(move out, st.version))
+    }
+}
+
+pub fn CacheMergeState.apply_from<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut st: CacheMergeState<K, T>,
+    source_index: u64,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    st.apply_from_by(source_index, batch, false) { _a, _b => .Equal }
+}
+
+// ============================================================================
+// Layer B: Binary & Many Merge ChangePipes via OrderedEmitter
+// ============================================================================
+
+/// Merges two list ChangePipes into one ordered output via OrderedEmitter.
+pub linear struct ListMergePipe<P1, P2, T> {
+    priv left: P1
+    priv right: P2
+    priv state: ListMergeState<T>
+    priv emitter: OrderedEmitter<ChangeSet<ListChange<T>>>
+    priv output: DeliveryMailbox<ChangeSet<ListChange<T>>>
+}
+
+pub fn ListMergePipe.new<P1: ?Discard + ChangePipe<ListChange<T>>, P2: ?Discard + ChangePipe<ListChange<T>>, T: std.Portable>(
+    move left: P1,
+    move right: P2,
+) -> ListMergePipe<P1, P2, T> {
+    let emitter: OrderedEmitter<ChangeSet<ListChange<T>>> = OrderedEmitter.new<ChangeSet<ListChange<T>>>()
+    let output: DeliveryMailbox<ChangeSet<ListChange<T>>> = emitter.subscribe()
+    ListMergePipe { left, right, state: ListMergeState.new<T>(2), emitter, output }
+}
+
+pub fn ListMergePipe.has_pending<P1: ?Discard + ChangePipe<ListChange<T>>, P2: ?Discard + ChangePipe<ListChange<T>>, T: std.Portable>(
+    s: ListMergePipe<P1, P2, T>,
+) -> bool {
+    s.output.has_pending() || ChangePipe.has_pending(s.left) || ChangePipe.has_pending(s.right)
+}
+
+pub fn ListMergePipe.poll<P1: ?Discard + ChangePipe<ListChange<T>>, P2: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone + std.Portable + std.Storable>(
+    mut s: ListMergePipe<P1, P2, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if ChangePipe.has_pending(s.left) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.left)?
+        for b in move batches {
+            s.emitter.push_some(s.state.apply_from(0, b))
+        }
+    }
+    if ChangePipe.has_pending(s.right) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.right)?
+        for b in move batches {
+            s.emitter.push_some(s.state.apply_from(1, b))
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let _n: u64 = s.output.drain_into(mut out)
+    out
+}
+
+/// Merges two cache ChangePipes (left wins duplicate keys) via OrderedEmitter.
+pub linear struct CacheMergePipe<P1, P2, K, T> {
+    priv left: P1
+    priv right: P2
+    priv state: CacheMergeState<K, T>
+    priv emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>>
+    priv output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>>
+}
+
+pub fn CacheMergePipe.new<P1: ?Discard + ChangePipe<CacheChange<K, T>>, P2: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Portable, T: std.Portable>(
+    move left: P1,
+    move right: P2,
+) -> CacheMergePipe<P1, P2, K, T> {
+    let emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>> = OrderedEmitter.new<ChangeSet<CacheChange<K, T>>>()
+    let output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>> = emitter.subscribe()
+    CacheMergePipe { left, right, state: CacheMergeState.new<K, T>(2), emitter, output }
+}
+
+pub fn CacheMergePipe.has_pending<P1: ?Discard + ChangePipe<CacheChange<K, T>>, P2: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Portable, T: std.Portable>(
+    s: CacheMergePipe<P1, P2, K, T>,
+) -> bool {
+    s.output.has_pending() || ChangePipe.has_pending(s.left) || ChangePipe.has_pending(s.right)
+}
+
+pub fn CacheMergePipe.poll<P1: ?Discard + ChangePipe<CacheChange<K, T>>, P2: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable>(
+    mut s: CacheMergePipe<P1, P2, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if ChangePipe.has_pending(s.left) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.left)?
+        for b in move batches {
+            s.emitter.push_some(s.state.apply_from(0, b))
+        }
+    }
+    if ChangePipe.has_pending(s.right) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.right)?
+        for b in move batches {
+            s.emitter.push_some(s.state.apply_from(1, b))
+        }
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let _n: u64 = s.output.drain_into(mut out)
+    out
+}
+
+/// Merges a Vec of SourceList connections via OrderedEmitter.
+pub linear struct ListMergeManyPipe<T> {
+    priv pipes: Vec<ListConnection<T>>
+    priv state: ListMergeState<T>
+    priv emitter: OrderedEmitter<ChangeSet<ListChange<T>>>
+    priv output: DeliveryMailbox<ChangeSet<ListChange<T>>>
+}
+
+pub fn merge_list_change_sets<T: std.Clone + std.Portable + std.Storable>(
+    sources: [SourceList<T>],
+) -> ListMergeManyPipe<T> fails { CollectionError } {
+    let n: u64 = sources.len()
+    let pipes: Vec<ListConnection<T>> = Vec.new_linear<ListConnection<T>>()
+    for i in 0..n {
+        let conn: ListConnection<T> = sources[i].connect() catch {
+            err => {
+                std.Vec.drain_with(move pipes) { move c => c.close() }
+                fail err
+            }
+        }
+        pipes.push_linear(move conn)
+    }
+    let emitter: OrderedEmitter<ChangeSet<ListChange<T>>> = OrderedEmitter.new<ChangeSet<ListChange<T>>>()
+    let output: DeliveryMailbox<ChangeSet<ListChange<T>>> = emitter.subscribe()
+    ListMergeManyPipe { pipes, state: ListMergeState.new<T>(n), emitter, output }
+}
+
+pub fn ListMergeManyPipe.poll<T: std.Clone + std.Portable + std.Storable>(
+    mut s: ListMergeManyPipe<T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.pipes[i])?
+            for b in move batches {
+                s.emitter.push_some(s.state.apply_from(i, b))
+            }
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let _cnt: u64 = s.output.drain_into(mut out)
+    out
+}
+
+pub fn ListMergeManyPipe.close<T: std.Portable>(move s: ListMergeManyPipe<T>) {
+    let ListMergeManyPipe { pipes, state: _st, emitter, output } = s
+    std.Vec.drain_with(move pipes) { move c => c.close() }
+    output.close()
+    emitter.close()
+}
+
+/// Merges a Vec of SourceCache connections (first stream wins, or custom comparator).
+pub linear struct CacheMergeManyPipe<K, T> {
+    priv pipes: Vec<CacheConnection<K, T>>
+    priv state: CacheMergeState<K, T>
+    priv emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>>
+    priv output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>>
+}
+
+pub fn merge_cache_change_sets<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    sources: [SourceCache<K, T>],
+) -> CacheMergeManyPipe<K, T> fails { CollectionError } {
+    let n: u64 = sources.len()
+    let pipes: Vec<CacheConnection<K, T>> = Vec.new_linear<CacheConnection<K, T>>()
+    for i in 0..n {
+        let conn: CacheConnection<K, T> = sources[i].connect() catch {
+            err => {
+                std.Vec.drain_with(move pipes) { move c => c.close() }
+                fail err
+            }
+        }
+        pipes.push_linear(move conn)
+    }
+    let emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>> = OrderedEmitter.new<ChangeSet<CacheChange<K, T>>>()
+    let output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>> = emitter.subscribe()
+    CacheMergeManyPipe { pipes, state: CacheMergeState.new<K, T>(n), emitter, output }
+}
+
+pub fn CacheMergeManyPipe.poll_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable>(
+    mut s: CacheMergeManyPipe<K, T>,
+    use_cmp: bool,
+    cmp: (T, T) -> Ordering,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.pipes[i])?
+            for b in move batches {
+                s.emitter.push_some(s.state.apply_from_by(i, b, use_cmp, cmp))
+            }
+        }
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let _cnt: u64 = s.output.drain_into(mut out)
+    out
+}
+
+pub fn CacheMergeManyPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable>(
+    mut s: CacheMergeManyPipe<K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    s.poll_by(false) { _a, _b => .Equal }?
+}
+
+pub fn CacheMergeManyPipe.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    move s: CacheMergeManyPipe<K, T>,
+) {
+    let CacheMergeManyPipe { pipes, state: _st, emitter, output } = s
+    std.Vec.drain_with(move pipes) { move c => c.close() }
+    output.close()
+    emitter.close()
+}

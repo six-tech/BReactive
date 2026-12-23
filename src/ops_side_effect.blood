@@ -1,0 +1,502 @@
+namespace breactive
+
+/// Functor trait receiving one change item before forwarding its batch.
+pub trait ChangeAction<C> {
+    fn call_change(mut s: Self, change: C)
+}
+
+/// Functor trait receiving a whole ChangeSet batch before forwarding it.
+pub trait BatchAction<C> {
+    fn call_batch(mut s: Self, batch: ChangeSet<C>)
+}
+
+/// Functor trait receiving one flattened ListItemChange before forwarding its batch.
+pub trait ItemChangeAction<T> {
+    fn call_item_change(mut s: Self, change: ListItemChange<T>)
+}
+
+/// Stateless fn-pointer wrapper implementing ChangeAction<C>.
+@derive(Copy)
+pub struct FnChangeAction<C> {
+    pub func: fn(C) -> ()
+}
+
+pub fn FnChangeAction.new<C>(func: fn(C) -> ()) -> FnChangeAction<C> {
+    FnChangeAction { func }
+}
+
+impl<C> ChangeAction<C> for FnChangeAction<C> {
+    fn call_change(mut s: FnChangeAction<C>, change: C) {
+        let f: fn(C) -> () = s.func
+        f(change)
+    }
+}
+
+/// Stateless fn-pointer wrapper implementing BatchAction<C>.
+@derive(Copy)
+pub struct FnBatchAction<C> {
+    pub func: fn(ChangeSet<C>) -> ()
+}
+
+pub fn FnBatchAction.new<C>(func: fn(ChangeSet<C>) -> ()) -> FnBatchAction<C> {
+    FnBatchAction { func }
+}
+
+impl<C> BatchAction<C> for FnBatchAction<C> {
+    fn call_batch(mut s: FnBatchAction<C>, batch: ChangeSet<C>) {
+        let f: fn(ChangeSet<C>) -> () = s.func
+        f(batch)
+    }
+}
+
+/// Stateless fn-pointer wrapper implementing ItemChangeAction<T>.
+@derive(Copy)
+pub struct FnItemChangeAction<T> {
+    pub func: fn(ListItemChange<T>) -> ()
+}
+
+pub fn FnItemChangeAction.new<T>(func: fn(ListItemChange<T>) -> ()) -> FnItemChangeAction<T> {
+    FnItemChangeAction { func }
+}
+
+impl<T> ItemChangeAction<T> for FnItemChangeAction<T> {
+    fn call_item_change(mut s: FnItemChangeAction<T>, change: ListItemChange<T>) {
+        let f: fn(ListItemChange<T>) -> () = s.func
+        f(change)
+    }
+}
+
+// ---------- Layer A: Pure expansion / tap helpers ----------
+
+/// Expands a list ChangeSet into one ListItemChange record per affected item.
+pub fn flatten_list_item_changes_into<T: std.Clone>(
+    batch: ChangeSet<ListChange<T>>,
+    mut out: Vec<ListItemChange<T>>,
+) {
+    let last_known_index: u64 = 0
+    for change in batch.changes {
+        match change {
+            .Add { index, item } => {
+                last_known_index = index
+                out.push(ListItemChange {
+                    reason: .Add,
+                    current: item.clone(),
+                    previous: .None,
+                    current_index: .Some(index),
+                    previous_index: .None,
+                })
+            }
+            .Replace { index, old, new } => {
+                last_known_index = index
+                out.push(ListItemChange {
+                    reason: .Replace,
+                    current: new.clone(),
+                    previous: .Some(old.clone()),
+                    current_index: .Some(index),
+                    previous_index: .Some(index),
+                })
+            }
+            .Move { from, to, item } => {
+                last_known_index = to
+                out.push(ListItemChange {
+                    reason: .Move,
+                    current: item.clone(),
+                    previous: .None,
+                    current_index: .Some(to),
+                    previous_index: .Some(from),
+                })
+            }
+            .Remove { index, old } => {
+                last_known_index = index
+                out.push(ListItemChange {
+                    reason: .Remove,
+                    current: old.clone(),
+                    previous: .None,
+                    current_index: .Some(index),
+                    previous_index: .None,
+                })
+            }
+            .Refresh { index, item } => {
+                last_known_index = index
+                out.push(ListItemChange {
+                    reason: .Refresh,
+                    current: item.clone(),
+                    previous: .None,
+                    current_index: .Some(index),
+                    previous_index: .None,
+                })
+            }
+            .AddRange { index, items } => {
+                let offset: u64 = 0
+                for item in items {
+                    let current_index: u64 = std.u64.saturating_add(index, offset)
+                    out.push(ListItemChange {
+                        reason: .Add,
+                        current: item.clone(),
+                        previous: .None,
+                        current_index: .Some(current_index),
+                        previous_index: .None,
+                    })
+                    last_known_index = std.u64.saturating_add(current_index, 1)
+                    offset += 1
+                }
+            }
+            .RemoveRange { index, old } => {
+                let offset: u64 = 0
+                for item in old {
+                    let current_index: u64 = std.u64.saturating_add(index, offset)
+                    out.push(ListItemChange {
+                        reason: .Remove,
+                        current: item.clone(),
+                        previous: .None,
+                        current_index: .Some(current_index),
+                        previous_index: .None,
+                    })
+                    last_known_index = std.u64.saturating_add(current_index, 1)
+                    offset += 1
+                }
+            }
+            .Clear { old } => {
+                let idx: u64 = last_known_index
+                for item in old {
+                    out.push(ListItemChange {
+                        reason: .Remove,
+                        current: item.clone(),
+                        previous: .None,
+                        current_index: .Some(idx),
+                        previous_index: .None,
+                    })
+                    idx = std.u64.saturating_add(idx, 1)
+                    last_known_index = idx
+                }
+            }
+        }
+    }
+}
+
+pub fn flatten_list_item_changes<T: std.Clone>(batch: ChangeSet<ListChange<T>>) -> Vec<ListItemChange<T>> {
+    let out: Vec<ListItemChange<T>> = []
+    flatten_list_item_changes_into(batch, mut out)
+    out
+}
+
+priv fn remove_first_eq<T: std.Eq>(mut target: Vec<T>, item: T) {
+    let n: u64 = target.len()
+    for i in 0..n {
+        if target[i] == item {
+            let _r: Option<T> = target.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Applies cache changes to a flat mirror Vec (matching upstream clone_into_vec).
+pub fn apply_cache_clone_changes<K, T: std.Clone + std.Eq>(mut target: Vec<T>, changes: [CacheChange<K, T>]) {
+    for change in changes {
+        match change {
+            .Add { current, .. } => target.push(current.clone())
+            .Update { current, previous, .. } => {
+                remove_first_eq(mut target, previous)
+                target.push(current.clone())
+            }
+            .Remove { previous, .. } => {
+                remove_first_eq(mut target, previous)
+            }
+            .Clear { previous } => {
+                for entry in previous {
+                    remove_first_eq(mut target, entry.value)
+                }
+            }
+            .Refresh { .. } | .Move { .. } => {}
+        }
+    }
+}
+
+/// Concatenates buffered batches into one batch carrying the last batch's version.
+pub fn flatten_buffer<C: std.Clone>(updates: [ChangeSet<C>]) -> Option<ChangeSet<C>> {
+    if updates.is_empty() {
+        return .None
+    }
+    let changes: Vec<C> = []
+    let last_version: u64 = 0
+    for batch in updates {
+        last_version = batch.version
+        for c in batch.changes {
+            changes.push(c.clone())
+        }
+    }
+    if changes.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new(move changes, last_version))
+    }
+}
+
+/// Layer A tap: invokes action on the whole batch before returning it unchanged (zero copy move).
+pub fn tap_on_changes<C>(move batch: ChangeSet<C>, action: ChangeSet<C> -> ()) -> ChangeSet<C> {
+    action(batch)
+    move batch
+}
+
+/// Layer A tap: invokes action on each change in order before returning the batch unchanged.
+pub fn tap_for_each_change<C>(move batch: ChangeSet<C>, action: C -> ()) -> ChangeSet<C> {
+    for change in batch.changes {
+        action(change)
+    }
+    move batch
+}
+
+/// Layer A tap: expands list changes into item records, invokes action on each, and returns batch unchanged.
+pub fn tap_for_each_item_change<T: std.Clone>(
+    move batch: ChangeSet<ListChange<T>>,
+    action: ListItemChange<T> -> (),
+) -> ChangeSet<ListChange<T>> {
+    let items: Vec<ListItemChange<T>> = flatten_list_item_changes(batch)
+    for item_change in items {
+        action(item_change)
+    }
+    move batch
+}
+
+// ---------- Layer B: Thin generic ChangePipe & ValuePipe wrappers ----------
+
+pub linear struct OnChangesPipe<P, A> {
+    priv pipe: P
+    priv action: A
+}
+
+pub fn OnChangesPipe.new<C, P: ChangePipe<C> + ?Discard, A: BatchAction<C>>(
+    move pipe: P,
+    move action: A,
+) -> OnChangesPipe<P, A> {
+    OnChangesPipe { pipe, action }
+}
+
+pub fn OnChangesPipe.has_pending<C, P: ChangePipe<C> + ?Discard, A>(p: OnChangesPipe<P, A>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn OnChangesPipe.poll<C, P: ChangePipe<C> + ?Discard, A: BatchAction<C>>(
+    mut p: OnChangesPipe<P, A>,
+) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        BatchAction.call_batch(mut p.action, batch)
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn OnChangesPipe.into_pipe<P: ?Discard, A>(move p: OnChangesPipe<P, A>) -> P {
+    let OnChangesPipe { pipe, action: _a } = p
+    move pipe
+}
+
+pub fn on_changes_fn<C, P: ChangePipe<C> + ?Discard>(
+    move pipe: P,
+    func: fn(ChangeSet<C>) -> (),
+) -> OnChangesPipe<P, FnBatchAction<C>> {
+    OnChangesPipe.new(move pipe, FnBatchAction.new(func))
+}
+
+pub linear struct ForEachChangePipe<P, A> {
+    priv pipe: P
+    priv action: A
+}
+
+pub fn ForEachChangePipe.new<C, P: ChangePipe<C> + ?Discard, A: ChangeAction<C>>(
+    move pipe: P,
+    move action: A,
+) -> ForEachChangePipe<P, A> {
+    ForEachChangePipe { pipe, action }
+}
+
+pub fn ForEachChangePipe.has_pending<C, P: ChangePipe<C> + ?Discard, A>(p: ForEachChangePipe<P, A>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ForEachChangePipe.poll<C, P: ChangePipe<C> + ?Discard, A: ChangeAction<C>>(
+    mut p: ForEachChangePipe<P, A>,
+) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        for change in batch.changes {
+            ChangeAction.call_change(mut p.action, change)
+        }
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn ForEachChangePipe.into_pipe<P: ?Discard, A>(move p: ForEachChangePipe<P, A>) -> P {
+    let ForEachChangePipe { pipe, action: _a } = p
+    move pipe
+}
+
+pub fn for_each_change_fn<C, P: ChangePipe<C> + ?Discard>(
+    move pipe: P,
+    func: fn(C) -> (),
+) -> ForEachChangePipe<P, FnChangeAction<C>> {
+    ForEachChangePipe.new(move pipe, FnChangeAction.new(func))
+}
+
+pub linear struct ForEachItemChangePipe<T, P, A> {
+    priv pipe: P
+    priv action: A
+    priv scratch: Vec<ListItemChange<T>>
+}
+
+pub fn ForEachItemChangePipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>>(
+    move pipe: P,
+    move action: A,
+) -> ForEachItemChangePipe<T, P, A> {
+    ForEachItemChangePipe { pipe, action, scratch: [] }
+}
+
+pub fn ForEachItemChangePipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, A>(
+    p: ForEachItemChangePipe<T, P, A>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ForEachItemChangePipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>>(
+    mut p: ForEachItemChangePipe<T, P, A>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move batches {
+        p.scratch.clear()
+        flatten_list_item_changes_into(batch, mut p.scratch)
+        for ic in p.scratch {
+            ItemChangeAction.call_item_change(mut p.action, ic)
+        }
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn ForEachItemChangePipe.into_pipe<T, P: ?Discard, A>(move p: ForEachItemChangePipe<T, P, A>) -> P {
+    let ForEachItemChangePipe { pipe, action: _a, scratch: _s } = p
+    move pipe
+}
+
+pub fn for_each_item_change_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(ListItemChange<T>) -> (),
+) -> ForEachItemChangePipe<T, P, FnItemChangeAction<T>> {
+    ForEachItemChangePipe.new(move pipe, FnItemChangeAction.new(func))
+}
+
+pub linear struct ListFlattenItemChangesPipe<T, P> {
+    priv pipe: P
+    priv strip_indexes: bool
+    priv scratch: Vec<ListItemChange<T>>
+}
+
+pub fn ListFlattenItemChangesPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    strip_indexes: bool,
+) -> ListFlattenItemChangesPipe<T, P> {
+    ListFlattenItemChangesPipe { pipe, strip_indexes, scratch: [] }
+}
+
+pub fn ListFlattenItemChangesPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    p: ListFlattenItemChangesPipe<T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListFlattenItemChangesPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListFlattenItemChangesPipe<T, P>,
+) -> Vec<ListItemChange<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ListItemChange<T>> = []
+    for batch in move batches {
+        p.scratch.clear()
+        flatten_list_item_changes_into(batch, mut p.scratch)
+        let n: u64 = p.scratch.len()
+        for j in 0..n {
+            if p.strip_indexes {
+                out.push(p.scratch[j].to_without_indexes())
+            } else {
+                out.push(p.scratch[j].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn ListFlattenItemChangesPipe.into_pipe<T, P: ?Discard>(move p: ListFlattenItemChangesPipe<T, P>) -> P {
+    let ListFlattenItemChangesPipe { pipe, strip_indexes: _st, scratch: _sc } = p
+    move pipe
+}
+
+pub linear struct CacheFlattenChangesPipe<P> {
+    priv pipe: P
+}
+
+pub fn CacheFlattenChangesPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+) -> CacheFlattenChangesPipe<P> {
+    CacheFlattenChangesPipe { pipe }
+}
+
+pub fn CacheFlattenChangesPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    p: CacheFlattenChangesPipe<P>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheFlattenChangesPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheFlattenChangesPipe<P>,
+) -> Vec<CacheChange<K, T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<CacheChange<K, T>> = []
+    for batch in move batches {
+        Vec.append_move(mut out, move batch.changes)
+    }
+    out
+}
+
+pub fn CacheFlattenChangesPipe.into_pipe<P: ?Discard>(move p: CacheFlattenChangesPipe<P>) -> P {
+    let CacheFlattenChangesPipe { pipe } = p
+    move pipe
+}
+
+impl<C, P: ChangePipe<C> + ?Discard, A: BatchAction<C>> ChangePipe<C> for OnChangesPipe<P, A> {
+    fn has_pending(s: OnChangesPipe<P, A>) -> bool { OnChangesPipe.has_pending(s) }
+    fn poll_changes(mut s: OnChangesPipe<P, A>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        OnChangesPipe.poll(mut s)?
+    }
+}
+
+impl<C, P: ChangePipe<C> + ?Discard, A: ChangeAction<C>> ChangePipe<C> for ForEachChangePipe<P, A> {
+    fn has_pending(s: ForEachChangePipe<P, A>) -> bool { ForEachChangePipe.has_pending(s) }
+    fn poll_changes(mut s: ForEachChangePipe<P, A>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        ForEachChangePipe.poll(mut s)?
+    }
+}
+
+impl<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>> ChangePipe<ListChange<T>> for ForEachItemChangePipe<T, P, A> {
+    fn has_pending(s: ForEachItemChangePipe<T, P, A>) -> bool { ForEachItemChangePipe.has_pending(s) }
+    fn poll_changes(mut s: ForEachItemChangePipe<T, P, A>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ForEachItemChangePipe.poll(mut s)?
+    }
+}

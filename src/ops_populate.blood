@@ -1,0 +1,731 @@
+namespace breactive
+
+// ============================================================================
+// Adapter options & updater replay helpers (exact parity with populate/)
+// ============================================================================
+
+/// Bounds for ValuePipe -> ChangeSet adapters (size limit and expiration interval).
+@derive(Copy, Eq, Show)
+pub struct ChangeSetAdapterOptions {
+    pub limit_size_to: Option<u64>
+    pub expire_after_ns: Option<u64>
+    pub polling_interval_ns: Option<u64>
+}
+
+pub fn ChangeSetAdapterOptions.default_options() -> ChangeSetAdapterOptions {
+    ChangeSetAdapterOptions {
+        limit_size_to: .None,
+        expire_after_ns: .None,
+        polling_interval_ns: .None,
+    }
+}
+
+pub fn ChangeSetAdapterOptions.limit(size: u64) -> ChangeSetAdapterOptions {
+    assert size > 0
+    ChangeSetAdapterOptions {
+        limit_size_to: .Some(size),
+        expire_after_ns: .None,
+        polling_interval_ns: .None,
+    }
+}
+
+pub fn ChangeSetAdapterOptions.with_expire_after(
+    options: ChangeSetAdapterOptions,
+    ttl_ns: u64,
+    polling_interval_ns: Option<u64>,
+) -> ChangeSetAdapterOptions {
+    ChangeSetAdapterOptions {
+        limit_size_to: options.limit_size_to,
+        expire_after_ns: .Some(ttl_ns),
+        polling_interval_ns,
+    }
+}
+
+/// Replays a list change slice into a ListUpdater inside one atomic edit.
+pub fn apply_list_changes_to_updater<T: std.Clone + std.Storable>(
+    mut items: ListUpdater<T>,
+    changes: [ListChange<T>],
+) {
+    for ch in changes {
+        match ch {
+            .Add { index, item } => { let _ok: bool = items.insert(index, item.clone()) }
+            .AddRange { index, items: range } => { let _ok: bool = items.insert_range(index, range.clone()) }
+            .Replace { index, new, .. } => { let _old: Option<T> = items.replace(index, new.clone()) }
+            .Move { from, to, .. } => { let _ok: bool = items.move_item(from, to) }
+            .Remove { index, .. } => { let _old: Option<T> = items.remove(index) }
+            .RemoveRange { index, old } => { let _old: Option<Vec<T>> = items.remove_range(index, old.len()) }
+            .Refresh { index, item } => { let _ok: bool = items.refresh_with(index, item.clone()) }
+            .Clear { .. } => items.clear()
+        }
+    }
+}
+
+/// Replays a cache change slice into a CacheUpdater preserving keys and positions.
+pub fn apply_cache_changes_to_updater<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut cache: CacheUpdater<K, T>,
+    changes: [CacheChange<K, T>],
+) {
+    for ch in changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                cache.add_or_update_key_at(key.clone(), current.clone(), current_index)
+            }
+            .Update { key, current, current_index, .. } => {
+                cache.add_or_update_key_at(key.clone(), current.clone(), current_index)
+            }
+            .Refresh { key, .. } => {
+                let _ok: bool = cache.refresh_key(key)
+            }
+            .Move { key, current, current_index, .. } => {
+                if !cache.move_key(key, current_index) {
+                    cache.add_or_update_key_at(key.clone(), current.clone(), .Some(current_index))
+                }
+            }
+            .Remove { key, .. } => {
+                let _old: Option<T> = cache.remove_key(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    cache.clear()
+                } else {
+                    for entry in previous {
+                        let _old: Option<T> = cache.remove_key(entry.key)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// One-shot populate_into / populate_from helpers
+// ============================================================================
+
+/// Drains pending batches from pipe and applies each atomically into dst.
+pub fn populate_list_into<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut pipe: P,
+    dst: SourceList<T>,
+) -> u64 fails { CollectionError } {
+    let applied: u64 = 0
+    if ChangePipe.has_pending(pipe) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut pipe)?
+        for batch in move batches {
+            let _res: ChangeSet<ListChange<T>> = dst.edit { mut u =>
+                apply_list_changes_to_updater(mut u, batch.changes.view_of())
+            }?
+            applied += 1
+        }
+    }
+    applied
+}
+
+/// Drains pending batches from cache pipe and applies each atomically into dst.
+pub fn populate_cache_into<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut pipe: P,
+    dst: SourceCache<K, T>,
+) -> u64 fails { CollectionError } {
+    let applied: u64 = 0
+    if ChangePipe.has_pending(pipe) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut pipe)?
+        for batch in move batches {
+            let _res: ChangeSet<CacheChange<K, T>> = dst.edit { mut u =>
+                apply_cache_changes_to_updater(mut u, batch.changes.view_of())
+            }?
+            applied += 1
+        }
+    }
+    applied
+}
+
+/// Pulls values from value pipe and appends them into dst in one atomic edit.
+pub fn populate_list_from<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<T>>(
+    mut pipe: P,
+    dst: SourceList<T>,
+) -> u64 fails { CollectionError } {
+    let added: u64 = 0
+    if ValuePipe.has_pending(pipe) {
+        let vals: Vec<T> = ValuePipe.poll_values(mut pipe) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        added = vals.len()
+        if added > 0 {
+            let _res: ChangeSet<ListChange<T>> = dst.add_range(move vals)?
+        }
+    }
+    added
+}
+
+/// Pulls Vec<T> batches from value pipe and appends each range into dst.
+pub fn populate_list_from_batches<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<Vec<T>>>(
+    mut pipe: P,
+    dst: SourceList<T>,
+) -> u64 fails { CollectionError } {
+    let added: u64 = 0
+    if ValuePipe.has_pending(pipe) {
+        let batches: Vec<Vec<T>> = ValuePipe.poll_values(mut pipe) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        for items in move batches {
+            added += items.len()
+            if !items.is_empty() {
+                let _res: ChangeSet<ListChange<T>> = dst.add_range(move items)?
+            }
+        }
+    }
+    added
+}
+
+/// Pulls values from value pipe and upserts them into dst using key_fn.
+pub fn populate_cache_from<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<T>>(
+    mut pipe: P,
+    dst: SourceCache<K, T>,
+    key_fn: T -> K,
+) -> u64 fails { CollectionError } {
+    let added: u64 = 0
+    if ValuePipe.has_pending(pipe) {
+        let vals: Vec<T> = ValuePipe.poll_values(mut pipe) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        added = vals.len()
+        if added > 0 {
+            let _res: ChangeSet<CacheChange<K, T>> = dst.add_or_update_range(move vals, key_fn)?
+        }
+    }
+    added
+}
+
+/// Pulls Vec<T> batches from value pipe and upserts each batch into dst using key_fn.
+pub fn populate_cache_from_batches<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<Vec<T>>>(
+    mut pipe: P,
+    dst: SourceCache<K, T>,
+    key_fn: T -> K,
+) -> u64 fails { CollectionError } {
+    let added: u64 = 0
+    if ValuePipe.has_pending(pipe) {
+        let batches: Vec<Vec<T>> = ValuePipe.poll_values(mut pipe) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        for items in move batches {
+            added += items.len()
+            if !items.is_empty() {
+                let _res: ChangeSet<CacheChange<K, T>> = dst.add_or_update_range(move items, key_fn)?
+            }
+        }
+    }
+    added
+}
+
+// ============================================================================
+// Retry-safe Populators (keeps contended/nested batches in FIFO queue)
+// ============================================================================
+
+/// Retry-safe list populator preserving batch order across temporary contention.
+pub linear struct ListPopulator<T, P> {
+    priv pipe: P
+    priv dst: SourceList<T>
+    priv pending: std.VecDeque<ChangeSet<ListChange<T>>>
+}
+
+pub fn ListPopulator.new<T: std.Portable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move pipe: P,
+    dst: SourceList<T>,
+) -> ListPopulator<T, P> {
+    ListPopulator {
+        pipe,
+        dst: dst.share(),
+        pending: std.VecDeque.new<ChangeSet<ListChange<T>>>(),
+    }
+}
+
+pub fn ListPopulator.pending_count<T, P: ?Discard>(p: ListPopulator<T, P>) -> u64 {
+    p.pending.len()
+}
+
+pub fn ListPopulator.step_collect_errors<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut p: ListPopulator<T, P>,
+) -> (u64, Vec<CollectionError>) {
+    let errs: Vec<CollectionError> = []
+    if ChangePipe.has_pending(p.pipe) {
+        match try { ChangePipe.poll_changes(mut p.pipe)? } {
+            .Ok(batches) => {
+                for b in move batches {
+                    p.pending.push_back(move b)
+                }
+            }
+            .Err(err) => errs.push(err)
+        }
+    }
+    let applied: u64 = 0
+    loop {
+        if p.pending.pop_front() is .Some(batch) {
+            let res: Result<ChangeSet<ListChange<T>>, CollectionError> = try {
+                p.dst.edit { mut u => apply_list_changes_to_updater(mut u, batch.changes.view_of()) }?
+            }
+            match res {
+                .Ok(_) => applied += 1
+                .Err(.Poisoned) => errs.push(.Poisoned)
+                .Err(err) => {
+                    p.pending.push_front(move batch)
+                    errs.push(err)
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    (applied, move errs)
+}
+
+pub fn ListPopulator.step_with_errors<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut p: ListPopulator<T, P>,
+    on_error: CollectionError -> (),
+) -> u64 {
+    let (applied, errs) = p.step_collect_errors()
+    for err in errs {
+        on_error(err)
+    }
+    applied
+}
+
+pub fn ListPopulator.close<T: std.Portable, P: ?Discard>(move p: ListPopulator<T, P>, close_pipe: (move P) -> ()) {
+    let ListPopulator { pipe, dst, pending: _q } = p
+    dst.close()
+    close_pipe(move pipe)
+}
+
+/// Retry-safe cache populator preserving batch order across temporary contention.
+pub linear struct CachePopulator<K, T, P> {
+    priv pipe: P
+    priv dst: SourceCache<K, T>
+    priv pending: std.VecDeque<ChangeSet<CacheChange<K, T>>>
+}
+
+pub fn CachePopulator.new<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move pipe: P,
+    dst: SourceCache<K, T>,
+) -> CachePopulator<K, T, P> {
+    CachePopulator {
+        pipe,
+        dst: dst.share(),
+        pending: std.VecDeque.new<ChangeSet<CacheChange<K, T>>>(),
+    }
+}
+
+pub fn CachePopulator.pending_count<K, T, P: ?Discard>(p: CachePopulator<K, T, P>) -> u64 {
+    p.pending.len()
+}
+
+pub fn CachePopulator.step_collect_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut p: CachePopulator<K, T, P>,
+) -> (u64, Vec<CollectionError>) {
+    let errs: Vec<CollectionError> = []
+    if ChangePipe.has_pending(p.pipe) {
+        match try { ChangePipe.poll_changes(mut p.pipe)? } {
+            .Ok(batches) => {
+                for b in move batches {
+                    p.pending.push_back(move b)
+                }
+            }
+            .Err(err) => errs.push(err)
+        }
+    }
+    let applied: u64 = 0
+    loop {
+        if p.pending.pop_front() is .Some(batch) {
+            let res: Result<ChangeSet<CacheChange<K, T>>, CollectionError> = try {
+                p.dst.edit { mut u => apply_cache_changes_to_updater(mut u, batch.changes.view_of()) }?
+            }
+            match res {
+                .Ok(_) => applied += 1
+                .Err(.Poisoned) => errs.push(.Poisoned)
+                .Err(err) => {
+                    p.pending.push_front(move batch)
+                    errs.push(err)
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    (applied, move errs)
+}
+
+pub fn CachePopulator.step_with_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut p: CachePopulator<K, T, P>,
+    on_error: CollectionError -> (),
+) -> u64 {
+    let (applied, errs) = p.step_collect_errors()
+    for err in errs {
+        on_error(err)
+    }
+    applied
+}
+
+pub fn CachePopulator.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard>(
+    move p: CachePopulator<K, T, P>,
+    close_pipe: (move P) -> (),
+) {
+    let CachePopulator { pipe, dst, pending: _q } = p
+    dst.close()
+    close_pipe(move pipe)
+}
+
+// ============================================================================
+// Layer A: ValuePipe -> ChangeSet state machines
+// ============================================================================
+
+/// Pure list adapter state turning scalar values/batches into ChangeSet<ListChange<T>>
+/// with optional size-limit eviction.
+pub struct ListValueAdapterState<T> {
+    priv items: Vec<T>
+    priv version: u64
+    priv limit_size_to: Option<u64>
+}
+
+pub fn ListValueAdapterState.new<T>(options: ChangeSetAdapterOptions) -> ListValueAdapterState<T> {
+    ListValueAdapterState {
+        items: [],
+        version: 0,
+        limit_size_to: options.limit_size_to,
+    }
+}
+
+priv fn op_pop_trim_list<T: std.Clone + std.Storable>(
+    mut st: ListValueAdapterState<T>,
+) -> Option<ListChange<T>> from {} {
+    if st.limit_size_to is .Some(limit) {
+        if st.items.len() > limit {
+            let excess: u64 = st.items.len() - limit
+            let evicted: Vec<T> = Vec.with_capacity<T>(excess)
+            for i in 0..excess {
+                evicted.push(clone_detached(st.items[i]))
+            }
+            let keep: u64 = st.items.len() - excess
+            for i in 0..keep {
+                st.items.swap(i, i + excess)
+            }
+            st.items.truncate(keep)
+            if evicted.len() == 1 {
+                return .Some(.Remove { index: 0, old: clone_detached(evicted[0]) })
+            } else {
+                return .Some(.RemoveRange { index: 0, old: move evicted })
+            }
+        }
+    }
+    .None
+}
+
+pub fn ListValueAdapterState.push_value<T: std.Clone + std.Storable>(
+    mut st: ListValueAdapterState<T>,
+    move item: T,
+) -> ChangeSet<ListChange<T>> from {} {
+    let owned: T = clone_detached(item)
+    let idx: u64 = st.items.len()
+    st.items.push(owned.clone())
+    let out: Vec<ListChange<T>> = [.Add { index: idx, item: move owned }]
+    if op_pop_trim_list(mut st) is .Some(ev) {
+        out.push(move ev)
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    ChangeSet.new(move out, st.version)
+}
+
+pub fn ListValueAdapterState.push_batch<T: std.Clone + std.Storable>(
+    mut st: ListValueAdapterState<T>,
+    move items: Vec<T>,
+) -> Option<ChangeSet<ListChange<T>>> from {} {
+    if items.is_empty() {
+        return .None
+    }
+    let idx: u64 = st.items.len()
+    let owned: Vec<T> = Vec.with_capacity<T>(items.len())
+    for x in move items {
+        let c: T = clone_detached(x)
+        st.items.push(c.clone())
+        owned.push(move c)
+    }
+    let out: Vec<ListChange<T>> = [.AddRange { index: idx, items: move owned }]
+    if op_pop_trim_list(mut st) is .Some(ev) {
+        out.push(move ev)
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+/// Pure cache adapter state turning scalar values/batches into ChangeSet<CacheChange<K, T>>
+/// with optional LRU-like oldest-entry size eviction.
+pub struct CacheValueAdapterState<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv version: u64
+    priv limit_size_to: Option<u64>
+}
+
+pub fn CacheValueAdapterState.new<K, T>(options: ChangeSetAdapterOptions) -> CacheValueAdapterState<K, T> {
+    CacheValueAdapterState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        version: 0,
+        limit_size_to: options.limit_size_to,
+    }
+}
+
+priv fn op_pop_trim_cache<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheValueAdapterState<K, T>,
+) -> Vec<CacheChange<K, T>> from {} {
+    let evicted: Vec<CacheChange<K, T>> = []
+    if st.limit_size_to is .Some(limit) {
+        loop {
+            if st.order.len() <= limit {
+                break
+            }
+            let oldest_opt: Option<K> = match st.order.get_view(0) {
+                .Some(kv) => .Some(clone_detached(kv))
+                .None => .None
+            }
+            match move oldest_opt {
+                .Some(oldest_k) => {
+                    let _rm_o: Option<u64> = st.order.remove(oldest_k)
+                    if st.items.remove(oldest_k) is .Some(prev) {
+                        evicted.push(.Remove {
+                            key: clone_detached(oldest_k),
+                            previous: clone_detached(prev),
+                            previous_index: .Some(0),
+                        })
+                    }
+                }
+                .None => break
+            }
+        }
+    }
+    evicted
+}
+
+pub fn CacheValueAdapterState.upsert_value<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheValueAdapterState<K, T>,
+    move item: T,
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> from {} {
+    let owned: T = clone_detached(item)
+    let key: K = clone_detached(key_fn(owned))
+    let out: Vec<CacheChange<K, T>> = []
+    if st.items.replace(key.clone(), owned.clone()) is .Some(prev) {
+        let prev_idx: Option<u64> = st.order.index_of(key)
+        let cur_idx: u64 = st.order.push(key.clone())
+        out.push(.Update {
+            key: move key,
+            current: move owned,
+            previous: clone_detached(prev),
+            current_index: .Some(cur_idx),
+            previous_index: prev_idx,
+        })
+    } else {
+        let cur_idx: u64 = st.order.push(key.clone())
+        out.push(.Add {
+            key: move key,
+            current: move owned,
+            current_index: .Some(cur_idx),
+        })
+    }
+    let evicted: Vec<CacheChange<K, T>> = op_pop_trim_cache(mut st)
+    for ev in move evicted {
+        out.push(move ev)
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    ChangeSet.new(move out, st.version)
+}
+
+pub fn CacheValueAdapterState.upsert_batch<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheValueAdapterState<K, T>,
+    move items: Vec<T>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
+    if items.is_empty() {
+        return .None
+    }
+    let out: Vec<CacheChange<K, T>> = []
+    for item in move items {
+        let owned: T = clone_detached(item)
+        let key: K = clone_detached(key_fn(owned))
+        if st.items.replace(key.clone(), owned.clone()) is .Some(prev) {
+            let prev_idx: Option<u64> = st.order.index_of(key)
+            let cur_idx: u64 = st.order.push(key.clone())
+            out.push(.Update {
+                key: move key,
+                current: move owned,
+                previous: clone_detached(prev),
+                current_index: .Some(cur_idx),
+                previous_index: prev_idx,
+            })
+        } else {
+            let cur_idx: u64 = st.order.push(key.clone())
+            out.push(.Add {
+                key: move key,
+                current: move owned,
+                current_index: .Some(cur_idx),
+            })
+        }
+    }
+    let evicted: Vec<CacheChange<K, T>> = op_pop_trim_cache(mut st)
+    for ev in move evicted {
+        out.push(move ev)
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+// ============================================================================
+// Layer B: ValuePipe -> ChangePipe adapters
+// ============================================================================
+
+/// Adapts a ValuePipe<T> into a ChangePipe<ListChange<T>>.
+pub linear struct ValueToListChangeSetPipe<P, T> {
+    priv upstream: P
+    priv state: ListValueAdapterState<T>
+}
+
+pub fn ValueToListChangeSetPipe.new<P: ?Discard + ValuePipe<T>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueToListChangeSetPipe<P, T> {
+    ValueToListChangeSetPipe { upstream, state: ListValueAdapterState.new<T>(options) }
+}
+
+pub fn ValueToListChangeSetPipe.has_pending<P: ?Discard + ValuePipe<T>, T>(s: ValueToListChangeSetPipe<P, T>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ValueToListChangeSetPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable>(
+    mut s: ValueToListChangeSetPipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
+        re => match re {
+            .Disposed => fail .Disposed
+            _ => fail .Poisoned
+        }
+    }
+    if vals.is_empty() {
+        return []
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    if s.state.push_batch(move vals) is .Some(cs) {
+        out.push(move cs)
+    }
+    out
+}
+
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable> ChangePipe<ListChange<T>> for ValueToListChangeSetPipe<P, T> {
+    fn has_pending(s: ValueToListChangeSetPipe<P, T>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ValueToListChangeSetPipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        let out: Vec<ChangeSet<ListChange<T>>> = []
+        if ValuePipe.has_pending(s.upstream) {
+            let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
+                re => match re {
+                    .Disposed => fail .Disposed
+                    _ => fail .Poisoned
+                }
+            }
+            if !vals.is_empty() {
+                if s.state.push_batch(move vals) is .Some(cs) {
+                    out.push(move cs)
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Adapts a ValuePipe<T> into a ChangePipe<CacheChange<K, T>> using an OwnedMapper key selector.
+pub linear struct ValueToCacheChangeSetPipe<P, K, T, KS> {
+    priv upstream: P
+    priv state: CacheValueAdapterState<K, T>
+    priv key_selector: KS
+}
+
+pub fn ValueToCacheChangeSetPipe.new<P: ?Discard + ValuePipe<T>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueToCacheChangeSetPipe<P, K, T, KS> {
+    ValueToCacheChangeSetPipe {
+        upstream,
+        state: CacheValueAdapterState.new<K, T>(options),
+        key_selector,
+    }
+}
+
+pub fn ValueToCacheChangeSetPipe.has_pending<P: ?Discard + ValuePipe<T>, K, T, KS>(
+    s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ValueToCacheChangeSetPipe.poll<P: ?Discard + ValuePipe<T>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS: std.Clone + OwnedMapper<T, K>>(
+    mut s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let ks: KS = s.key_selector.clone()
+    let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
+        re => match re {
+            .Disposed => fail .Disposed
+            _ => fail .Poisoned
+        }
+    }
+    if vals.is_empty() {
+        return []
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    if s.state.upsert_batch(move vals, { item => clone_detached(ks.map_owned(item)) }) is .Some(cs) {
+        out.push(move cs)
+    }
+    out
+}
+
+impl<P: ?Discard + ValuePipe<T>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS: std.Clone + OwnedMapper<T, K>> ChangePipe<CacheChange<K, T>> for ValueToCacheChangeSetPipe<P, K, T, KS> {
+    fn has_pending(s: ValueToCacheChangeSetPipe<P, K, T, KS>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ValueToCacheChangeSetPipe<P, K, T, KS>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let ks: KS = s.key_selector.clone()
+        let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        if vals.is_empty() {
+            return []
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        if s.state.upsert_batch(move vals, { item => clone_detached(ks.map_owned(item)) }) is .Some(cs) {
+            out.push(move cs)
+        }
+        out
+    }
+}

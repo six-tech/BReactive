@@ -1,0 +1,3151 @@
+namespace breactive
+
+/// Snapshot of one cache group: group key paired with its (key, item) entries in source order.
+@derive(Eq, Show)
+pub struct ImmutableCacheGroup<K, T, GK> {
+    pub key: GK
+    pub key_values: Vec<CacheEntry<K, T>>
+}
+
+pub fn ImmutableCacheGroup.new<K, T, GK>(
+    move key: GK,
+    move key_values: Vec<CacheEntry<K, T>>,
+) -> ImmutableCacheGroup<K, T, GK> {
+    ImmutableCacheGroup { key, key_values }
+}
+
+pub fn ImmutableCacheGroup.group_key<K, T, GK>(g: ImmutableCacheGroup<K, T, GK>) -> view GK from { g } {
+    g.key
+}
+
+pub fn ImmutableCacheGroup.entries<K, T, GK>(
+    g: ImmutableCacheGroup<K, T, GK>,
+) -> [CacheEntry<K, T>] from { g } {
+    g.key_values.view_of()
+}
+
+pub fn ImmutableCacheGroup.into_key_values<K, T, GK>(
+    move g: ImmutableCacheGroup<K, T, GK>,
+) -> Vec<CacheEntry<K, T>> {
+    g.key_values
+}
+
+pub fn ImmutableCacheGroup.len<K, T, GK>(g: ImmutableCacheGroup<K, T, GK>) -> u64 {
+    g.key_values.len()
+}
+
+pub fn ImmutableCacheGroup.is_empty<K, T, GK>(g: ImmutableCacheGroup<K, T, GK>) -> bool {
+    g.key_values.is_empty()
+}
+
+/// Snapshot of one list group: group key paired with its items in source order.
+@derive(Eq, Show)
+pub struct ImmutableListGroup<T, GK> {
+    pub key: GK
+    pub items: Vec<T>
+}
+
+pub fn ImmutableListGroup.new<T, GK>(move key: GK, move items: Vec<T>) -> ImmutableListGroup<T, GK> {
+    ImmutableListGroup { key, items }
+}
+
+pub fn ImmutableListGroup.group_key<T, GK>(g: ImmutableListGroup<T, GK>) -> view GK from { g } {
+    g.key
+}
+
+pub fn ImmutableListGroup.values<T, GK>(g: ImmutableListGroup<T, GK>) -> [T] from { g } {
+    g.items.view_of()
+}
+
+pub fn ImmutableListGroup.into_items<T, GK>(move g: ImmutableListGroup<T, GK>) -> Vec<T> {
+    g.items
+}
+
+pub fn ImmutableListGroup.len<T, GK>(g: ImmutableListGroup<T, GK>) -> u64 {
+    g.items.len()
+}
+
+pub fn ImmutableListGroup.is_empty<T, GK>(g: ImmutableListGroup<T, GK>) -> bool {
+    g.items.is_empty()
+}
+
+pub fn ImmutableListGroup.to_ray_group<T, GK>(move g: ImmutableListGroup<T, GK>) -> RayGroup<GK, T> {
+    RayGroup.new(move g.key, move g.items)
+}
+
+pub fn ImmutableListGroup.from_ray_group<T, GK>(move g: RayGroup<GK, T>) -> ImmutableListGroup<T, GK> {
+    ImmutableListGroup { key: g.key, items: g.items }
+}
+
+/// Groups cache entries into RayGroup values sorted by group key, preserving input order inside each group.
+pub fn group_cache_snapshot<K, T: std.Clone, GK: std.Clone + std.Eq + std.Ord + std.Hash>(
+    entries: [CacheEntry<K, T>],
+    key_fn: T -> GK,
+) -> Vec<RayGroup<GK, T>> {
+    let keys: Vec<GK> = []
+    let buckets: Map<GK, Vec<T>> = Map.new<GK, Vec<T>>()
+    for entry in entries {
+        let gk: GK = key_fn(entry.value)
+        if !buckets.contains(gk) {
+            keys.push(gk.clone())
+        }
+        buckets.push_entry(move gk, entry.value.clone())
+    }
+    keys.sort()
+    let out: Vec<RayGroup<GK, T>> = Vec.with_capacity<RayGroup<GK, T>>(keys.len())
+    for gk in move keys {
+        if buckets.remove(gk) is .Some(group_items) {
+            out.push(RayGroup.new(move gk, move group_items))
+        }
+    }
+    out
+}
+
+/// Groups cache entries into ImmutableCacheGroup snapshots ordered by first appearance.
+pub fn group_immutable_cache_snapshot<
+    K: std.Clone,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    entries: [CacheEntry<K, T>],
+    key_fn: T -> GK,
+) -> Vec<ImmutableCacheGroup<K, T, GK>> {
+    let keys: Vec<GK> = []
+    let buckets: Map<GK, Vec<CacheEntry<K, T>>> = Map.new<GK, Vec<CacheEntry<K, T>>>()
+    for entry in entries {
+        let gk: GK = key_fn(entry.value)
+        if !buckets.contains(gk) {
+            keys.push(gk.clone())
+        }
+        buckets.push_entry(move gk, entry.clone())
+    }
+    let out: Vec<ImmutableCacheGroup<K, T, GK>> = Vec.with_capacity<ImmutableCacheGroup<K, T, GK>>(keys.len())
+    for gk in move keys {
+        if buckets.remove(gk) is .Some(kvs) {
+            out.push(ImmutableCacheGroup.new(move gk, move kvs))
+        }
+    }
+    out
+}
+
+/// Groups list items into ImmutableListGroup snapshots using group_snapshot ordering.
+pub fn group_immutable_list_snapshot<T: std.Clone, GK: std.Clone + std.Eq + std.Ord + std.Hash>(
+    items: [T],
+    key_fn: T -> GK,
+) -> Vec<ImmutableListGroup<T, GK>> {
+    let raw: Vec<RayGroup<GK, T>> = group_snapshot(items, key_fn)
+    let out: Vec<ImmutableListGroup<T, GK>> = Vec.with_capacity<ImmutableListGroup<T, GK>>(raw.len())
+    for rg in move raw {
+        out.push(ImmutableListGroup.from_ray_group(move rg))
+    }
+    out
+}
+
+/// Live keyed group owned by CacheGroup (explicit monotonic id, zero pointer-equality hacks).
+pub struct LiveCacheGroup<K, T, GK> {
+    pub id: u64
+    pub key: GK
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv version: u64
+}
+
+pub fn LiveCacheGroup.new<K, T, GK>(id: u64, move key: GK, version: u64) -> LiveCacheGroup<K, T, GK> {
+    LiveCacheGroup {
+        id,
+        key,
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        version,
+    }
+}
+
+pub fn LiveCacheGroup.with_capacity<K, T, GK>(
+    id: u64,
+    move key: GK,
+    cap: u64,
+    version: u64,
+) -> LiveCacheGroup<K, T, GK> {
+    LiveCacheGroup {
+        id,
+        key,
+        items: Map.with_capacity<K, T>(cap),
+        order: KeyOrder.with_capacity<K>(cap),
+        version,
+    }
+}
+
+pub fn LiveCacheGroup.id<K, T, GK>(g: LiveCacheGroup<K, T, GK>) -> u64 {
+    g.id
+}
+
+pub fn LiveCacheGroup.group_key<K, T, GK>(g: LiveCacheGroup<K, T, GK>) -> view GK from { g } {
+    g.key
+}
+
+pub fn LiveCacheGroup.count<K, T, GK>(g: LiveCacheGroup<K, T, GK>) -> u64 {
+    g.items.len()
+}
+
+pub fn LiveCacheGroup.is_empty<K, T, GK>(g: LiveCacheGroup<K, T, GK>) -> bool {
+    g.items.is_empty()
+}
+
+pub fn LiveCacheGroup.version<K, T, GK>(g: LiveCacheGroup<K, T, GK>) -> u64 {
+    g.version
+}
+
+pub fn LiveCacheGroup.same_group<K, T, GK: std.Eq>(
+    a: LiveCacheGroup<K, T, GK>,
+    b: LiveCacheGroup<K, T, GK>,
+) -> bool {
+    a.id == b.id && a.key == b.key
+}
+
+pub fn LiveCacheGroup.lookup<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    g: LiveCacheGroup<K, T, GK>,
+    key: K,
+) -> Option<T> {
+    g.items.get_cloned(key)
+}
+
+pub fn LiveCacheGroup.lookup_view<K: std.Eq + std.Hash, T, GK>(
+    g: LiveCacheGroup<K, T, GK>,
+    key: K,
+) -> Option<view T> from { g } {
+    g.items.get_view(key)
+}
+
+pub fn LiveCacheGroup.contains_key<K: std.Eq + std.Hash, T, GK>(
+    g: LiveCacheGroup<K, T, GK>,
+    key: K,
+) -> bool {
+    g.items.contains(key)
+}
+
+pub fn LiveCacheGroup.keys<K: std.Clone, T, GK>(g: LiveCacheGroup<K, T, GK>) -> Vec<K> {
+    g.order.to_vec()
+}
+
+pub fn LiveCacheGroup.items<K: std.Eq + std.Hash, T: std.Clone, GK>(
+    g: LiveCacheGroup<K, T, GK>,
+) -> Vec<T> {
+    let n: u64 = g.order.len()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    let ks: [K] = g.order.as_slice()
+    for i in 0..n {
+        if g.items.get_cloned(ks[i]) is .Some(v) {
+            out.push(move v)
+        }
+    }
+    out
+}
+
+pub fn LiveCacheGroup.key_values<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    g: LiveCacheGroup<K, T, GK>,
+) -> Vec<CacheEntry<K, T>> {
+    let ks: Vec<K> = g.order.to_vec()
+    let out: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(ks.len())
+    for k in move ks {
+        if g.items.get_cloned(k) is .Some(v) {
+            out.push(CacheEntry.new(move k, move v))
+        }
+    }
+    out
+}
+
+/// Applies member changes directly to a LiveCacheGroup mirror.
+pub fn LiveCacheGroup.apply_changes<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    changes: [CacheChange<K, T>],
+    version: u64,
+) {
+    apply_cache_changes(mut g.items, mut g.order, changes)
+    if version > g.version {
+        g.version = version
+    }
+}
+
+/// Applies a ChangeSet batch directly to a LiveCacheGroup mirror.
+pub fn LiveCacheGroup.apply_batch<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) {
+    g.apply_changes(batch.changes.view_of(), batch.version)
+}
+
+/// Internal upsert helper keeping source-order position inside LiveCacheGroup.
+/// Exposed for sibling ops_join.blood reuse without duplicating group storage logic.
+pub fn LiveCacheGroup.upsert_at<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    move key: K,
+    move item: T,
+    target_index: u64,
+    version: u64,
+    mut pending: Vec<CacheChange<K, T>>,
+) {
+    let existing_idx: Option<u64> = g.order.index_of(key)
+    let clamped: u64 = if target_index < g.order.len() { target_index } else { g.order.len() }
+    match existing_idx {
+        .Some(prev_idx) => {
+            let prev_item: Option<T> = g.items.get_cloned(key)
+            g.items.insert(key.clone(), item.clone())
+            let final_idx: u64 = if prev_idx != clamped {
+                g.order.move_to(prev_idx, clamped)
+            } else {
+                prev_idx
+            }
+            if prev_item is .Some(prev) {
+                pending.push(.Update {
+                    key: move key,
+                    current: move item,
+                    previous: move prev,
+                    current_index: .Some(final_idx),
+                    previous_index: .Some(prev_idx),
+                })
+            } else {
+                pending.push(.Add {
+                    key: move key,
+                    current: move item,
+                    current_index: .Some(final_idx),
+                })
+            }
+        }
+        .None => {
+            let final_idx: u64 = g.order.insert(clamped, key.clone())
+            g.items.insert(key.clone(), item.clone())
+            pending.push(.Add {
+                key: move key,
+                current: move item,
+                current_index: .Some(final_idx),
+            })
+        }
+    }
+    if version > g.version {
+        g.version = version
+    }
+}
+
+/// Internal refresh helper for LiveCacheGroup (reused by ops_join.blood).
+pub fn LiveCacheGroup.refresh_item<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    move key: K,
+    move item: T,
+    version: u64,
+    mut pending: Vec<CacheChange<K, T>>,
+) {
+    let idx: Option<u64> = g.order.index_of(key)
+    g.items.insert(key.clone(), item.clone())
+    pending.push(.Refresh {
+        key: move key,
+        current: move item,
+        current_index: idx,
+    })
+    if version > g.version {
+        g.version = version
+    }
+}
+
+/// Internal move helper for LiveCacheGroup (reused by ops_join.blood).
+pub fn LiveCacheGroup.move_item<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    move key: K,
+    move item: T,
+    target_index: u64,
+    version: u64,
+    mut pending: Vec<CacheChange<K, T>>,
+) {
+    g.items.insert(key.clone(), item.clone())
+    let prev_idx: u64 = match g.order.index_of(key) {
+        .Some(pi) => pi
+        .None => {
+            let ins: u64 = g.order.insert(target_index, key.clone())
+            pending.push(.Add {
+                key: move key,
+                current: move item,
+                current_index: .Some(ins),
+            })
+            if version > g.version {
+                g.version = version
+            }
+            return
+        }
+    }
+    let final_idx: u64 = g.order.move_to(prev_idx, target_index)
+    if final_idx != prev_idx {
+        pending.push(.Move {
+            key: move key,
+            current: move item,
+            current_index: final_idx,
+            previous_index: prev_idx,
+        })
+    }
+    if version > g.version {
+        g.version = version
+    }
+}
+
+/// Internal remove helper for LiveCacheGroup (reused by ops_join.blood).
+pub fn LiveCacheGroup.remove_item<K: std.Clone + std.Eq + std.Hash, T, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    key: K,
+    version: u64,
+    mut pending: Vec<CacheChange<K, T>>,
+) -> bool {
+    let prev_item: Option<T> = g.items.remove(key)
+    let prev_idx: Option<u64> = g.order.remove(key)
+    if prev_item is .Some(prev) {
+        pending.push(.Remove {
+            key: key.clone(),
+            previous: move prev,
+            previous_index: prev_idx,
+        })
+        if version > g.version {
+            g.version = version
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Internal clear helper for LiveCacheGroup.
+pub fn LiveCacheGroup.clear_items<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK>(
+    mut g: LiveCacheGroup<K, T, GK>,
+    version: u64,
+    mut pending: Vec<CacheChange<K, T>>,
+) {
+    let previous: Vec<CacheEntry<K, T>> = g.key_values()
+    g.items.clear()
+    g.order.clear()
+    if !previous.is_empty() {
+        pending.push(.Clear { previous })
+    }
+    if version > g.version {
+        g.version = version
+    }
+}
+
+/// Computes the insertion position for key inside group_order using source_order rank.
+/// O(1) fast path when appending; O(log n) binary search for new members; exact scan when repositioning an existing member.
+pub fn ops_group_member_position<K: std.Eq + std.Hash>(
+    group_order: KeyOrder<K>,
+    source_order: KeyOrder<K>,
+    key: K,
+) -> u64 {
+    let target: u64 = source_order.index_of(key) ?? std.u64.MAX
+    let members: [K] = group_order.as_slice()
+    let len: u64 = members.len()
+    if len == 0 {
+        return 0
+    }
+    let last_idx: u64 = len - 1
+    let last_rank: u64 = source_order.index_of(members[last_idx]) ?? std.u64.MAX
+    if members[last_idx] != key && last_rank < target {
+        return len
+    }
+    if group_order.contains_key(key) {
+        let count_before: u64 = 0
+        for i in 0..len {
+            if members[i] != key {
+                let rank: u64 = source_order.index_of(members[i]) ?? std.u64.MAX
+                if rank < target {
+                    count_before += 1
+                }
+            }
+        }
+        return count_before
+    }
+    loop (lo: u64 = 0, hi: u64 = len) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        let mid_rank: u64 = source_order.index_of(members[mid]) ?? std.u64.MAX
+        if mid_rank < target {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// Optional thread-safe SourceCache mirror for one live group needing multi-subscriber connect().
+pub linear struct LiveCacheGroupStream<K, T, GK> {
+    pub id: u64
+    pub key: GK
+    priv cache: SourceCache<K, T>
+}
+
+pub fn LiveCacheGroupStream.new<
+    K: std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+    GK,
+>(
+    id: u64,
+    move key: GK,
+) -> LiveCacheGroupStream<K, T, GK> {
+    LiveCacheGroupStream {
+        id,
+        key,
+        cache: SourceCache.new<K, T>(),
+    }
+}
+
+pub fn LiveCacheGroupStream.share<
+    K: std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+    GK: std.Clone,
+>(
+    s: LiveCacheGroupStream<K, T, GK>,
+) -> LiveCacheGroupStream<K, T, GK> {
+    LiveCacheGroupStream {
+        id: s.id,
+        key: s.key.clone(),
+        cache: s.cache.share(),
+    }
+}
+
+pub fn LiveCacheGroupStream.close<
+    K: std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+    GK,
+>(
+    move s: LiveCacheGroupStream<K, T, GK>,
+) {
+    let LiveCacheGroupStream { id: _, key: _, cache } = s
+    cache.close()
+}
+
+pub fn LiveCacheGroupStream.connect<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+    GK,
+>(
+    s: LiveCacheGroupStream<K, T, GK>,
+) -> CacheConnection<K, T> fails { CollectionError } {
+    s.cache.connect()?
+}
+
+pub fn LiveCacheGroupStream.count<
+    K: std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+    GK,
+>(
+    s: LiveCacheGroupStream<K, T, GK>,
+) -> u64 fails { CollectionError } {
+    s.cache.count()?
+}
+
+pub fn LiveCacheGroupStream.apply_batch<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+    GK,
+>(
+    s: LiveCacheGroupStream<K, T, GK>,
+    changes: [CacheChange<K, T>],
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    s.cache.edit { mut updater =>
+        for change in changes {
+            match change {
+                .Add { key, current, current_index } => {
+                    updater.add_or_update_key_at(key.clone(), current.clone(), current_index)
+                }
+                .Update { key, current, current_index, .. } => {
+                    updater.add_or_update_key_at(key.clone(), current.clone(), current_index)
+                }
+                .Refresh { key, current, .. } => {
+                    updater.add_or_update_key(key.clone(), current.clone())
+                    updater.refresh_key(key)
+                }
+                .Move { key, current, current_index, .. } => {
+                    updater.add_or_update_key_at(key.clone(), current.clone(), .Some(current_index))
+                }
+                .Remove { key, .. } => {
+                    updater.remove_key(key)
+                }
+                .Clear { previous } => {
+                    if previous.is_empty() {
+                        updater.clear()
+                    } else {
+                        for entry in previous {
+                            updater.remove_key(entry.key)
+                        }
+                    }
+                }
+            }
+        }
+    }?
+}
+
+/// Pending inner member change batch tagged by explicit group_id and group_key.
+@derive(Eq, Show)
+pub struct GroupMemberBatch<GK, C> {
+    pub group_id: u64
+    pub group_key: GK
+    pub batch: ChangeSet<C>
+}
+
+pub fn GroupMemberBatch.new<GK, C>(
+    group_id: u64,
+    move group_key: GK,
+    move batch: ChangeSet<C>,
+) -> GroupMemberBatch<GK, C> {
+    GroupMemberBatch { group_id, group_key, batch }
+}
+
+@derive(Copy)
+priv struct CacheGroupEntry<T, GK> {
+    item: T
+    group_key: GK
+}
+
+priv struct CacheGroupSlot<K, T, GK> {
+    occupied: bool
+    group: LiveCacheGroup<K, T, GK>
+    pending: Vec<CacheChange<K, T>>
+    is_dirty: bool
+    is_empty_candidate: bool
+}
+
+/// Affine incremental live cache-grouping operator with reusable scratch Vec buffers (Trap 2).
+/// Steady-state updates within an existing group perform zero heap allocations via apply_into.
+pub struct CacheGroup<K, T, GK> {
+    priv entries: Map<K, CacheGroupEntry<T, GK>>
+    priv source_order: KeyOrder<K>
+    priv group_map: Map<GK, u64>
+    priv group_order: KeyOrder<GK>
+    priv slots: Vec<CacheGroupSlot<K, T, GK>>
+    priv free_slots: Vec<u64>
+    priv next_group_id: u64
+    priv version: u64
+    priv dirty_slots: Vec<u64>
+    priv empty_candidates: Vec<u64>
+    priv regroup_keys: Vec<K>
+    priv clear_keys: Vec<K>
+}
+
+pub fn CacheGroup.new<K, T, GK>() -> CacheGroup<K, T, GK> {
+    CacheGroup {
+        entries: Map.new<K, CacheGroupEntry<T, GK>>(),
+        source_order: KeyOrder.new<K>(),
+        group_map: Map.new<GK, u64>(),
+        group_order: KeyOrder.new<GK>(),
+        slots: [],
+        free_slots: [],
+        next_group_id: 1,
+        version: 0,
+        dirty_slots: [],
+        empty_candidates: [],
+        regroup_keys: [],
+        clear_keys: [],
+    }
+}
+
+pub fn CacheGroup.with_capacity<K, T, GK>(cap: u64) -> CacheGroup<K, T, GK> {
+    CacheGroup {
+        entries: Map.with_capacity<K, CacheGroupEntry<T, GK>>(cap),
+        source_order: KeyOrder.with_capacity<K>(cap),
+        group_map: Map.with_capacity<GK, u64>(cap),
+        group_order: KeyOrder.with_capacity<GK>(cap),
+        slots: Vec.with_capacity<CacheGroupSlot<K, T, GK>>(cap),
+        free_slots: Vec.with_capacity<u64>(cap),
+        next_group_id: 1,
+        version: 0,
+        dirty_slots: Vec.with_capacity<u64>(cap),
+        empty_candidates: Vec.with_capacity<u64>(cap),
+        regroup_keys: Vec.with_capacity<K>(cap),
+        clear_keys: Vec.with_capacity<K>(cap),
+    }
+}
+
+pub fn CacheGroup.reserve_scratch<K, T, GK>(mut g: CacheGroup<K, T, GK>, cap: u64) {
+    g.dirty_slots.reserve(cap)
+    g.empty_candidates.reserve(cap)
+    g.regroup_keys.reserve(cap)
+    g.clear_keys.reserve(cap)
+    for slot in mut g.slots {
+        slot.pending.reserve(cap)
+    }
+}
+
+pub fn CacheGroup.group_count<K, T, GK>(g: CacheGroup<K, T, GK>) -> u64 {
+    g.group_map.len()
+}
+
+pub fn CacheGroup.item_count<K, T, GK>(g: CacheGroup<K, T, GK>) -> u64 {
+    g.entries.len()
+}
+
+pub fn CacheGroup.version<K, T, GK>(g: CacheGroup<K, T, GK>) -> u64 {
+    g.version
+}
+
+pub fn CacheGroup.group_keys<K, T, GK: std.Clone>(g: CacheGroup<K, T, GK>) -> Vec<GK> {
+    g.group_order.to_vec()
+}
+
+pub fn CacheGroup.group_id_of<K, T, GK: std.Eq + std.Hash>(
+    g: CacheGroup<K, T, GK>,
+    group_key: GK,
+) -> Option<u64> {
+    let slot_idx: u64 = g.group_map.get_view(group_key)?.to_owned()
+    .Some(g.slots[slot_idx].group.id)
+}
+
+pub fn CacheGroup.group_view<K, T, GK: std.Eq + std.Hash>(
+    g: CacheGroup<K, T, GK>,
+    group_key: GK,
+) -> Option<view LiveCacheGroup<K, T, GK>> from { g } {
+    let slot_idx: u64 = g.group_map.get_view(group_key)?.to_owned()
+    if g.slots[slot_idx].occupied {
+        .Some(g.slots[slot_idx].group)
+    } else {
+        .None
+    }
+}
+
+pub fn CacheGroup.group_member_keys<K: std.Clone, T, GK: std.Eq + std.Hash>(
+    g: CacheGroup<K, T, GK>,
+    group_key: GK,
+) -> Vec<K> {
+    let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
+        return []
+    }
+    let slot_idx: u64 = slot_idx_v.to_owned()
+    g.slots[slot_idx].group.keys()
+}
+
+pub fn CacheGroup.group_items<K: std.Eq + std.Hash, T: std.Clone, GK: std.Eq + std.Hash>(
+    g: CacheGroup<K, T, GK>,
+    group_key: GK,
+) -> Vec<T> {
+    let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
+        return []
+    }
+    let slot_idx: u64 = slot_idx_v.to_owned()
+    g.slots[slot_idx].group.items()
+}
+
+pub fn CacheGroup.pending_group_count<K, T, GK>(g: CacheGroup<K, T, GK>) -> u64 {
+    g.dirty_slots.len()
+}
+
+pub fn CacheGroup.clear_pending<K, T, GK>(mut g: CacheGroup<K, T, GK>) {
+    for i in 0..g.dirty_slots.len() {
+        let slot_idx: u64 = g.dirty_slots[i]
+        if slot_idx < g.slots.len() {
+            g.slots[slot_idx].pending.clear()
+            g.slots[slot_idx].is_dirty = false
+        }
+    }
+    g.dirty_slots.clear()
+}
+
+priv fn ops_group_mark_dirty<K, T, GK>(mut g: CacheGroup<K, T, GK>, slot_idx: u64) {
+    if !g.slots[slot_idx].is_dirty {
+        g.slots[slot_idx].is_dirty = true
+        g.dirty_slots.push(slot_idx)
+    }
+}
+
+priv fn ops_group_mark_empty_candidate<K, T, GK>(mut g: CacheGroup<K, T, GK>, slot_idx: u64) {
+    if !g.slots[slot_idx].is_empty_candidate {
+        g.slots[slot_idx].is_empty_candidate = true
+        g.empty_candidates.push(slot_idx)
+    }
+}
+
+priv fn ops_group_get_or_create_slot<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    group_key: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+) -> u64 {
+    if g.group_map.get_view(group_key) is .Some(existing_v) {
+        let slot_idx: u64 = existing_v.to_owned()
+        g.slots[slot_idx].is_empty_candidate = false
+        return slot_idx
+    }
+    let gid: u64 = g.next_group_id
+    g.next_group_id += 1
+    let current_index: u64 = g.group_order.len()
+    let _pos: u64 = g.group_order.push(group_key.clone())
+    let slot_idx: u64 = match g.free_slots.try_pop() {
+        .Some(recycled) => {
+            g.slots[recycled].occupied = true
+            g.slots[recycled].group.id = gid
+            g.slots[recycled].group.key = group_key.clone()
+            g.slots[recycled].group.items.clear()
+            g.slots[recycled].group.order.clear()
+            g.slots[recycled].group.version = g.version
+            g.slots[recycled].pending.clear()
+            g.slots[recycled].is_dirty = false
+            g.slots[recycled].is_empty_candidate = false
+            recycled
+        }
+        .None => {
+            let idx: u64 = g.slots.len()
+            g.slots.push(CacheGroupSlot {
+                occupied: true,
+                group: LiveCacheGroup.new(gid, group_key.clone(), g.version),
+                pending: [],
+                is_dirty: false,
+                is_empty_candidate: false,
+            })
+            idx
+        }
+    }
+    g.group_map.insert(group_key.clone(), slot_idx)
+    out_outer.push(.Add {
+        key: group_key.clone(),
+        current: LiveCacheGroup.new(gid, group_key.clone(), g.version),
+        current_index: .Some(current_index),
+    })
+    slot_idx
+}
+
+priv fn ops_group_remove_key_from_slot<K: std.Clone + std.Eq + std.Hash, T, GK: std.Eq + std.Hash>(
+    mut g: CacheGroup<K, T, GK>,
+    key: K,
+    group_key: GK,
+) {
+    let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
+        return
+    }
+    let slot_idx: u64 = slot_idx_v.to_owned()
+    let removed: bool = g.slots[slot_idx].group.remove_item(key, g.version, mut g.slots[slot_idx].pending)
+    if removed {
+        ops_group_mark_dirty(mut g, slot_idx)
+    }
+    if g.slots[slot_idx].group.is_empty() {
+        ops_group_mark_empty_candidate(mut g, slot_idx)
+    }
+}
+
+priv fn ops_group_finalize_empty<
+    K: std.Eq + std.Hash,
+    T,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+) {
+    for i in 0..g.empty_candidates.len() {
+        let slot_idx: u64 = g.empty_candidates[i]
+        if slot_idx >= g.slots.len() || !g.slots[slot_idx].occupied {
+            continue
+        }
+        g.slots[slot_idx].is_empty_candidate = false
+        if !g.slots[slot_idx].group.is_empty() {
+            continue
+        }
+        let gk: GK = g.slots[slot_idx].group.key.clone()
+        let gid: u64 = g.slots[slot_idx].group.id
+        let prev_idx: Option<u64> = g.group_order.remove(gk)
+        let _rm: Option<u64> = g.group_map.remove(gk)
+        g.slots[slot_idx].occupied = false
+        g.slots[slot_idx].pending.clear()
+        g.slots[slot_idx].is_dirty = false
+        g.free_slots.push(slot_idx)
+        out_outer.push(.Remove {
+            key: gk.clone(),
+            previous: LiveCacheGroup.new(gid, move gk, g.version),
+            previous_index: prev_idx,
+        })
+    }
+    g.empty_candidates.clear()
+}
+
+priv fn ops_group_place_source_key<K: std.Clone + std.Eq + std.Hash, T, GK>(
+    mut g: CacheGroup<K, T, GK>,
+    key: K,
+    target_index: Option<u64>,
+) {
+    match (g.source_order.index_of(key), target_index) {
+        (.Some(_), .None) => {}
+        (.Some(prev), .Some(idx)) => {
+            if prev != idx {
+                let _m: u64 = g.source_order.move_to(prev, idx)
+            }
+        }
+        (.None, .Some(idx)) => {
+            let _i: u64 = g.source_order.insert(idx, key.clone())
+        }
+        (.None, .None) => {
+            let _p: u64 = g.source_order.push(key.clone())
+        }
+    }
+}
+
+priv fn ops_group_add_entry_to_slot<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    key: K,
+    item: T,
+    group_key: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+) {
+    let slot_idx: u64 = ops_group_get_or_create_slot(mut g, group_key, mut out_outer)
+    let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, key)
+    g.slots[slot_idx].group.upsert_at(key.clone(), item.clone(), pos, g.version, mut g.slots[slot_idx].pending)
+    ops_group_mark_dirty(mut g, slot_idx)
+}
+
+priv fn ops_group_apply_upsert<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    key: K,
+    current: T,
+    current_index: Option<u64>,
+    next_gk: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+) {
+    ops_group_place_source_key(mut g, key, current_index)
+    let same_group: bool = match g.entries.get_view(key) {
+        .Some(entry) => entry.group_key == next_gk
+        .None => false
+    }
+    if !same_group {
+        let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+            .Some(entry) => .Some(entry.group_key)
+            .None => .None
+        }
+        if prev_gk is .Some(old_gk) {
+            ops_group_remove_key_from_slot(mut g, key, old_gk)
+        }
+    }
+    g.entries.insert(key.clone(), CacheGroupEntry { item: current.clone(), group_key: next_gk.clone() })
+    if same_group {
+        if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, key)
+            g.slots[slot_idx].group.upsert_at(
+                key.clone(),
+                current.clone(),
+                pos,
+                g.version,
+                mut g.slots[slot_idx].pending,
+            )
+            ops_group_mark_dirty(mut g, slot_idx)
+        }
+    } else {
+        ops_group_add_entry_to_slot(mut g, key, current, next_gk, mut out_outer)
+    }
+}
+
+priv fn ops_group_apply_refresh<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    key: K,
+    current: T,
+    next_gk: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+) {
+    let same_group: bool = match g.entries.get_view(key) {
+        .Some(entry) => entry.group_key == next_gk
+        .None => false
+    }
+    if same_group {
+        g.entries.insert(key.clone(), CacheGroupEntry { item: current.clone(), group_key: next_gk.clone() })
+        if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            g.slots[slot_idx].group.refresh_item(
+                key.clone(),
+                current.clone(),
+                g.version,
+                mut g.slots[slot_idx].pending,
+            )
+            ops_group_mark_dirty(mut g, slot_idx)
+        }
+    } else {
+        let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+            .Some(entry) => .Some(entry.group_key)
+            .None => .None
+        }
+        if prev_gk is .Some(old_gk) {
+            ops_group_remove_key_from_slot(mut g, key, old_gk)
+        }
+        ops_group_place_source_key(mut g, key, .None)
+        g.entries.insert(key.clone(), CacheGroupEntry { item: current.clone(), group_key: next_gk.clone() })
+        ops_group_add_entry_to_slot(mut g, key, current, next_gk, mut out_outer)
+    }
+}
+
+priv fn ops_group_apply_move<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    key: K,
+    current: T,
+    current_index: u64,
+    next_gk: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+) {
+    ops_group_place_source_key(mut g, key, .Some(current_index))
+    let same_group: bool = match g.entries.get_view(key) {
+        .Some(entry) => entry.group_key == next_gk
+        .None => false
+    }
+    if same_group {
+        g.entries.insert(key.clone(), CacheGroupEntry { item: current.clone(), group_key: next_gk.clone() })
+        if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, key)
+            g.slots[slot_idx].group.move_item(
+                key.clone(),
+                current.clone(),
+                pos,
+                g.version,
+                mut g.slots[slot_idx].pending,
+            )
+            ops_group_mark_dirty(mut g, slot_idx)
+        }
+    } else {
+        let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+            .Some(entry) => .Some(entry.group_key)
+            .None => .None
+        }
+        if prev_gk is .Some(old_gk) {
+            ops_group_remove_key_from_slot(mut g, key, old_gk)
+        }
+        g.entries.insert(key.clone(), CacheGroupEntry { item: current.clone(), group_key: next_gk.clone() })
+        ops_group_add_entry_to_slot(mut g, key, current, next_gk, mut out_outer)
+    }
+}
+
+priv fn ops_group_apply_clear<K: std.Clone + std.Eq + std.Hash + std.Storable, T, GK: std.Eq + std.Hash>(
+    mut g: CacheGroup<K, T, GK>,
+    previous: [CacheEntry<K, T>],
+) {
+    if previous.is_empty() {
+        let src_keys: Vec<K> = clone_detached(g.source_order.to_vec())
+        for ck in move src_keys {
+            let prev_gk: Option<GK> = match g.entries.remove(ck) {
+                .Some(entry) => .Some(entry.group_key)
+                .None => .None
+            }
+            if prev_gk is .Some(old_gk) {
+                ops_group_remove_key_from_slot(mut g, ck, old_gk)
+            }
+        }
+        g.source_order.clear()
+        g.clear_keys.clear()
+    } else {
+        for entry in previous {
+            let ck: K = entry.key.clone()
+            let prev_gk: Option<GK> = match g.entries.remove(ck) {
+                .Some(prev_entry) => .Some(prev_entry.group_key)
+                .None => .None
+            }
+            if prev_gk is .Some(old_gk) {
+                ops_group_remove_key_from_slot(mut g, ck, old_gk)
+            }
+            let _ro: Option<u64> = g.source_order.remove(ck)
+        }
+    }
+}
+
+priv fn ops_group_apply_selector<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    KS: KeySelector<T, GK>,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    selector: KS,
+) -> ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>> {
+    let ver: u64 = batch.version
+    if ver > g.version {
+        g.version = ver
+    }
+    let out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>> = []
+    g.empty_candidates.clear()
+    for change in move batch.changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+            }
+            .Update { key, current, current_index, .. } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+            }
+            .Refresh { key, current, .. } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_group_apply_refresh(mut g, key, current, next_gk, mut out_outer)
+            }
+            .Move { key, current, current_index, .. } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_group_apply_move(mut g, key, current, current_index, next_gk, mut out_outer)
+            }
+            .Remove { key, .. } => {
+                if g.entries.remove(key) is .Some(entry) {
+                    ops_group_remove_key_from_slot(mut g, key, entry.group_key)
+                }
+                let _ro: Option<u64> = g.source_order.remove(key)
+            }
+            .Clear { previous } => ops_group_apply_clear(mut g, previous.view_of())
+        }
+    }
+    ops_group_finalize_empty(mut g, mut out_outer)
+    ChangeSet.new(move out_outer, ver)
+}
+
+/// Applies batch into CacheGroup, appending outer group changes to out_outer without allocating in steady state.
+/// Inner member changes accumulate in each group's reusable pending buffer until drained.
+pub fn CacheGroup.apply_into<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
+    key_fn: T -> GK,
+) -> u64 {
+    let start_len: u64 = out_outer.len()
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    g.empty_candidates.clear()
+    for change in move batch.changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let next_gk: GK = key_fn(current)
+                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+            }
+            .Update { key, current, current_index, .. } => {
+                let next_gk: GK = key_fn(current)
+                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+            }
+            .Refresh { key, current, .. } => {
+                let next_gk: GK = key_fn(current)
+                ops_group_apply_refresh(mut g, key, current, next_gk, mut out_outer)
+            }
+            .Move { key, current, current_index, .. } => {
+                let next_gk: GK = key_fn(current)
+                ops_group_apply_move(mut g, key, current, current_index, next_gk, mut out_outer)
+            }
+            .Remove { key, .. } => {
+                if g.entries.remove(key) is .Some(entry) {
+                    ops_group_remove_key_from_slot(mut g, key, entry.group_key)
+                }
+                let _ro: Option<u64> = g.source_order.remove(key)
+            }
+            .Clear { previous } => ops_group_apply_clear(mut g, previous.view_of())
+        }
+    }
+    ops_group_finalize_empty(mut g, mut out_outer)
+    out_outer.len() - start_len
+}
+
+/// Applies batch into CacheGroup and returns the emitted outer ChangeSet.
+pub fn CacheGroup.apply<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> GK,
+) -> ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>> {
+    let ver: u64 = batch.version
+    let out: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>> = []
+    let _n: u64 = g.apply_into(move batch, mut out, key_fn)
+    ChangeSet.new(move out, ver)
+}
+
+/// Re-evaluates all items under key_fn, migrating groups and removing any emptied groups.
+pub fn CacheGroup.regroup_all<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: CacheGroup<K, T, GK>,
+    key_fn: T -> GK,
+) -> ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>> {
+    let src_keys: Vec<K> = g.source_order.to_vec()
+    g.regroup_keys = move src_keys
+    g.empty_candidates.clear()
+    let out: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>> = []
+    let migrated: bool = false
+    for i in 0..g.regroup_keys.len() {
+        let key: K = g.regroup_keys[i].clone()
+        let cur_item: Option<T> = match g.entries.get_cloned(key) {
+            .Some(entry) => .Some(entry.item)
+            .None => .None
+        }
+        let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+            .Some(entry) => .Some(entry.group_key)
+            .None => .None
+        }
+        if cur_item is .Some(item) {
+            let next_gk: GK = key_fn(item)
+            let same: bool = match prev_gk {
+                .Some(pgk) => pgk == next_gk
+                .None => false
+            }
+            if !same {
+                if !migrated {
+                    g.version += 1
+                    migrated = true
+                }
+                if prev_gk is .Some(old_gk) {
+                    ops_group_remove_key_from_slot(mut g, key, old_gk)
+                }
+                g.entries.insert(key.clone(), CacheGroupEntry { item: item.clone(), group_key: next_gk.clone() })
+                ops_group_add_entry_to_slot(mut g, key, item, next_gk, mut out)
+            }
+        }
+    }
+    ops_group_finalize_empty(mut g, mut out)
+    g.regroup_keys.clear()
+    ChangeSet.new(move out, g.version)
+}
+
+/// Drains pending member changes for one group into out without allocating.
+pub fn CacheGroup.drain_member_into<K: std.Storable, T: std.Storable, GK: std.Eq + std.Hash>(
+    mut g: CacheGroup<K, T, GK>,
+    group_key: GK,
+    mut out: Vec<CacheChange<K, T>>,
+) -> u64 {
+    let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
+        return 0
+    }
+    let slot_idx: u64 = slot_idx_v.to_owned()
+    let pending: Vec<CacheChange<K, T>> = std.mem.take(mut g.slots[slot_idx].pending)
+    let count: u64 = pending.len()
+    Vec.append_move(mut out, move pending)
+    g.slots[slot_idx].is_dirty = false
+    count
+}
+
+/// Drains all dirty groups' member change batches.
+pub fn CacheGroup.drain_member_batches<K: std.Storable, T: std.Storable, GK: std.Clone>(
+    mut g: CacheGroup<K, T, GK>,
+) -> Vec<GroupMemberBatch<GK, CacheChange<K, T>>> {
+    let out: Vec<GroupMemberBatch<GK, CacheChange<K, T>>> = []
+    let dirty: Vec<u64> = std.mem.take(mut g.dirty_slots)
+    for slot_idx in move dirty {
+        if slot_idx < g.slots.len() {
+            let pending: Vec<CacheChange<K, T>> = std.mem.take(mut g.slots[slot_idx].pending)
+            g.slots[slot_idx].is_dirty = false
+            if !pending.is_empty() && g.slots[slot_idx].occupied {
+                let gid: u64 = g.slots[slot_idx].group.id
+                let gk: GK = g.slots[slot_idx].group.key.clone()
+                out.push(GroupMemberBatch.new(gid, move gk, ChangeSet.new(move pending, g.version)))
+            }
+        }
+    }
+    out
+}
+
+/// Live list group owned by ListGroup (explicit monotonic id, zero pointer-equality hacks).
+@derive(Eq, Show)
+pub struct LiveListGroup<T, GK> {
+    pub id: u64
+    pub key: GK
+    priv items: Vec<T>
+    priv version: u64
+}
+
+pub fn LiveListGroup.new<T, GK>(id: u64, move key: GK, version: u64) -> LiveListGroup<T, GK> {
+    LiveListGroup { id, key, items: [], version }
+}
+
+pub fn LiveListGroup.id<T, GK>(g: LiveListGroup<T, GK>) -> u64 {
+    g.id
+}
+
+pub fn LiveListGroup.group_key<T, GK>(g: LiveListGroup<T, GK>) -> view GK from { g } {
+    g.key
+}
+
+pub fn LiveListGroup.count<T, GK>(g: LiveListGroup<T, GK>) -> u64 {
+    g.items.len()
+}
+
+pub fn LiveListGroup.is_empty<T, GK>(g: LiveListGroup<T, GK>) -> bool {
+    g.items.is_empty()
+}
+
+pub fn LiveListGroup.version<T, GK>(g: LiveListGroup<T, GK>) -> u64 {
+    g.version
+}
+
+pub fn LiveListGroup.same_group<T, GK: std.Eq>(
+    a: LiveListGroup<T, GK>,
+    b: LiveListGroup<T, GK>,
+) -> bool {
+    a.id == b.id && a.key == b.key
+}
+
+pub fn LiveListGroup.values<T, GK>(g: LiveListGroup<T, GK>) -> [T] from { g } {
+    g.items.view_of()
+}
+
+pub fn LiveListGroup.items<T: std.Clone, GK>(g: LiveListGroup<T, GK>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity<T>(g.items.len())
+    for item in g.items {
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn LiveListGroup.apply_changes<T: std.Clone, GK>(
+    mut g: LiveListGroup<T, GK>,
+    changes: [ListChange<T>],
+    version: u64,
+) {
+    apply_list_changes(mut g.items, changes)
+    if version > g.version {
+        g.version = version
+    }
+}
+
+pub fn LiveListGroup.apply_batch<T: std.Clone, GK>(
+    mut g: LiveListGroup<T, GK>,
+    batch: ChangeSet<ListChange<T>>,
+) {
+    g.apply_changes(batch.changes.view_of(), batch.version)
+}
+
+@derive(Copy)
+priv struct ListGroupEntry<T, GK> {
+    item: T
+    group_key: GK
+}
+
+priv struct ListGroupSlot<T, GK> {
+    occupied: bool
+    group: LiveListGroup<T, GK>
+    pending: Vec<ListChange<T>>
+    is_dirty: bool
+    is_empty_candidate: bool
+}
+
+/// Affine incremental live list-grouping operator preserving member source order.
+pub struct ListGroup<T, GK> {
+    priv entries: Vec<ListGroupEntry<T, GK>>
+    priv group_map: Map<GK, u64>
+    priv group_order: KeyOrder<GK>
+    priv slots: Vec<ListGroupSlot<T, GK>>
+    priv free_slots: Vec<u64>
+    priv next_group_id: u64
+    priv version: u64
+    priv dirty_slots: Vec<u64>
+    priv empty_candidates: Vec<u64>
+}
+
+pub fn ListGroup.new<T, GK>() -> ListGroup<T, GK> {
+    ListGroup {
+        entries: [],
+        group_map: Map.new<GK, u64>(),
+        group_order: KeyOrder.new<GK>(),
+        slots: [],
+        free_slots: [],
+        next_group_id: 1,
+        version: 0,
+        dirty_slots: [],
+        empty_candidates: [],
+    }
+}
+
+pub fn ListGroup.group_count<T, GK>(g: ListGroup<T, GK>) -> u64 {
+    g.group_map.len()
+}
+
+pub fn ListGroup.item_count<T, GK>(g: ListGroup<T, GK>) -> u64 {
+    g.entries.len()
+}
+
+pub fn ListGroup.version<T, GK>(g: ListGroup<T, GK>) -> u64 {
+    g.version
+}
+
+pub fn ListGroup.group_keys<T, GK: std.Clone>(g: ListGroup<T, GK>) -> Vec<GK> {
+    g.group_order.to_vec()
+}
+
+pub fn ListGroup.group_view<T, GK: std.Eq + std.Hash>(
+    g: ListGroup<T, GK>,
+    group_key: GK,
+) -> Option<view LiveListGroup<T, GK>> from { g } {
+    let slot_idx: u64 = g.group_map.get_view(group_key)?.to_owned()
+    if g.slots[slot_idx].occupied {
+        .Some(g.slots[slot_idx].group)
+    } else {
+        .None
+    }
+}
+
+priv fn ops_list_group_index_for_entry<T, GK: std.Eq>(
+    g: ListGroup<T, GK>,
+    entry_index: u64,
+    group_key: GK,
+) -> u64 {
+    let count: u64 = 0
+    for i in 0..entry_index {
+        if i < g.entries.len() && g.entries[i].group_key == group_key {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn ops_list_group_mark_dirty<T, GK>(mut g: ListGroup<T, GK>, slot_idx: u64) {
+    if !g.slots[slot_idx].is_dirty {
+        g.slots[slot_idx].is_dirty = true
+        g.dirty_slots.push(slot_idx)
+    }
+}
+
+priv fn ops_list_group_mark_empty<T, GK>(mut g: ListGroup<T, GK>, slot_idx: u64) {
+    if !g.slots[slot_idx].is_empty_candidate {
+        g.slots[slot_idx].is_empty_candidate = true
+        g.empty_candidates.push(slot_idx)
+    }
+}
+
+priv fn ops_list_group_get_or_create_slot<T, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    group_key: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>>,
+) -> u64 {
+    if g.group_map.get_view(group_key) is .Some(existing_v) {
+        let slot_idx: u64 = existing_v.to_owned()
+        g.slots[slot_idx].is_empty_candidate = false
+        return slot_idx
+    }
+    let gid: u64 = g.next_group_id
+    g.next_group_id += 1
+    let current_index: u64 = g.group_order.len()
+    let _p: u64 = g.group_order.push(group_key.clone())
+    let slot_idx: u64 = match g.free_slots.try_pop() {
+        .Some(recycled) => {
+            g.slots[recycled].occupied = true
+            g.slots[recycled].group.id = gid
+            g.slots[recycled].group.key = group_key.clone()
+            g.slots[recycled].group.items.clear()
+            g.slots[recycled].group.version = g.version
+            g.slots[recycled].pending.clear()
+            g.slots[recycled].is_dirty = false
+            g.slots[recycled].is_empty_candidate = false
+            recycled
+        }
+        .None => {
+            let idx: u64 = g.slots.len()
+            g.slots.push(ListGroupSlot {
+                occupied: true,
+                group: LiveListGroup.new(gid, group_key.clone(), g.version),
+                pending: [],
+                is_dirty: false,
+                is_empty_candidate: false,
+            })
+            idx
+        }
+    }
+    g.group_map.insert(group_key.clone(), slot_idx)
+    out_outer.push(.Add {
+        key: group_key.clone(),
+        current: LiveListGroup.new(gid, group_key.clone(), g.version),
+        current_index: .Some(current_index),
+    })
+    slot_idx
+}
+
+priv fn ops_list_group_add_entry<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    entry_index: u64,
+    group_key: GK,
+    item: T,
+    mut out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>>,
+) {
+    let slot_idx: u64 = ops_list_group_get_or_create_slot(mut g, group_key.clone(), mut out_outer)
+    let pos: u64 = ops_list_group_index_for_entry(g, entry_index, group_key)
+    let clamped: u64 = if pos < g.slots[slot_idx].group.items.len() { pos } else { g.slots[slot_idx].group.items.len() }
+    let _ok: bool = try { g.slots[slot_idx].group.items.insert(clamped, item.clone())?; true } catch { NotFound { .. } => false }
+    g.slots[slot_idx].group.version = g.version
+    g.slots[slot_idx].pending.push(.Add { index: clamped, item: item.clone() })
+    ops_list_group_mark_dirty(mut g, slot_idx)
+}
+
+priv fn ops_list_group_remove_entry<T: std.Clone, GK: std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    entry_index: u64,
+) {
+    if entry_index >= g.entries.len() {
+        return
+    }
+    let gk_opt: Option<GK> = match g.group_map.get_view(g.entries[entry_index].group_key) {
+        .Some(slot_idx_v) => {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            let pos: u64 = ops_list_group_index_for_entry(g, entry_index, g.entries[entry_index].group_key)
+            if g.slots[slot_idx].group.items.try_remove(pos) is .Some(old) {
+                g.slots[slot_idx].group.version = g.version
+                g.slots[slot_idx].pending.push(.Remove { index: pos, old })
+                ops_list_group_mark_dirty(mut g, slot_idx)
+                if g.slots[slot_idx].group.is_empty() {
+                    ops_list_group_mark_empty(mut g, slot_idx)
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+    let _unused: Option<GK> = gk_opt
+}
+
+priv fn ops_list_group_finalize_empty<T, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    mut out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>>,
+) {
+    for i in 0..g.empty_candidates.len() {
+        let slot_idx: u64 = g.empty_candidates[i]
+        if slot_idx >= g.slots.len() || !g.slots[slot_idx].occupied {
+            continue
+        }
+        g.slots[slot_idx].is_empty_candidate = false
+        if !g.slots[slot_idx].group.is_empty() {
+            continue
+        }
+        let gk: GK = g.slots[slot_idx].group.key.clone()
+        let gid: u64 = g.slots[slot_idx].group.id
+        let prev_idx: Option<u64> = g.group_order.remove(gk)
+        let _rm: Option<u64> = g.group_map.remove(gk)
+        g.slots[slot_idx].occupied = false
+        g.slots[slot_idx].pending.clear()
+        g.slots[slot_idx].is_dirty = false
+        g.free_slots.push(slot_idx)
+        out_outer.push(.Remove {
+            key: gk.clone(),
+            previous: LiveListGroup.new(gid, move gk, g.version),
+            previous_index: prev_idx,
+        })
+    }
+    g.empty_candidates.clear()
+}
+
+priv fn ops_list_group_apply_replace<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    index: u64,
+    new_item: T,
+    next_gk: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>>,
+) {
+    let same: bool = g.entries[index].group_key == next_gk
+    if same {
+        let prev_item: T = g.entries[index].item.clone()
+        g.entries[index].item = new_item.clone()
+        if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            let pos: u64 = ops_list_group_index_for_entry(g, index, next_gk)
+            if pos < g.slots[slot_idx].group.items.len() {
+                g.slots[slot_idx].group.items[pos] = new_item.clone()
+            }
+            g.slots[slot_idx].group.version = g.version
+            g.slots[slot_idx].pending.push(.Replace { index: pos, old: move prev_item, new: new_item.clone() })
+            ops_list_group_mark_dirty(mut g, slot_idx)
+        }
+    } else {
+        ops_list_group_remove_entry(mut g, index)
+        g.entries[index] = ListGroupEntry { item: new_item.clone(), group_key: next_gk.clone() }
+        ops_list_group_add_entry(mut g, index, next_gk, new_item.clone(), mut out_outer)
+    }
+}
+
+priv fn ops_list_group_apply_refresh<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    index: u64,
+    item: T,
+    next_gk: GK,
+    mut out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>>,
+) {
+    let same: bool = g.entries[index].group_key == next_gk
+    if same {
+        g.entries[index].item = item.clone()
+        if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            let pos: u64 = ops_list_group_index_for_entry(g, index, next_gk)
+            if pos < g.slots[slot_idx].group.items.len() {
+                g.slots[slot_idx].group.items[pos] = item.clone()
+            }
+            g.slots[slot_idx].group.version = g.version
+            g.slots[slot_idx].pending.push(.Refresh { index: pos, item: item.clone() })
+            ops_list_group_mark_dirty(mut g, slot_idx)
+        }
+    } else {
+        ops_list_group_remove_entry(mut g, index)
+        g.entries[index] = ListGroupEntry { item: item.clone(), group_key: next_gk.clone() }
+        ops_list_group_add_entry(mut g, index, next_gk, item.clone(), mut out_outer)
+    }
+}
+
+priv fn ops_list_group_apply_move<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    from: u64,
+    to: u64,
+    item: T,
+) {
+    let gk: GK = g.entries[from].group_key.clone()
+    let prev_pos: u64 = ops_list_group_index_for_entry(g, from, gk)
+    if g.entries.try_remove(from) is .Some(moved_entry) {
+        let dst: u64 = if to < g.entries.len() { to } else { g.entries.len() }
+        let _ok: bool = try {
+            g.entries.insert(dst, ListGroupEntry { item: item.clone(), group_key: moved_entry.group_key })?
+            true
+        } catch { NotFound { .. } => false }
+        let next_pos: u64 = ops_list_group_index_for_entry(g, dst, gk)
+        if g.group_map.get_view(gk) is .Some(slot_idx_v) {
+            let slot_idx: u64 = slot_idx_v.to_owned()
+            if g.slots[slot_idx].group.items.try_remove(prev_pos) is .Some(_) {
+                let clamped: u64 = if next_pos < g.slots[slot_idx].group.items.len() {
+                    next_pos
+                } else {
+                    g.slots[slot_idx].group.items.len()
+                }
+                let _ok2: bool = try {
+                    g.slots[slot_idx].group.items.insert(clamped, item.clone())?
+                    true
+                } catch { NotFound { .. } => false }
+                if prev_pos != clamped {
+                    g.slots[slot_idx].group.version = g.version
+                    g.slots[slot_idx].pending.push(.Move { from: prev_pos, to: clamped, item: item.clone() })
+                    ops_list_group_mark_dirty(mut g, slot_idx)
+                }
+            }
+        }
+    }
+}
+
+priv fn ops_list_group_apply_selector<
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    KS: KeySelector<T, GK>,
+>(
+    mut g: ListGroup<T, GK>,
+    move batch: ChangeSet<ListChange<T>>,
+    selector: KS,
+) -> ChangeSet<CacheChange<GK, LiveListGroup<T, GK>>> {
+    let ver: u64 = batch.version
+    if ver > g.version {
+        g.version = ver
+    }
+    let out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>> = []
+    g.empty_candidates.clear()
+    for change in move batch.changes {
+        match change {
+            .Add { index, item } => {
+                let idx: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                let gk: GK = clone_detached(KeySelector.key(selector, item))
+                let _ok: bool = try {
+                    g.entries.insert(idx, ListGroupEntry { item: item.clone(), group_key: gk.clone() })?
+                    true
+                } catch { NotFound { .. } => false }
+                ops_list_group_add_entry(mut g, idx, gk, item, mut out_outer)
+            }
+            .AddRange { index, items } => {
+                let base: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                for offset in 0..items.len() {
+                    let idx: u64 = base + offset
+                    let item: T = items[offset].clone()
+                    let gk: GK = clone_detached(KeySelector.key(selector, item))
+                    let _ok: bool = try {
+                        g.entries.insert(idx, ListGroupEntry { item: item.clone(), group_key: gk.clone() })?
+                        true
+                    } catch { NotFound { .. } => false }
+                    ops_list_group_add_entry(mut g, idx, gk, item, mut out_outer)
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = clone_detached(KeySelector.key(selector, new))
+                    ops_list_group_apply_replace(mut g, index, new, next_gk, mut out_outer)
+                }
+            }
+            .Refresh { index, item } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = clone_detached(KeySelector.key(selector, item))
+                    ops_list_group_apply_refresh(mut g, index, item, next_gk, mut out_outer)
+                }
+            }
+            .Move { from, to, item } => {
+                if from < g.entries.len() {
+                    ops_list_group_apply_move(mut g, from, to, item)
+                }
+            }
+            .Remove { index, .. } => {
+                if index < g.entries.len() {
+                    ops_list_group_remove_entry(mut g, index)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .RemoveRange { index, old } => {
+                for _ in 0..old.len() {
+                    if index >= g.entries.len() {
+                        break
+                    }
+                    ops_list_group_remove_entry(mut g, index)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .Clear { .. } => {
+                loop {
+                    if g.entries.is_empty() {
+                        break
+                    }
+                    let last: u64 = g.entries.len() - 1
+                    ops_list_group_remove_entry(mut g, last)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_pop()
+                }
+            }
+        }
+    }
+    ops_list_group_finalize_empty(mut g, mut out_outer)
+    ChangeSet.new(move out_outer, ver)
+}
+
+/// Applies batch into ListGroup, keeping outer group stream silent on inner moves/replaces in the same group.
+pub fn ListGroup.apply_into<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    move batch: ChangeSet<ListChange<T>>,
+    mut out_outer: Vec<CacheChange<GK, LiveListGroup<T, GK>>>,
+    key_fn: T -> GK,
+) -> u64 {
+    let start_len: u64 = out_outer.len()
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    g.empty_candidates.clear()
+    for change in move batch.changes {
+        match change {
+            .Add { index, item } => {
+                let idx: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                let gk: GK = key_fn(item)
+                let _ok: bool = try {
+                    g.entries.insert(idx, ListGroupEntry { item: item.clone(), group_key: gk.clone() })?
+                    true
+                } catch { NotFound { .. } => false }
+                ops_list_group_add_entry(mut g, idx, gk, item, mut out_outer)
+            }
+            .AddRange { index, items } => {
+                let base: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                for offset in 0..items.len() {
+                    let idx: u64 = base + offset
+                    let item: T = items[offset].clone()
+                    let gk: GK = key_fn(item)
+                    let _ok: bool = try {
+                        g.entries.insert(idx, ListGroupEntry { item: item.clone(), group_key: gk.clone() })?
+                        true
+                    } catch { NotFound { .. } => false }
+                    ops_list_group_add_entry(mut g, idx, gk, item, mut out_outer)
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = key_fn(new)
+                    ops_list_group_apply_replace(mut g, index, new, next_gk, mut out_outer)
+                }
+            }
+            .Refresh { index, item } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = key_fn(item)
+                    ops_list_group_apply_refresh(mut g, index, item, next_gk, mut out_outer)
+                }
+            }
+            .Move { from, to, item } => {
+                if from < g.entries.len() {
+                    ops_list_group_apply_move(mut g, from, to, item)
+                }
+            }
+            .Remove { index, .. } => {
+                if index < g.entries.len() {
+                    ops_list_group_remove_entry(mut g, index)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .RemoveRange { index, old } => {
+                for _ in 0..old.len() {
+                    if index >= g.entries.len() {
+                        break
+                    }
+                    ops_list_group_remove_entry(mut g, index)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .Clear { .. } => {
+                loop {
+                    if g.entries.is_empty() {
+                        break
+                    }
+                    let last: u64 = g.entries.len() - 1
+                    ops_list_group_remove_entry(mut g, last)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_pop()
+                }
+            }
+        }
+    }
+    ops_list_group_finalize_empty(mut g, mut out_outer)
+    out_outer.len() - start_len
+}
+
+pub fn ListGroup.apply<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ListGroup<T, GK>,
+    move batch: ChangeSet<ListChange<T>>,
+    key_fn: T -> GK,
+) -> ChangeSet<CacheChange<GK, LiveListGroup<T, GK>>> {
+    let ver: u64 = batch.version
+    let out: Vec<CacheChange<GK, LiveListGroup<T, GK>>> = []
+    let _n: u64 = g.apply_into(move batch, mut out, key_fn)
+    ChangeSet.new(move out, ver)
+}
+
+pub fn ListGroup.drain_member_batches<T: std.Storable, GK: std.Clone>(
+    mut g: ListGroup<T, GK>,
+) -> Vec<GroupMemberBatch<GK, ListChange<T>>> {
+    let out: Vec<GroupMemberBatch<GK, ListChange<T>>> = []
+    let dirty: Vec<u64> = std.mem.take(mut g.dirty_slots)
+    for slot_idx in move dirty {
+        if slot_idx < g.slots.len() {
+            let pending: Vec<ListChange<T>> = std.mem.take(mut g.slots[slot_idx].pending)
+            g.slots[slot_idx].is_dirty = false
+            if !pending.is_empty() && g.slots[slot_idx].occupied {
+                let gid: u64 = g.slots[slot_idx].group.id
+                let gk: GK = g.slots[slot_idx].group.key.clone()
+                out.push(GroupMemberBatch.new(gid, move gk, ChangeSet.new(move pending, g.version)))
+            }
+        }
+    }
+    out
+}
+
+priv fn ops_group_provisional_position<GK: std.Eq + std.Hash>(
+    working: [GK],
+    ranks: Map<GK, u64>,
+    key: GK,
+) -> u64 {
+    let .Some(rank_v) = ranks.get_view(key) else {
+        return working.len()
+    }
+    let target: u64 = rank_v.to_owned()
+    for i in 0..working.len() {
+        if ranks.get_view(working[i]) is .Some(other_v) {
+            if other_v.to_owned() > target {
+                return i
+            }
+        }
+    }
+    working.len()
+}
+
+priv fn ops_group_find_pos<GK: std.Eq>(keys: [GK], target: GK) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Affine immutable cache grouper emitting snapshots with removals -> updates -> adds -> moves order.
+pub struct ImmutableCacheGrouper<K, T, GK> {
+    priv entries: Map<K, CacheGroupEntry<T, GK>>
+    priv source_order: KeyOrder<K>
+    priv group_order: Vec<GK>
+    priv members: Map<GK, Vec<K>>
+    priv version: u64
+}
+
+pub fn ImmutableCacheGrouper.new<K, T, GK>() -> ImmutableCacheGrouper<K, T, GK> {
+    ImmutableCacheGrouper {
+        entries: Map.new<K, CacheGroupEntry<T, GK>>(),
+        source_order: KeyOrder.new<K>(),
+        group_order: [],
+        members: Map.new<GK, Vec<K>>(),
+        version: 0,
+    }
+}
+
+priv fn ops_imm_cache_snapshot<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    g: ImmutableCacheGrouper<K, T, GK>,
+    group_key: GK,
+) -> Option<ImmutableCacheGroup<K, T, GK>> {
+    let .Some(member_keys) = g.members.get_cloned(group_key) else {
+        return .None
+    }
+    let kvs: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(member_keys.len())
+    for mk in move member_keys {
+        if g.entries.get_cloned(mk) is .Some(entry) {
+            kvs.push(CacheEntry.new(move mk, move entry.item))
+        }
+    }
+    if kvs.is_empty() {
+        .None
+    } else {
+        .Some(ImmutableCacheGroup.new(group_key.clone(), move kvs))
+    }
+}
+
+priv fn ops_imm_cache_unlink<K: std.Clone + std.Eq + std.Hash, T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    key: K,
+) {
+    let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+        .Some(entry) => .Some(entry.group_key)
+        .None => .None
+    }
+    let .Some(gk) = prev_gk else {
+        return
+    }
+    if g.members.remove(gk) is .Some(m) {
+        let found: Option<u64> = ops_group_find_pos(m.view_of(), key)
+        if found is .Some(pos) {
+            let _rm: Option<K> = m.try_remove(pos)
+        }
+        if !m.is_empty() {
+            g.members.insert(gk.clone(), move m)
+        }
+    }
+}
+
+priv fn ops_imm_cache_link<K: std.Clone + std.Eq + std.Hash, T, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    key: K,
+    group_key: GK,
+) {
+    let target_rank: u64 = g.source_order.index_of(key) ?? std.u64.MAX
+    let next_members: Vec<K> = match g.members.remove(group_key) {
+        .Some(existing) => move existing
+        .None => []
+    }
+    let pos: u64 = loop (lo: u64 = 0, hi: u64 = next_members.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        let mid_rank: u64 = g.source_order.index_of(next_members[mid]) ?? std.u64.MAX
+        if mid_rank < target_rank {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+    let _ok: bool = try { next_members.insert(pos, key.clone())?; true } catch { NotFound { .. } => false }
+    g.members.insert(group_key.clone(), move next_members)
+}
+
+priv fn ops_imm_cache_capture<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    g: ImmutableCacheGrouper<K, T, GK>,
+    group_key: GK,
+    mut initial: Map<GK, Option<ImmutableCacheGroup<K, T, GK>>>,
+    mut touched_order: Vec<GK>,
+    mut touched_seen: Set<GK>,
+) {
+    if touched_seen.insert(group_key.clone()) {
+        let snap: Option<ImmutableCacheGroup<K, T, GK>> = ops_imm_cache_snapshot(g, group_key.clone())
+        initial.insert(group_key.clone(), move snap)
+        touched_order.push(group_key.clone())
+    }
+}
+
+priv fn ops_imm_cache_ensure_order<K, T, GK: std.Clone + std.Eq>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    group_key: GK,
+) {
+    if ops_group_find_pos(g.group_order.view_of(), group_key) is .None {
+        g.group_order.push(group_key.clone())
+    }
+}
+
+priv fn ops_imm_cache_upsert<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    key: K,
+    current: T,
+    current_index: Option<u64>,
+    next_gk: GK,
+    mut initial: Map<GK, Option<ImmutableCacheGroup<K, T, GK>>>,
+    mut touched_order: Vec<GK>,
+    mut touched_seen: Set<GK>,
+) {
+    let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+        .Some(e) => .Some(e.group_key)
+        .None => .None
+    }
+    if prev_gk is .Some(old_gk) {
+        ops_imm_cache_capture(g, old_gk, mut initial, mut touched_order, mut touched_seen)
+        ops_imm_cache_unlink(mut g, key)
+    }
+    match (g.source_order.index_of(key), current_index) {
+        (.Some(_), .None) => {}
+        (.Some(p), .Some(idx)) => {
+            let _m: u64 = g.source_order.move_to(p, idx)
+        }
+        (.None, .Some(idx)) => {
+            let _i: u64 = g.source_order.insert(idx, key.clone())
+        }
+        (.None, .None) => {
+            let _p: u64 = g.source_order.push(key.clone())
+        }
+    }
+    ops_imm_cache_capture(g, next_gk.clone(), mut initial, mut touched_order, mut touched_seen)
+    ops_imm_cache_ensure_order(mut g, next_gk.clone())
+    g.entries.insert(key.clone(), CacheGroupEntry { item: current.clone(), group_key: next_gk.clone() })
+    ops_imm_cache_link(mut g, key.clone(), next_gk)
+}
+
+priv fn ops_imm_cache_emit_diff<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash,
+>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    move prev_order: Vec<GK>,
+    mut initial: Map<GK, Option<ImmutableCacheGroup<K, T, GK>>>,
+    touched_order: [GK],
+    version: u64,
+) -> ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>> {
+    let kept_order: Vec<GK> = []
+    for gk in g.group_order {
+        if g.members.contains(gk) {
+            kept_order.push(gk.clone())
+        }
+    }
+    g.group_order = move kept_order
+    let changes: Vec<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>> = []
+    let updates: Vec<(GK, ImmutableCacheGroup<K, T, GK>, ImmutableCacheGroup<K, T, GK>)> = []
+    let adds: Vec<(GK, ImmutableCacheGroup<K, T, GK>)> = []
+    let working: Vec<GK> = move prev_order
+    for ti in 0..touched_order.len() {
+        let gk: GK = touched_order[ti].clone()
+        let prev_snap: Option<ImmutableCacheGroup<K, T, GK>> = match initial.remove(gk) {
+            .Some(opt) => move opt
+            .None => .None
+        }
+        let next_snap: Option<ImmutableCacheGroup<K, T, GK>> = ops_imm_cache_snapshot(g, gk.clone())
+        match (prev_snap, next_snap) {
+            (.None, .None) => {}
+            (.None, .Some(cur)) => adds.push((gk.clone(), move cur))
+            (.Some(prev), .None) => {
+                if ops_group_find_pos(working.view_of(), gk) is .Some(idx) {
+                    let _rm: Option<GK> = working.try_remove(idx)
+                    changes.push(.Remove { key: gk.clone(), previous: move prev, previous_index: .Some(idx) })
+                }
+            }
+            (.Some(prev), .Some(cur)) => updates.push((gk.clone(), move prev, move cur))
+        }
+    }
+    for (gk, prev, cur) in move updates {
+        match ops_group_find_pos(working.view_of(), gk) {
+            .Some(idx) => {
+                changes.push(.Update {
+                    key: move gk,
+                    current: move cur,
+                    previous: move prev,
+                    current_index: .Some(idx),
+                    previous_index: .Some(idx),
+                })
+            }
+            .None => adds.push((move gk, move cur))
+        }
+    }
+    let ranks: Map<GK, u64> = Map.with_capacity<GK, u64>(g.group_order.len())
+    for i in 0..g.group_order.len() {
+        ranks.insert(g.group_order[i].clone(), i)
+    }
+    for (gk, cur) in move adds {
+        let idx: u64 = ops_group_provisional_position(working.view_of(), ranks, gk)
+        let _ok: bool = try { working.insert(idx, gk.clone())?; true } catch { NotFound { .. } => false }
+        changes.push(.Add { key: move gk, current: move cur, current_index: .Some(idx) })
+    }
+    for target_idx in 0..g.group_order.len() {
+        let gk: GK = g.group_order[target_idx].clone()
+        if ops_group_find_pos(working.view_of(), gk) is .Some(cur_idx) {
+            if cur_idx != target_idx {
+                if working.try_remove(cur_idx) is .Some(moved) {
+                    let _ok: bool = try { working.insert(target_idx, move moved)?; true } catch { NotFound { .. } => false }
+                    if ops_imm_cache_snapshot(g, gk.clone()) is .Some(cur) {
+                        changes.push(.Move {
+                            key: move gk,
+                            current: move cur,
+                            current_index: target_idx,
+                            previous_index: cur_idx,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    ChangeSet.new(move changes, version)
+}
+
+priv fn ops_imm_cache_apply_selector<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    KS: KeySelector<T, GK>,
+>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    selector: KS,
+) -> ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>> {
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    let prev_order: Vec<GK> = Vec.with_capacity<GK>(g.group_order.len())
+    for i in 0..g.group_order.len() {
+        prev_order.push(g.group_order[i].clone())
+    }
+    let initial: Map<GK, Option<ImmutableCacheGroup<K, T, GK>>> = Map.new<GK, Option<ImmutableCacheGroup<K, T, GK>>>()
+    let touched_order: Vec<GK> = []
+    let touched_seen: Set<GK> = Set.new<GK>()
+    for change in move batch.changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_imm_cache_upsert(mut g, key, current, current_index, next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Update { key, current, current_index, .. } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_imm_cache_upsert(mut g, key, current, current_index, next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Refresh { key, current, .. } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_imm_cache_upsert(mut g, key, current, .None, next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Move { key, current, current_index, .. } => {
+                let next_gk: GK = clone_detached(KeySelector.key(selector, current))
+                ops_imm_cache_upsert(mut g, key, current, .Some(current_index), next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Remove { key, .. } => {
+                let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+                    .Some(e) => .Some(e.group_key)
+                    .None => .None
+                }
+                if prev_gk is .Some(old_gk) {
+                    ops_imm_cache_capture(g, old_gk, mut initial, mut touched_order, mut touched_seen)
+                    ops_imm_cache_unlink(mut g, key)
+                }
+                let _re: Option<CacheGroupEntry<T, GK>> = g.entries.remove(key)
+                let _ro: Option<u64> = g.source_order.remove(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let old_order: Vec<GK> = std.mem.take(mut g.group_order)
+                    for gk in move old_order {
+                        ops_imm_cache_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    }
+                    g.entries.clear()
+                    g.source_order.clear()
+                    g.members.clear()
+                } else {
+                    for entry in previous {
+                        let prev_gk: Option<GK> = match g.entries.get_cloned(entry.key) {
+                            .Some(e) => .Some(e.group_key)
+                            .None => .None
+                        }
+                        if prev_gk is .Some(old_gk) {
+                            ops_imm_cache_capture(g, old_gk, mut initial, mut touched_order, mut touched_seen)
+                            ops_imm_cache_unlink(mut g, entry.key)
+                        }
+                        let _re: Option<CacheGroupEntry<T, GK>> = g.entries.remove(entry.key)
+                        let _ro: Option<u64> = g.source_order.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+    ops_imm_cache_emit_diff(mut g, move prev_order, mut initial, touched_order.view_of(), batch.version)
+}
+
+pub fn ImmutableCacheGrouper.apply<
+    K: std.Clone + std.Eq + std.Hash,
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+>(
+    mut g: ImmutableCacheGrouper<K, T, GK>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> GK,
+) -> ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>> {
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    let prev_order: Vec<GK> = Vec.with_capacity<GK>(g.group_order.len())
+    for i in 0..g.group_order.len() {
+        prev_order.push(g.group_order[i].clone())
+    }
+    let initial: Map<GK, Option<ImmutableCacheGroup<K, T, GK>>> = Map.new<GK, Option<ImmutableCacheGroup<K, T, GK>>>()
+    let touched_order: Vec<GK> = []
+    let touched_seen: Set<GK> = Set.new<GK>()
+    for change in move batch.changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let next_gk: GK = key_fn(current)
+                ops_imm_cache_upsert(mut g, key, current, current_index, next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Update { key, current, current_index, .. } => {
+                let next_gk: GK = key_fn(current)
+                ops_imm_cache_upsert(mut g, key, current, current_index, next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Refresh { key, current, .. } => {
+                let next_gk: GK = key_fn(current)
+                ops_imm_cache_upsert(mut g, key, current, .None, next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Move { key, current, current_index, .. } => {
+                let next_gk: GK = key_fn(current)
+                ops_imm_cache_upsert(mut g, key, current, .Some(current_index), next_gk, mut initial, mut touched_order, mut touched_seen)
+            }
+            .Remove { key, .. } => {
+                let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
+                    .Some(e) => .Some(e.group_key)
+                    .None => .None
+                }
+                if prev_gk is .Some(old_gk) {
+                    ops_imm_cache_capture(g, old_gk, mut initial, mut touched_order, mut touched_seen)
+                    ops_imm_cache_unlink(mut g, key)
+                }
+                let _re: Option<CacheGroupEntry<T, GK>> = g.entries.remove(key)
+                let _ro: Option<u64> = g.source_order.remove(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let old_order: Vec<GK> = std.mem.take(mut g.group_order)
+                    for gk in move old_order {
+                        ops_imm_cache_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    }
+                    g.entries.clear()
+                    g.source_order.clear()
+                    g.members.clear()
+                } else {
+                    for entry in previous {
+                        let prev_gk: Option<GK> = match g.entries.get_cloned(entry.key) {
+                            .Some(e) => .Some(e.group_key)
+                            .None => .None
+                        }
+                        if prev_gk is .Some(old_gk) {
+                            ops_imm_cache_capture(g, old_gk, mut initial, mut touched_order, mut touched_seen)
+                            ops_imm_cache_unlink(mut g, entry.key)
+                        }
+                        let _re: Option<CacheGroupEntry<T, GK>> = g.entries.remove(entry.key)
+                        let _ro: Option<u64> = g.source_order.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+    ops_imm_cache_emit_diff(mut g, move prev_order, mut initial, touched_order.view_of(), batch.version)
+}
+
+/// Affine group_by projection for caches emitting sorted ListChange<RayGroup<GK, T>> batches.
+pub struct CacheGroupBy<K, T, GK> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv prev_groups: Vec<RayGroup<GK, T>>
+    priv version: u64
+}
+
+pub fn CacheGroupBy.new<K, T, GK>() -> CacheGroupBy<K, T, GK> {
+    CacheGroupBy {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        prev_groups: [],
+        version: 0,
+    }
+}
+
+pub fn CacheGroupBy.apply<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    GK: std.Clone + std.Eq + std.Ord + std.Hash + std.Storable,
+>(
+    mut g: CacheGroupBy<K, T, GK>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> GK,
+) -> ChangeSet<ListChange<RayGroup<GK, T>>> {
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    apply_cache_changes(mut g.items, mut g.order, batch.changes.view_of())
+    let ks: Vec<K> = g.order.to_vec()
+    let entries: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(ks.len())
+    for k in move ks {
+        if g.items.get_cloned(k) is .Some(v) {
+            entries.push(CacheEntry.new(move k, move v))
+        }
+    }
+    let next_groups: Vec<RayGroup<GK, T>> = group_cache_snapshot(entries.view_of(), key_fn)
+    let raw_changes: Vec<ListChange<RayGroup<GK, T>>> = diff_list(g.prev_groups.view_of(), next_groups.view_of())
+    let changes: Vec<ListChange<RayGroup<GK, T>>> = clone_detached(raw_changes)
+    g.prev_groups = move next_groups
+    ChangeSet.new(move changes, batch.version)
+}
+
+/// Affine immutable list grouper emitting CacheChange<GK, ImmutableListGroup<T, GK>> snapshots.
+pub struct ImmutableListGrouper<T, GK> {
+    priv entries: Vec<ListGroupEntry<T, GK>>
+    priv group_order: Vec<GK>
+    priv version: u64
+}
+
+pub fn ImmutableListGrouper.new<T, GK>() -> ImmutableListGrouper<T, GK> {
+    ImmutableListGrouper { entries: [], group_order: [], version: 0 }
+}
+
+priv fn ops_imm_list_snapshot<T: std.Clone, GK: std.Clone + std.Eq>(
+    g: ImmutableListGrouper<T, GK>,
+    group_key: GK,
+) -> Option<ImmutableListGroup<T, GK>> {
+    let items: Vec<T> = []
+    for i in 0..g.entries.len() {
+        if g.entries[i].group_key == group_key {
+            items.push(g.entries[i].item.clone())
+        }
+    }
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(ImmutableListGroup.new(group_key.clone(), move items))
+    }
+}
+
+priv fn ops_imm_list_capture<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    g: ImmutableListGrouper<T, GK>,
+    group_key: GK,
+    mut initial: Map<GK, Option<ImmutableListGroup<T, GK>>>,
+    mut touched_order: Vec<GK>,
+    mut touched_seen: Set<GK>,
+) {
+    if touched_seen.insert(group_key.clone()) {
+        let snap: Option<ImmutableListGroup<T, GK>> = ops_imm_list_snapshot(g, group_key.clone())
+        initial.insert(group_key.clone(), move snap)
+        touched_order.push(group_key.clone())
+    }
+}
+
+priv fn ops_imm_list_emit_diff<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ImmutableListGrouper<T, GK>,
+    move prev_order: Vec<GK>,
+    mut initial: Map<GK, Option<ImmutableListGroup<T, GK>>>,
+    move touched_order: Vec<GK>,
+    version: u64,
+) -> ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>> {
+    let kept: Vec<GK> = []
+    for gk in g.group_order {
+        let non_empty: bool = for i in 0..g.entries.len() {
+            if g.entries[i].group_key == gk {
+                break true
+            }
+        } else { false }
+        if non_empty {
+            kept.push(gk.clone())
+        }
+    }
+    g.group_order = move kept
+    let changes: Vec<CacheChange<GK, ImmutableListGroup<T, GK>>> = []
+    let updates: Vec<(GK, ImmutableListGroup<T, GK>, ImmutableListGroup<T, GK>)> = []
+    let adds: Vec<(GK, ImmutableListGroup<T, GK>)> = []
+    let working: Vec<GK> = move prev_order
+    for gk in move touched_order {
+        let prev_snap: Option<ImmutableListGroup<T, GK>> = match initial.remove(gk) {
+            .Some(opt) => move opt
+            .None => .None
+        }
+        let next_snap: Option<ImmutableListGroup<T, GK>> = ops_imm_list_snapshot(g, gk.clone())
+        match (prev_snap, next_snap) {
+            (.None, .None) => {}
+            (.None, .Some(cur)) => adds.push((move gk, move cur))
+            (.Some(prev), .None) => {
+                if ops_group_find_pos(working.view_of(), gk) is .Some(idx) {
+                    let _rm: Option<GK> = working.try_remove(idx)
+                    changes.push(.Remove { key: move gk, previous: move prev, previous_index: .Some(idx) })
+                }
+            }
+            (.Some(prev), .Some(cur)) => updates.push((move gk, move prev, move cur))
+        }
+    }
+    for (gk, prev, cur) in move updates {
+        match ops_group_find_pos(working.view_of(), gk) {
+            .Some(idx) => {
+                changes.push(.Update {
+                    key: move gk,
+                    current: move cur,
+                    previous: move prev,
+                    current_index: .Some(idx),
+                    previous_index: .Some(idx),
+                })
+            }
+            .None => adds.push((move gk, move cur))
+        }
+    }
+    let ranks: Map<GK, u64> = Map.with_capacity<GK, u64>(g.group_order.len())
+    for i in 0..g.group_order.len() {
+        ranks.insert(g.group_order[i].clone(), i)
+    }
+    for (gk, cur) in move adds {
+        let idx: u64 = ops_group_provisional_position(working.view_of(), ranks, gk)
+        let _ok: bool = try { working.insert(idx, gk.clone())?; true } catch { NotFound { .. } => false }
+        changes.push(.Add { key: move gk, current: move cur, current_index: .Some(idx) })
+    }
+    ChangeSet.new(move changes, version)
+}
+
+priv fn ops_imm_list_replace<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ImmutableListGrouper<T, GK>,
+    index: u64,
+    new_item: T,
+    next_gk: GK,
+    mut initial: Map<GK, Option<ImmutableListGroup<T, GK>>>,
+    mut touched_order: Vec<GK>,
+    mut touched_seen: Set<GK>,
+) {
+    let old_gk: GK = g.entries[index].group_key.clone()
+    ops_imm_list_capture(g, old_gk, mut initial, mut touched_order, mut touched_seen)
+    ops_imm_list_capture(g, next_gk.clone(), mut initial, mut touched_order, mut touched_seen)
+    if ops_group_find_pos(g.group_order.view_of(), next_gk) is .None {
+        g.group_order.push(next_gk.clone())
+    }
+    g.entries[index] = ListGroupEntry { item: new_item.clone(), group_key: next_gk.clone() }
+}
+
+priv fn ops_imm_list_apply_selector<
+    T: std.Clone,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    KS: KeySelector<T, GK>,
+>(
+    mut g: ImmutableListGrouper<T, GK>,
+    move batch: ChangeSet<ListChange<T>>,
+    selector: KS,
+) -> ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>> {
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    let prev_order: Vec<GK> = Vec.with_capacity<GK>(g.group_order.len())
+    for i in 0..g.group_order.len() {
+        prev_order.push(g.group_order[i].clone())
+    }
+    let initial: Map<GK, Option<ImmutableListGroup<T, GK>>> = Map.new<GK, Option<ImmutableListGroup<T, GK>>>()
+    let touched_order: Vec<GK> = []
+    let touched_seen: Set<GK> = Set.new<GK>()
+    for change in move batch.changes {
+        match change {
+            .Add { index, item } => {
+                let idx: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                let gk: GK = clone_detached(KeySelector.key(selector, item))
+                ops_imm_list_capture(g, gk.clone(), mut initial, mut touched_order, mut touched_seen)
+                if ops_group_find_pos(g.group_order.view_of(), gk) is .None {
+                    g.group_order.push(gk.clone())
+                }
+                let _ok: bool = try { g.entries.insert(idx, ListGroupEntry { item: item.clone(), group_key: move gk })?; true } catch { NotFound { .. } => false }
+            }
+            .AddRange { index, items } => {
+                let base: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                for offset in 0..items.len() {
+                    let item: T = items[offset].clone()
+                    let gk: GK = clone_detached(KeySelector.key(selector, item))
+                    ops_imm_list_capture(g, gk.clone(), mut initial, mut touched_order, mut touched_seen)
+                    if ops_group_find_pos(g.group_order.view_of(), gk) is .None {
+                        g.group_order.push(gk.clone())
+                    }
+                    let _ok: bool = try { g.entries.insert(base + offset, ListGroupEntry { item: move item, group_key: move gk })?; true } catch { NotFound { .. } => false }
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = clone_detached(KeySelector.key(selector, new))
+                    ops_imm_list_replace(mut g, index, new, next_gk, mut initial, mut touched_order, mut touched_seen)
+                }
+            }
+            .Refresh { index, item } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = clone_detached(KeySelector.key(selector, item))
+                    ops_imm_list_replace(mut g, index, item, next_gk, mut initial, mut touched_order, mut touched_seen)
+                }
+            }
+            .Move { from, to, item } => {
+                if from < g.entries.len() {
+                    let gk: GK = g.entries[from].group_key.clone()
+                    ops_imm_list_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    if g.entries.try_remove(from) is .Some(entry) {
+                        let dst: u64 = if to < g.entries.len() { to } else { g.entries.len() }
+                        let _ok: bool = try { g.entries.insert(dst, ListGroupEntry { item: item.clone(), group_key: entry.group_key })?; true } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < g.entries.len() {
+                    let gk: GK = g.entries[index].group_key.clone()
+                    ops_imm_list_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .RemoveRange { index, old } => {
+                for _ in 0..old.len() {
+                    if index >= g.entries.len() {
+                        break
+                    }
+                    let gk: GK = g.entries[index].group_key.clone()
+                    ops_imm_list_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .Clear { .. } => {
+                for gk in g.group_order {
+                    ops_imm_list_capture(g, gk.clone(), mut initial, mut touched_order, mut touched_seen)
+                }
+                g.entries.clear()
+            }
+        }
+    }
+    ops_imm_list_emit_diff(mut g, move prev_order, mut initial, move touched_order, batch.version)
+}
+
+pub fn ImmutableListGrouper.apply<T: std.Clone, GK: std.Clone + std.Eq + std.Hash>(
+    mut g: ImmutableListGrouper<T, GK>,
+    move batch: ChangeSet<ListChange<T>>,
+    key_fn: T -> GK,
+) -> ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>> {
+    if batch.version > g.version {
+        g.version = batch.version
+    }
+    let prev_order: Vec<GK> = Vec.with_capacity<GK>(g.group_order.len())
+    for i in 0..g.group_order.len() {
+        prev_order.push(g.group_order[i].clone())
+    }
+    let initial: Map<GK, Option<ImmutableListGroup<T, GK>>> = Map.new<GK, Option<ImmutableListGroup<T, GK>>>()
+    let touched_order: Vec<GK> = []
+    let touched_seen: Set<GK> = Set.new<GK>()
+    for change in move batch.changes {
+        match change {
+            .Add { index, item } => {
+                let idx: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                let gk: GK = key_fn(item)
+                ops_imm_list_capture(g, gk.clone(), mut initial, mut touched_order, mut touched_seen)
+                if ops_group_find_pos(g.group_order.view_of(), gk) is .None {
+                    g.group_order.push(gk.clone())
+                }
+                let _ok: bool = try { g.entries.insert(idx, ListGroupEntry { item: item.clone(), group_key: move gk })?; true } catch { NotFound { .. } => false }
+            }
+            .AddRange { index, items } => {
+                let base: u64 = if index < g.entries.len() { index } else { g.entries.len() }
+                for offset in 0..items.len() {
+                    let item: T = items[offset].clone()
+                    let gk: GK = key_fn(item)
+                    ops_imm_list_capture(g, gk.clone(), mut initial, mut touched_order, mut touched_seen)
+                    if ops_group_find_pos(g.group_order.view_of(), gk) is .None {
+                        g.group_order.push(gk.clone())
+                    }
+                    let _ok: bool = try { g.entries.insert(base + offset, ListGroupEntry { item: move item, group_key: move gk })?; true } catch { NotFound { .. } => false }
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = key_fn(new)
+                    ops_imm_list_replace(mut g, index, new, next_gk, mut initial, mut touched_order, mut touched_seen)
+                }
+            }
+            .Refresh { index, item } => {
+                if index < g.entries.len() {
+                    let next_gk: GK = key_fn(item)
+                    ops_imm_list_replace(mut g, index, item, next_gk, mut initial, mut touched_order, mut touched_seen)
+                }
+            }
+            .Move { from, to, item } => {
+                if from < g.entries.len() {
+                    let gk: GK = g.entries[from].group_key.clone()
+                    ops_imm_list_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    if g.entries.try_remove(from) is .Some(entry) {
+                        let dst: u64 = if to < g.entries.len() { to } else { g.entries.len() }
+                        let _ok: bool = try { g.entries.insert(dst, ListGroupEntry { item: item.clone(), group_key: entry.group_key })?; true } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < g.entries.len() {
+                    let gk: GK = g.entries[index].group_key.clone()
+                    ops_imm_list_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .RemoveRange { index, old } => {
+                for _ in 0..old.len() {
+                    if index >= g.entries.len() {
+                        break
+                    }
+                    let gk: GK = g.entries[index].group_key.clone()
+                    ops_imm_list_capture(g, gk, mut initial, mut touched_order, mut touched_seen)
+                    let _rm: Option<ListGroupEntry<T, GK>> = g.entries.try_remove(index)
+                }
+            }
+            .Clear { .. } => {
+                for gk in g.group_order {
+                    ops_imm_list_capture(g, gk.clone(), mut initial, mut touched_order, mut touched_seen)
+                }
+                g.entries.clear()
+            }
+        }
+    }
+    ops_imm_list_emit_diff(mut g, move prev_order, mut initial, move touched_order, batch.version)
+}
+
+// =========================================================================
+// Layer B: Thin Generic ChangePipe Wrappers & *_fn Shorthands
+// =========================================================================
+
+pub linear struct CacheGroupPipe<K, T, GK, P, KS> {
+    priv upstream: P
+    priv selector: KS
+    priv state: CacheGroup<K, T, GK>
+}
+
+pub fn CacheGroupPipe.new<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> CacheGroupPipe<K, T, GK, P, KS> {
+    CacheGroupPipe { upstream, selector, state: CacheGroup.new<K, T, GK>() }
+}
+
+pub fn CacheGroupPipe.has_pending<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS,
+>(
+    s: CacheGroupPipe<K, T, GK, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheGroupPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    mut s: CacheGroupPipe<K, T, GK, P, KS>,
+) -> Vec<ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>>> = []
+    for batch in move batches {
+        let cs: ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>> = ops_group_apply_selector(
+            mut s.state,
+            move batch,
+            s.selector,
+        )
+        if !cs.is_empty() {
+            let ver: u64 = cs.version
+            out.push(ChangeSet.new(clone_detached(cs.changes), ver))
+        }
+    }
+    out
+}
+
+pub fn CacheGroupPipe.drain_member_batches<
+    K: std.Storable,
+    T: std.Storable,
+    GK: std.Clone,
+    P: ?Discard,
+    KS,
+>(
+    mut s: CacheGroupPipe<K, T, GK, P, KS>,
+) -> Vec<GroupMemberBatch<GK, CacheChange<K, T>>> {
+    s.state.drain_member_batches()
+}
+
+pub fn CacheGroupPipe.group_view<K, T, GK: std.Eq + std.Hash, P: ?Discard, KS>(
+    s: CacheGroupPipe<K, T, GK, P, KS>,
+    group_key: GK,
+) -> Option<view LiveCacheGroup<K, T, GK>> from { s } {
+    s.state.group_view(group_key)
+}
+
+pub fn CacheGroupPipe.group_count<K, T, GK, P: ?Discard, KS>(
+    s: CacheGroupPipe<K, T, GK, P, KS>,
+) -> u64 {
+    s.state.group_count()
+}
+
+pub fn CacheGroupPipe.into_inner<K, T, GK, P: ?Discard, KS>(
+    move s: CacheGroupPipe<K, T, GK, P, KS>,
+) -> P {
+    let CacheGroupPipe { upstream, selector: _, state: _ } = s
+    upstream
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+> ChangePipe<CacheChange<GK, LiveCacheGroup<K, T, GK>>> for CacheGroupPipe<K, T, GK, P, KS> {
+    fn has_pending(s: CacheGroupPipe<K, T, GK, P, KS>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: CacheGroupPipe<K, T, GK, P, KS>,
+    ) -> Vec<ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn cache_group<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> CacheGroupPipe<K, T, GK, P, KS> {
+    CacheGroupPipe.new(move upstream, move selector)
+}
+
+pub fn cache_group_fn<K, T, GK, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+    func: fn(T) -> GK,
+) -> CacheGroupPipe<K, T, GK, P, FnKeySelector<T, GK>> {
+    CacheGroupPipe.new(move upstream, FnKeySelector.new(func))
+}
+
+pub linear struct CacheGroupByPipe<K, T, GK, P, KS> {
+    priv upstream: P
+    priv selector: KS
+    priv state: CacheGroupBy<K, T, GK>
+}
+
+pub fn CacheGroupByPipe.new<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> CacheGroupByPipe<K, T, GK, P, KS> {
+    CacheGroupByPipe { upstream, selector, state: CacheGroupBy.new<K, T, GK>() }
+}
+
+pub fn CacheGroupByPipe.has_pending<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS,
+>(
+    s: CacheGroupByPipe<K, T, GK, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheGroupByPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    GK: std.Clone + std.Eq + std.Ord + std.Hash + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    mut s: CacheGroupByPipe<K, T, GK, P, KS>,
+) -> Vec<ChangeSet<ListChange<RayGroup<GK, T>>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<RayGroup<GK, T>>>> = []
+    let st: CacheGroupBy<K, T, GK> = std.mem.replace(mut s.state, CacheGroupBy.new<K, T, GK>())
+    for batch in move batches {
+        let cs: ChangeSet<ListChange<RayGroup<GK, T>>> = st.apply(batch) { item =>
+            clone_detached(KeySelector.key(s.selector, item))
+        }
+        if !cs.is_empty() {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn CacheGroupByPipe.into_inner<K, T, GK, P: ?Discard, KS>(
+    move s: CacheGroupByPipe<K, T, GK, P, KS>,
+) -> P {
+    let CacheGroupByPipe { upstream, selector: _, state: _ } = s
+    upstream
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    GK: std.Clone + std.Eq + std.Ord + std.Hash + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+> ChangePipe<ListChange<RayGroup<GK, T>>> for CacheGroupByPipe<K, T, GK, P, KS> {
+    fn has_pending(s: CacheGroupByPipe<K, T, GK, P, KS>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: CacheGroupByPipe<K, T, GK, P, KS>,
+    ) -> Vec<ChangeSet<ListChange<RayGroup<GK, T>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn cache_group_by<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> CacheGroupByPipe<K, T, GK, P, KS> {
+    CacheGroupByPipe.new(move upstream, move selector)
+}
+
+pub fn cache_group_by_fn<K, T, GK, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+    func: fn(T) -> GK,
+) -> CacheGroupByPipe<K, T, GK, P, FnKeySelector<T, GK>> {
+    CacheGroupByPipe.new(move upstream, FnKeySelector.new(func))
+}
+
+pub linear struct CacheImmutableGroupPipe<K, T, GK, P, KS> {
+    priv upstream: P
+    priv selector: KS
+    priv state: ImmutableCacheGrouper<K, T, GK>
+}
+
+pub fn CacheImmutableGroupPipe.new<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> CacheImmutableGroupPipe<K, T, GK, P, KS> {
+    CacheImmutableGroupPipe { upstream, selector, state: ImmutableCacheGrouper.new<K, T, GK>() }
+}
+
+pub fn CacheImmutableGroupPipe.has_pending<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS,
+>(
+    s: CacheImmutableGroupPipe<K, T, GK, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheImmutableGroupPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    mut s: CacheImmutableGroupPipe<K, T, GK, P, KS>,
+) -> Vec<ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>>> = []
+    for batch in move batches {
+        let cs: ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>> = ops_imm_cache_apply_selector(
+            mut s.state,
+            move batch,
+            s.selector,
+        )
+        if !cs.is_empty() {
+            let ver: u64 = cs.version
+            out.push(ChangeSet.new(clone_detached(cs.changes), ver))
+        }
+    }
+    out
+}
+
+pub fn CacheImmutableGroupPipe.into_inner<K, T, GK, P: ?Discard, KS>(
+    move s: CacheImmutableGroupPipe<K, T, GK, P, KS>,
+) -> P {
+    let CacheImmutableGroupPipe { upstream, selector: _, state: _ } = s
+    upstream
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+> ChangePipe<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>>
+    for CacheImmutableGroupPipe<K, T, GK, P, KS>
+{
+    fn has_pending(s: CacheImmutableGroupPipe<K, T, GK, P, KS>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: CacheImmutableGroupPipe<K, T, GK, P, KS>,
+    ) -> Vec<ChangeSet<CacheChange<GK, ImmutableCacheGroup<K, T, GK>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn cache_group_immutable<
+    K,
+    T,
+    GK,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> CacheImmutableGroupPipe<K, T, GK, P, KS> {
+    CacheImmutableGroupPipe.new(move upstream, move selector)
+}
+
+pub fn cache_group_immutable_fn<K, T, GK, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+    func: fn(T) -> GK,
+) -> CacheImmutableGroupPipe<K, T, GK, P, FnKeySelector<T, GK>> {
+    CacheImmutableGroupPipe.new(move upstream, FnKeySelector.new(func))
+}
+
+pub linear struct ListGroupPipe<T, GK, P, KS> {
+    priv upstream: P
+    priv selector: KS
+    priv state: ListGroup<T, GK>
+}
+
+pub fn ListGroupPipe.new<
+    T,
+    GK,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> ListGroupPipe<T, GK, P, KS> {
+    ListGroupPipe { upstream, selector, state: ListGroup.new<T, GK>() }
+}
+
+pub fn ListGroupPipe.has_pending<T, GK, P: ChangePipe<ListChange<T>> + ?Discard, KS>(
+    s: ListGroupPipe<T, GK, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListGroupPipe.poll<
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    mut s: ListGroupPipe<T, GK, P, KS>,
+) -> Vec<ChangeSet<CacheChange<GK, LiveListGroup<T, GK>>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<GK, LiveListGroup<T, GK>>>> = []
+    for batch in move batches {
+        let cs: ChangeSet<CacheChange<GK, LiveListGroup<T, GK>>> = ops_list_group_apply_selector(
+            mut s.state,
+            move batch,
+            s.selector,
+        )
+        if !cs.is_empty() {
+            let ver: u64 = cs.version
+            out.push(ChangeSet.new(clone_detached(cs.changes), ver))
+        }
+    }
+    out
+}
+
+pub fn ListGroupPipe.drain_member_batches<T: std.Storable, GK: std.Clone, P: ?Discard, KS>(
+    mut s: ListGroupPipe<T, GK, P, KS>,
+) -> Vec<GroupMemberBatch<GK, ListChange<T>>> {
+    s.state.drain_member_batches()
+}
+
+pub fn ListGroupPipe.group_view<T, GK: std.Eq + std.Hash, P: ?Discard, KS>(
+    s: ListGroupPipe<T, GK, P, KS>,
+    group_key: GK,
+) -> Option<view LiveListGroup<T, GK>> from { s } {
+    s.state.group_view(group_key)
+}
+
+pub fn ListGroupPipe.into_inner<T, GK, P: ?Discard, KS>(move s: ListGroupPipe<T, GK, P, KS>) -> P {
+    let ListGroupPipe { upstream, selector: _, state: _ } = s
+    upstream
+}
+
+impl<
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+> ChangePipe<CacheChange<GK, LiveListGroup<T, GK>>> for ListGroupPipe<T, GK, P, KS> {
+    fn has_pending(s: ListGroupPipe<T, GK, P, KS>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: ListGroupPipe<T, GK, P, KS>,
+    ) -> Vec<ChangeSet<CacheChange<GK, LiveListGroup<T, GK>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn list_group<T, GK, P: ChangePipe<ListChange<T>> + ?Discard, KS: KeySelector<T, GK>>(
+    move upstream: P,
+    move selector: KS,
+) -> ListGroupPipe<T, GK, P, KS> {
+    ListGroupPipe.new(move upstream, move selector)
+}
+
+pub fn list_group_fn<T, GK, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move upstream: P,
+    func: fn(T) -> GK,
+) -> ListGroupPipe<T, GK, P, FnKeySelector<T, GK>> {
+    ListGroupPipe.new(move upstream, FnKeySelector.new(func))
+}
+
+pub linear struct ListImmutableGroupPipe<T, GK, P, KS> {
+    priv upstream: P
+    priv selector: KS
+    priv state: ImmutableListGrouper<T, GK>
+}
+
+pub fn ListImmutableGroupPipe.new<
+    T,
+    GK,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> ListImmutableGroupPipe<T, GK, P, KS> {
+    ListImmutableGroupPipe { upstream, selector, state: ImmutableListGrouper.new<T, GK>() }
+}
+
+pub fn ListImmutableGroupPipe.has_pending<T, GK, P: ChangePipe<ListChange<T>> + ?Discard, KS>(
+    s: ListImmutableGroupPipe<T, GK, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListImmutableGroupPipe.poll<
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    mut s: ListImmutableGroupPipe<T, GK, P, KS>,
+) -> Vec<ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>>> = []
+    for batch in move batches {
+        let cs: ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>> = ops_imm_list_apply_selector(
+            mut s.state,
+            move batch,
+            s.selector,
+        )
+        if !cs.is_empty() {
+            let ver: u64 = cs.version
+            out.push(ChangeSet.new(clone_detached(cs.changes), ver))
+        }
+    }
+    out
+}
+
+pub fn ListImmutableGroupPipe.into_inner<T, GK, P: ?Discard, KS>(
+    move s: ListImmutableGroupPipe<T, GK, P, KS>,
+) -> P {
+    let ListImmutableGroupPipe { upstream, selector: _, state: _ } = s
+    upstream
+}
+
+impl<
+    T: std.Clone + std.Storable,
+    GK: std.Clone + std.Eq + std.Hash + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+> ChangePipe<CacheChange<GK, ImmutableListGroup<T, GK>>> for ListImmutableGroupPipe<T, GK, P, KS> {
+    fn has_pending(s: ListImmutableGroupPipe<T, GK, P, KS>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: ListImmutableGroupPipe<T, GK, P, KS>,
+    ) -> Vec<ChangeSet<CacheChange<GK, ImmutableListGroup<T, GK>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn list_group_immutable<
+    T,
+    GK,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, GK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> ListImmutableGroupPipe<T, GK, P, KS> {
+    ListImmutableGroupPipe.new(move upstream, move selector)
+}
+
+pub fn list_group_immutable_fn<T, GK, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move upstream: P,
+    func: fn(T) -> GK,
+) -> ListImmutableGroupPipe<T, GK, P, FnKeySelector<T, GK>> {
+    ListImmutableGroupPipe.new(move upstream, FnKeySelector.new(func))
+}

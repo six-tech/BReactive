@@ -1,0 +1,1182 @@
+namespace breactive
+
+@derive(Copy, Eq, Show)
+priv struct SortRow {
+    id: u64
+    val: u64
+}
+
+priv fn sort_row_id(r: SortRow) -> u64 { r.id }
+priv fn sort_row_val(r: SortRow) -> u64 { r.val }
+
+priv fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
+    a.cmp(b)
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    b.cmp(a)
+}
+
+priv fn cmp_row_val_asc(a: SortRow, b: SortRow) -> Ordering {
+    a.val.cmp(b.val)
+}
+
+priv fn cmp_row_val_desc(a: SortRow, b: SortRow) -> Ordering {
+    b.val.cmp(a.val)
+}
+
+@derive(Copy)
+priv struct RowValAscComparer {}
+
+impl Comparer<SortRow> for RowValAscComparer {
+    fn cmp_items(_s: RowValAscComparer, a: SortRow, b: SortRow) -> Ordering {
+        a.val.cmp(b.val)
+    }
+}
+
+@derive(Copy)
+priv struct RowValDescComparer {}
+
+impl Comparer<SortRow> for RowValDescComparer {
+    fn cmp_items(_s: RowValDescComparer, a: SortRow, b: SortRow) -> Ordering {
+        b.val.cmp(a.val)
+    }
+}
+
+priv fn check_list_mirror(mirror: Vec<u64>, expected: [u64]) {
+    assert mirror.len() == expected.len()
+    for i in 0..expected.len() {
+        assert mirror[i] == expected[i]
+    }
+}
+
+priv fn check_row_list_mirror(mirror: Vec<SortRow>, expected: [SortRow]) {
+    assert mirror.len() == expected.len()
+    for i in 0..expected.len() {
+        assert mirror[i] == expected[i]
+    }
+}
+
+priv fn check_cache_change_indices<K: std.Clone + std.Eq + std.Hash, T: std.Clone + std.Eq>(
+    mut items: Map<K, T>,
+    mut order: KeyOrder<K>,
+    changes: [CacheChange<K, T>],
+) {
+    for change in changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let pos: u64 = current_index ?? order.len()
+                assert pos <= order.len()
+                let placed: u64 = order.insert(pos, key.clone())
+                assert placed == pos
+                items.insert(key.clone(), current.clone())
+            }
+            .Update { key, current, previous, current_index, previous_index } => {
+                if previous_index is .Some(pi) {
+                    assert order.index_of(key) == .Some(pi)
+                }
+                if items.get_view(key) is .Some(existing) {
+                    assert existing == previous
+                }
+                items.insert(key.clone(), current.clone())
+                if current_index is .Some(ci) {
+                    if order.index_of(key) is .Some(cur_pos) {
+                        let moved: u64 = order.move_to(cur_pos, ci)
+                        assert moved == ci
+                    } else {
+                        let _i: u64 = order.insert(ci, key.clone())
+                    }
+                }
+            }
+            .Remove { key, previous, previous_index } => {
+                if previous_index is .Some(pi) {
+                    assert order.index_of(key) == .Some(pi)
+                }
+                if items.remove(key) is .Some(removed_val) {
+                    assert removed_val == previous
+                }
+                let _ro: Option<u64> = order.remove(key)
+            }
+            .Refresh { key, current, current_index } => {
+                if current_index is .Some(ci) {
+                    assert order.index_of(key) == .Some(ci)
+                }
+                items.insert(key.clone(), current.clone())
+            }
+            .Move { key, current, current_index, previous_index } => {
+                assert order.index_of(key) == .Some(previous_index)
+                let moved: u64 = order.move_to(previous_index, current_index)
+                assert moved == current_index
+                items.insert(key.clone(), current.clone())
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    items.clear()
+                    order.clear()
+                } else {
+                    for entry in previous {
+                        let _ri: Option<T> = items.remove(entry.key)
+                        let _ro: Option<u64> = order.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_list_change_indices<T: std.Clone + std.Eq>(
+    mut mirror: Vec<T>,
+    changes: [ListChange<T>],
+) {
+    for change in changes {
+        match change {
+            .Add { index, item } => {
+                assert index <= mirror.len()
+                let _ok: bool = try { mirror.insert(index, item.clone())?; true } catch { NotFound { .. } => false }
+            }
+            .AddRange { index, items } => {
+                assert index <= mirror.len()
+                for offset in 0..items.len() {
+                    let _ok: bool = try { mirror.insert(index + offset, items[offset].clone())?; true } catch { NotFound { .. } => false }
+                }
+            }
+            .Replace { index, old, new } => {
+                assert index < mirror.len()
+                assert mirror[index] == old
+                mirror[index] = new.clone()
+            }
+            .Move { from, to, item } => {
+                assert from < mirror.len()
+                assert to < mirror.len()
+                assert mirror[from] == item
+                if mirror.try_remove(from) is .Some(moved) {
+                    let _ok: bool = try { mirror.insert(to, move moved)?; true } catch { NotFound { .. } => false }
+                }
+            }
+            .Remove { index, old } => {
+                assert index < mirror.len()
+                assert mirror[index] == old
+                let _rm: Option<T> = mirror.try_remove(index)
+            }
+            .RemoveRange { index, old } => {
+                assert index + old.len() <= mirror.len()
+                for i in 0..old.len() {
+                    assert mirror[index] == old[i]
+                    let _rm: Option<T> = mirror.try_remove(index)
+                }
+            }
+            .Refresh { index, item } => {
+                assert index < mirror.len()
+                mirror[index] = item.clone()
+            }
+            .Clear { .. } => {
+                mirror.clear()
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. Sorting tests (Layer A, Layer B, dynamic resort, thresholds, fuzzer)
+// ============================================================================
+
+test "list_sort_layer_a_incremental_and_ties" {
+    let sorter: ListSort<SortRow> = ListSort.new<SortRow>()
+    sorter.reserve(16)
+    let mirror: Vec<SortRow> = []
+
+    let b1: ChangeSet<ListChange<SortRow>> = ChangeSet.new([
+        .AddRange { index: 0, items: [
+            SortRow { id: 1, val: 30 },
+            SortRow { id: 2, val: 10 },
+            SortRow { id: 3, val: 20 },
+            SortRow { id: 4, val: 10 },
+        ] },
+    ], 1)
+    if sorter.apply(b1, cmp_row_val_asc) is .Some(out1) {
+        check_list_change_indices(mut mirror, out1.changes.view_of())
+    }
+    check_row_list_mirror(mirror, [
+        SortRow { id: 2, val: 10 },
+        SortRow { id: 4, val: 10 },
+        SortRow { id: 3, val: 20 },
+        SortRow { id: 1, val: 30 },
+    ])
+
+    let b2: ChangeSet<ListChange<SortRow>> = ChangeSet.new([
+        .Replace { index: 0, old: SortRow { id: 1, val: 30 }, new: SortRow { id: 1, val: 5 } },
+        .Move { from: 0, to: 2, item: SortRow { id: 2, val: 10 } },
+        .Remove { index: 1, old: SortRow { id: 3, val: 20 } },
+        .Add { index: 0, item: SortRow { id: 5, val: 15 } },
+    ], 2)
+    if sorter.apply(b2, cmp_row_val_asc) is .Some(out2) {
+        check_list_change_indices(mut mirror, out2.changes.view_of())
+    }
+    check_row_list_mirror(mirror, [
+        SortRow { id: 1, val: 5 },
+        SortRow { id: 2, val: 10 },
+        SortRow { id: 4, val: 10 },
+        SortRow { id: 5, val: 15 },
+    ])
+
+    let b3: ChangeSet<ListChange<SortRow>> = ChangeSet.new([
+        .Clear { old: [] },
+    ], 3)
+    if sorter.apply(b3, cmp_row_val_asc) is .Some(out3) {
+        check_list_change_indices(mut mirror, out3.changes.view_of())
+    }
+    assert_eq_u64(mirror.len(), 0)
+    assert_true(sorter.is_empty())
+}
+
+test "list_sort_dynamic_resort_emits_minimal_moves" {
+    let sorter: ListSort<u64> = ListSort.new<u64>()
+    let mirror: Vec<u64> = []
+    let b1: ChangeSet<ListChange<u64>> = ChangeSet.new([
+        .AddRange { index: 0, items: [3, 1, 4, 2, 5] },
+    ], 1)
+    if sorter.apply(b1, cmp_u64_asc) is .Some(cs) {
+        check_list_change_indices(mut mirror, cs.changes.view_of())
+    }
+    check_list_mirror(mirror, [1, 2, 3, 4, 5])
+
+    if sorter.resort(cmp_u64_desc) is .Some(cs2) {
+        for ch in cs2.changes {
+            assert_true(ch.reason() == .Move)
+        }
+        check_list_change_indices(mut mirror, cs2.changes.view_of())
+    }
+    check_list_mirror(mirror, [5, 4, 3, 2, 1])
+
+    // Re-sorting with the same comparer is a no-op.
+    assert_true(sorter.resort(cmp_u64_desc) is .None)
+}
+
+test "list_sort_layer_b_pipe_and_fn_shorthands" {
+    let list: SourceList<SortRow> = SourceList.new([
+        SortRow { id: 1, val: 30 },
+        SortRow { id: 2, val: 10 },
+        SortRow { id: 3, val: 20 },
+    ])
+    let lc1: ListConnection<SortRow> = list.connect() catch { e => { SourceList.close(move list); fail e } }
+    let lc2: ListConnection<SortRow> = list.connect() catch { e => { ListConnection.close(move lc1); SourceList.close(move list); fail e } }
+    let lc3: ListConnection<SortRow> = list.connect() catch { e => { ListConnection.close(move lc1); ListConnection.close(move lc2); SourceList.close(move list); fail e } }
+    let p_by: ListSortPipe<ListConnection<SortRow>, SortRow, RowValAscComparer> = sort_list_by(
+        move lc1,
+        RowValAscComparer {},
+    )
+    let p_fn: ListSortPipe<ListConnection<SortRow>, SortRow, FnComparer<SortRow>> = sort_list_fn(
+        move lc2,
+        cmp_row_val_asc,
+    )
+    let p_key: ListSortByKeyPipe<ListConnection<SortRow>, SortRow, u64, FnKeySelector<SortRow, u64>> = sort_list_by_key_fn(
+        move lc3,
+        sort_row_val,
+    )
+    let m1: Vec<SortRow> = []
+    let m2: Vec<SortRow> = []
+    let m3: Vec<SortRow> = []
+    let r1: Vec<ChangeSet<ListChange<SortRow>>> = p_by.poll() catch { e => {
+        ListConnection.close(ListSortPipe.into_upstream(move p_by))
+        ListConnection.close(ListSortPipe.into_upstream(move p_fn))
+        ListConnection.close(ListSortByKeyPipe.into_upstream(move p_key))
+        SourceList.close(move list)
+        fail e
+    } }
+    let r2: Vec<ChangeSet<ListChange<SortRow>>> = p_fn.poll() catch { e => {
+        ListConnection.close(ListSortPipe.into_upstream(move p_by))
+        ListConnection.close(ListSortPipe.into_upstream(move p_fn))
+        ListConnection.close(ListSortByKeyPipe.into_upstream(move p_key))
+        SourceList.close(move list)
+        fail e
+    } }
+    let r3: Vec<ChangeSet<ListChange<SortRow>>> = p_key.poll() catch { e => {
+        ListConnection.close(ListSortPipe.into_upstream(move p_by))
+        ListConnection.close(ListSortPipe.into_upstream(move p_fn))
+        ListConnection.close(ListSortByKeyPipe.into_upstream(move p_key))
+        SourceList.close(move list)
+        fail e
+    } }
+    for cs in r1 { check_list_change_indices(mut m1, cs.changes.view_of()) }
+    for cs in r2 { check_list_change_indices(mut m2, cs.changes.view_of()) }
+    for cs in r3 { check_list_change_indices(mut m3, cs.changes.view_of()) }
+    let expected: [SortRow] = [
+        SortRow { id: 2, val: 10 },
+        SortRow { id: 3, val: 20 },
+        SortRow { id: 1, val: 30 },
+    ]
+    check_row_list_mirror(m1, expected)
+    check_row_list_mirror(m2, expected)
+    check_row_list_mirror(m3, expected)
+    ListConnection.close(ListSortPipe.into_upstream(move p_by))
+    ListConnection.close(ListSortPipe.into_upstream(move p_fn))
+    ListConnection.close(ListSortByKeyPipe.into_upstream(move p_key))
+    SourceList.close(move list)
+}
+
+test "cache_keyed_sort_positions_bulk_thresholds_and_update_index" {
+    let sorter: CacheKeyedSort<u64, SortRow> = CacheKeyedSort.with_options<u64, SortRow>(
+        SortOptions.new(128, 32),
+    )
+    sorter.reserve(128)
+    let items: Map<u64, SortRow> = Map.new<u64, SortRow>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+
+    // Trigger bulk initial load (>= 32 adds).
+    let bulk: Vec<CacheChange<u64, SortRow>> = []
+    for i in 0..40u64 {
+        bulk.push(.Add {
+            key: i,
+            current: SortRow { id: i, val: 40 - i },
+            current_index: .Some(i),
+        })
+    }
+    let out_buf: Vec<CacheChange<u64, SortRow>> = []
+    let changed: bool = sorter.apply_keyed_into(ChangeSet.new(move bulk, 1), cmp_row_val_asc, mut out_buf)
+    assert_true(changed)
+    check_cache_change_indices(mut items, mut order, out_buf.view_of())
+    assert_eq_u64(order.len(), 40)
+    assert_eq_u64(order.index_of(39) ?? 999, 0)
+    assert_eq_u64(order.index_of(0) ?? 999, 39)
+
+    // Steady-state update moves key 0 (val 40 -> 0) to front using reusable out_buf.
+    out_buf.clear()
+    let upd: ChangeSet<CacheChange<u64, SortRow>> = ChangeSet.new([
+        .Update {
+            key: 0,
+            current: SortRow { id: 0, val: 0 },
+            previous: SortRow { id: 0, val: 40 },
+            current_index: .Some(0),
+            previous_index: .Some(0),
+        },
+    ], 2)
+    let ch2: bool = sorter.apply_keyed_into(upd, cmp_row_val_asc, mut out_buf)
+    assert_true(ch2)
+    check_cache_change_indices(mut items, mut order, out_buf.view_of())
+    assert_eq_u64(order.index_of(0) ?? 999, 0)
+
+    // update_index_with reports exact sorted positions.
+    let seen: Map<u64, u64> = Map.new<u64, u64>()
+    sorter.update_index_with { row, idx =>
+        seen.insert(row.id, idx)
+    }
+    assert_eq_u64(seen.get_cloned(0) ?? 999, 0)
+    assert_eq_u64(seen.get_cloned(39) ?? 999, 1)
+
+    // Resort descending emits Move deltas only.
+    if sorter.resort_keyed(cmp_row_val_desc) is .Some(rcs) {
+        for c in rcs.changes {
+            assert_true(c.reason() == .Move)
+        }
+        check_cache_change_indices(mut items, mut order, rcs.changes.view_of())
+    }
+    assert_eq_u64(order.index_of(0) ?? 999, 39)
+    assert_eq_u64(order.index_of(1) ?? 999, 0)
+}
+
+test "cache_keyed_sort_sparse_insert_is_logarithmic" {
+    let n: u64 = 512
+    let sorter: CacheKeyedSort<u64, u64> = CacheKeyedSort.new<u64, u64>()
+    sorter.reserve(n + 4)
+    let init: Vec<CacheChange<u64, u64>> = []
+    for i in 0..n {
+        init.push(.Add { key: i, current: i * 2, current_index: .Some(i) })
+    }
+    let _b: Option<ChangeSet<CacheChange<u64, u64>>> = sorter.apply_keyed(ChangeSet.new(move init, 1), cmp_u64_asc)
+    let calls: u64 = 0
+    let out_buf: Vec<CacheChange<u64, u64>> = []
+    let _changed: bool = sorter.apply_keyed_into(
+        ChangeSet.new([.Add { key: n, current: n + 1, current_index: .Some(n) }], 2),
+        { a, b =>
+            calls += 1
+            a.cmp(b)
+        },
+        mut out_buf,
+    )
+    // ceil(log2(512)) == 9; generous bound 4 * 10 = 40.
+    assert_true(calls <= 40)
+    assert_eq_u64(sorter.len(), n + 1)
+}
+
+test "cache_keyed_sort_layer_b_and_to_list" {
+    let cache: SourceCache<u64, SortRow> = SourceCache.new<u64, SortRow>()
+    let _r: ChangeSet<CacheChange<u64, SortRow>> = cache.edit { mut u =>
+        u.add_or_update_key(1u64, SortRow { id: 1, val: 30 })
+        u.add_or_update_key(2u64, SortRow { id: 2, val: 10 })
+        u.add_or_update_key(3u64, SortRow { id: 3, val: 20 })
+    } catch { e => { SourceCache.close(move cache); fail e } }
+    let cc1: CacheConnection<u64, SortRow> = cache.connect() catch { e => { SourceCache.close(move cache); fail e } }
+    let cc2: CacheConnection<u64, SortRow> = cache.connect() catch { e => { CacheConnection.close(move cc1); SourceCache.close(move cache); fail e } }
+    let cc3: CacheConnection<u64, SortRow> = cache.connect() catch { e => { CacheConnection.close(move cc1); CacheConnection.close(move cc2); SourceCache.close(move cache); fail e } }
+    let p_keyed: CacheKeyedSortPipe<CacheConnection<u64, SortRow>, u64, SortRow, FnComparer<SortRow>> = sort_keyed_by_fn(
+        move cc1,
+        cmp_row_val_asc,
+    )
+    let p_by_key: CacheKeyedSortByKeyPipe<CacheConnection<u64, SortRow>, u64, SortRow, u64, FnKeySelector<SortRow, u64>> = sort_keyed_by_key_fn(
+        move cc2,
+        sort_row_val,
+    )
+    let p_list: CacheSortToListPipe<CacheConnection<u64, SortRow>, u64, SortRow, FnComparer<SortRow>> = sort_cache_to_list_fn(
+        move cc3,
+        cmp_row_val_asc,
+    )
+    let items1: Map<u64, SortRow> = Map.new<u64, SortRow>()
+    let order1: KeyOrder<u64> = KeyOrder.new<u64>()
+    let items2: Map<u64, SortRow> = Map.new<u64, SortRow>()
+    let order2: KeyOrder<u64> = KeyOrder.new<u64>()
+    let list_m: Vec<SortRow> = []
+    let pk_res: Vec<ChangeSet<CacheChange<u64, SortRow>>> = p_keyed.poll() catch { e => {
+        CacheConnection.close(CacheKeyedSortPipe.into_upstream(move p_keyed))
+        CacheConnection.close(CacheKeyedSortByKeyPipe.into_upstream(move p_by_key))
+        CacheConnection.close(CacheSortToListPipe.into_upstream(move p_list))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let pbk_res: Vec<ChangeSet<CacheChange<u64, SortRow>>> = p_by_key.poll() catch { e => {
+        CacheConnection.close(CacheKeyedSortPipe.into_upstream(move p_keyed))
+        CacheConnection.close(CacheKeyedSortByKeyPipe.into_upstream(move p_by_key))
+        CacheConnection.close(CacheSortToListPipe.into_upstream(move p_list))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let pl_res: Vec<ChangeSet<ListChange<SortRow>>> = p_list.poll() catch { e => {
+        CacheConnection.close(CacheKeyedSortPipe.into_upstream(move p_keyed))
+        CacheConnection.close(CacheKeyedSortByKeyPipe.into_upstream(move p_by_key))
+        CacheConnection.close(CacheSortToListPipe.into_upstream(move p_list))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    for cs in pk_res { check_cache_change_indices(mut items1, mut order1, cs.changes.view_of()) }
+    for cs in pbk_res { check_cache_change_indices(mut items2, mut order2, cs.changes.view_of()) }
+    for cs in pl_res { check_list_change_indices(mut list_m, cs.changes.view_of()) }
+    CacheConnection.close(CacheKeyedSortPipe.into_upstream(move p_keyed))
+    CacheConnection.close(CacheKeyedSortByKeyPipe.into_upstream(move p_by_key))
+    CacheConnection.close(CacheSortToListPipe.into_upstream(move p_list))
+    assert_eq_u64(order1.index_of(2) ?? 999, 0)
+    assert_eq_u64(order1.index_of(3) ?? 999, 1)
+    assert_eq_u64(order1.index_of(1) ?? 999, 2)
+    assert_eq_u64(order2.index_of(2) ?? 999, 0)
+    check_row_list_mirror(list_m, [
+        SortRow { id: 2, val: 10 },
+        SortRow { id: 3, val: 20 },
+        SortRow { id: 1, val: 30 },
+    ])
+    SourceCache.close(move cache)
+}
+
+test "subset_sort_index_fuzzer_50_seeds" {
+    for seed in 1..51u64 {
+        let rng: TestRng = TestRng.new(seed * 7919)
+        let sorter: CacheKeyedSort<u64, SortRow> = CacheKeyedSort.new<u64, SortRow>()
+        let items: Map<u64, SortRow> = Map.new<u64, SortRow>()
+        let order: KeyOrder<u64> = KeyOrder.new<u64>()
+        let live: Map<u64, SortRow> = Map.new<u64, SortRow>()
+        let ver: u64 = 0
+        for _step in 0..25u64 {
+            ver += 1
+            let op: u64 = rng.next_bound(4)
+            let k: u64 = rng.next_bound(12)
+            let v: u64 = rng.next_bound(50)
+            let ch: CacheChange<u64, SortRow> = if op <= 1 {
+                let row: SortRow = SortRow { id: k, val: v }
+                if live.get_cloned(k) is .Some(prev) {
+                    live.insert(k, row)
+                    .Update { key: k, current: row, previous: prev, current_index: .None, previous_index: .None }
+                } else {
+                    live.insert(k, row)
+                    .Add { key: k, current: row, current_index: .None }
+                }
+            } else if op == 2 {
+                if live.remove(k) is .Some(prev) {
+                    .Remove { key: k, previous: prev, previous_index: .None }
+                } else {
+                    continue
+                }
+            } else {
+                if live.get_cloned(k) is .Some(cur) {
+                    .Refresh { key: k, current: cur, current_index: .None }
+                } else {
+                    continue
+                }
+            }
+            if sorter.apply_keyed(ChangeSet.new([move ch], ver), cmp_row_val_asc) is .Some(cs) {
+                check_cache_change_indices(mut items, mut order, cs.changes.view_of())
+            }
+            assert_eq_u64(order.len(), live.len())
+            // Verify sorted order invariant across every adjacent pair.
+            if order.len() > 1 {
+                for i in 0..(order.len() - 1) {
+                    if order.get_view(i) is .Some(kv1) {
+                        if order.get_view(i + 1) is .Some(kv2) {
+                            if items.get_cloned(kv1) is .Some(v1) {
+                                if items.get_cloned(kv2) is .Some(v2) {
+                                    assert_true(v1.val <= v2.val)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. Paging & Virtualization tests
+// ============================================================================
+
+test "list_page_and_virtualize_responses_and_empty_window" {
+    let list: SourceList<u64> = SourceList.new([1, 2, 3])
+    let c1: ListConnection<u64> = list.connect() catch { e => { SourceList.close(move list); fail e } }
+    let c2: ListConnection<u64> = list.connect() catch { e => { ListConnection.close(move c1); SourceList.close(move list); fail e } }
+    let c3: ListConnection<u64> = list.connect() catch { e => { ListConnection.close(move c1); ListConnection.close(move c2); SourceList.close(move list); fail e } }
+    let p_pipe: ListPagePipe<ListConnection<u64>, u64> = page_list(move c1, PageRequest.new(0, 2))
+    let v_pipe: ListVirtualPipe<ListConnection<u64>, u64> = virtualize_list(move c2, VirtualRequest.new(0, 2))
+    let e_pipe: ListPagePipe<ListConnection<u64>, u64> = page_list(move c3, PageRequest.new(5, 2))
+
+    let pr1: Vec<PageChangeSet<u64>> = p_pipe.poll_responses() catch { e => {
+        ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+        ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+        ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(pr1.len(), 1)
+    assert_true(pr1[0].response == PageResponse.new(2, 0, 3, 2))
+    let vr1: Vec<VirtualChangeSet<u64>> = v_pipe.poll_responses() catch { e => {
+        ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+        ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+        ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(vr1.len(), 1)
+    assert_true(vr1[0].response == VirtualResponse.new(2, 0, 3))
+    let er1: Vec<PageChangeSet<u64>> = e_pipe.poll_responses() catch { e => {
+        ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+        ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+        ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(er1.len(), 1)
+    assert_true(er1[0].changes.is_empty())
+    assert_true(er1[0].response == PageResponse.new(0, 5, 3, 2))
+
+    // Out-of-window push updates totals with empty change list.
+    let _c: ChangeSet<ListChange<u64>> = list.push(4) catch { e => {
+        ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+        ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+        ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+        SourceList.close(move list)
+        fail e
+    } }
+    let pr2: Vec<PageChangeSet<u64>> = p_pipe.poll_responses() catch { e => {
+        ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+        ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+        ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(pr2.len(), 1)
+    assert_true(pr2[0].changes.is_empty())
+    assert_true(pr2[0].response == PageResponse.new(2, 0, 4, 2))
+    let vr2: Vec<VirtualChangeSet<u64>> = v_pipe.poll_responses() catch { e => {
+        ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+        ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+        ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(vr2.len(), 1)
+    assert_true(vr2[0].changes.is_empty())
+    assert_true(vr2[0].response == VirtualResponse.new(2, 0, 4))
+    ListConnection.close(ListPagePipe.into_upstream(move p_pipe))
+    ListConnection.close(ListVirtualPipe.into_upstream(move v_pipe))
+    ListConnection.close(ListPagePipe.into_upstream(move e_pipe))
+
+    // Dynamic page request waits for first request.
+    let dyn_page: ListPage<u64> = ListPage.new<u64>()
+    assert_true(dyn_page.apply(ChangeSet.new([.AddRange { index: 0, items: [10, 20, 30, 40] }], 1)) is .None)
+    let pcs_opt: Option<PageChangeSet<u64>> = dyn_page.set_request(PageRequest.new(1, 2))
+    assert_true(pcs_opt is .Some(_))
+    if pcs_opt is .Some(pcs) {
+        assert_true(pcs.response == PageResponse.new(2, 1, 4, 2))
+    }
+    SourceList.close(move list)
+}
+
+test "cache_page_virtualize_and_sorted_windows" {
+    let cache: SourceCache<u64, SortRow> = SourceCache.new<u64, SortRow>()
+    let _r: ChangeSet<CacheChange<u64, SortRow>> = cache.edit { mut u =>
+        u.add_or_update_key(1u64, SortRow { id: 1, val: 30 })
+        u.add_or_update_key(2u64, SortRow { id: 2, val: 10 })
+        u.add_or_update_key(3u64, SortRow { id: 3, val: 20 })
+    } catch { e => { SourceCache.close(move cache); fail e } }
+    let wc1: CacheConnection<u64, SortRow> = cache.connect() catch { e => { SourceCache.close(move cache); fail e } }
+    let wc2: CacheConnection<u64, SortRow> = cache.connect() catch { e => { CacheConnection.close(move wc1); SourceCache.close(move cache); fail e } }
+    let kp: CachePageKeyedPipe<CacheConnection<u64, SortRow>, u64, SortRow> = page_keyed(
+        move wc1,
+        PageRequest.new(0, 2),
+    )
+    let kv: CacheVirtualKeyedPipe<CacheConnection<u64, SortRow>, u64, SortRow> = top_keyed(
+        move wc2,
+        2,
+    )
+    let p_res: Vec<KeyedPageChangeSet<u64, SortRow>> = kp.poll_responses() catch { e => {
+        CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
+        CacheConnection.close(CacheVirtualKeyedPipe.into_upstream(move kv))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    assert_eq_u64(p_res.len(), 1)
+    assert_true(p_res[0].response == PageResponse.new(2, 0, 3, 2))
+    let v_res: Vec<KeyedVirtualChangeSet<u64, SortRow>> = kv.poll_responses() catch { e => {
+        CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
+        CacheConnection.close(CacheVirtualKeyedPipe.into_upstream(move kv))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    assert_eq_u64(v_res.len(), 1)
+    assert_true(v_res[0].response == VirtualResponse.new(2, 0, 3))
+
+    let _r2: ChangeSet<CacheChange<u64, SortRow>> = cache.add_or_update_key(4, SortRow { id: 4, val: 40 }) catch { e => {
+        CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
+        CacheConnection.close(CacheVirtualKeyedPipe.into_upstream(move kv))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let p_res2: Vec<KeyedPageChangeSet<u64, SortRow>> = kp.poll_responses() catch { e => {
+        CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
+        CacheConnection.close(CacheVirtualKeyedPipe.into_upstream(move kv))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    assert_eq_u64(p_res2.len(), 1)
+    assert_true(p_res2[0].changes.is_empty())
+    assert_true(p_res2[0].response == PageResponse.new(2, 0, 4, 2))
+    CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
+    CacheConnection.close(CacheVirtualKeyedPipe.into_upstream(move kv))
+
+    // Combined sorted page & sorted virtualize.
+    let sp: CacheSortedPage<u64, SortRow> = CacheSortedPage.new<u64, SortRow>(PageRequest.new(0, 2))
+    let sv: CacheSortedVirtualize<u64, SortRow> = CacheSortedVirtualize.new<u64, SortRow>(VirtualRequest.new(1, 2))
+    let init_batch: ChangeSet<CacheChange<u64, SortRow>> = ChangeSet.new([
+        .Add { key: 1, current: SortRow { id: 1, val: 30 }, current_index: .Some(0) },
+        .Add { key: 2, current: SortRow { id: 2, val: 10 }, current_index: .Some(1) },
+        .Add { key: 3, current: SortRow { id: 3, val: 20 }, current_index: .Some(2) },
+    ], 1)
+    let mirror_sp: Vec<SortRow> = []
+    if sp.apply(init_batch.clone(), cmp_row_val_asc) is .Some(sp_cs) {
+        assert_true(sp_cs.response == PageResponse.new(2, 0, 3, 2))
+        check_list_change_indices(mut mirror_sp, sp_cs.changes.changes.view_of())
+    }
+    check_row_list_mirror(mirror_sp, [
+        SortRow { id: 2, val: 10 },
+        SortRow { id: 3, val: 20 },
+    ])
+    let mirror_sv: Vec<SortRow> = []
+    if sv.apply(init_batch, cmp_row_val_asc) is .Some(sv_cs) {
+        assert_true(sv_cs.response == VirtualResponse.new(2, 1, 3))
+        check_list_change_indices(mut mirror_sv, sv_cs.changes.changes.view_of())
+    }
+    check_row_list_mirror(mirror_sv, [
+        SortRow { id: 3, val: 20 },
+        SortRow { id: 1, val: 30 },
+    ])
+    SourceCache.close(move cache)
+}
+
+test "page_and_virtualize_index_fuzzer_30_seeds" {
+    for seed in 1..31u64 {
+        let rng: TestRng = TestRng.new(seed * 4099)
+        let cp: CachePage<u64, u64> = CachePage.with_request<u64, u64>(PageRequest.new(0, 3))
+        cp.reserve(32, 8)
+        let items: Map<u64, u64> = Map.new<u64, u64>()
+        let order: KeyOrder<u64> = KeyOrder.new<u64>()
+        let out_buf: Vec<CacheChange<u64, u64>> = []
+        let ver: u64 = 0
+        for _step in 0..20u64 {
+            ver += 1
+            let op: u64 = rng.next_bound(4)
+            let k: u64 = rng.next_bound(10)
+            let v: u64 = rng.next_bound(100)
+            if op == 3 {
+                let page_idx: u64 = rng.next_bound(4)
+                if cp.set_request(PageRequest.new(page_idx, 3)) is .Some(kpcs) {
+                    check_cache_change_indices(mut items, mut order, kpcs.changes.changes.view_of())
+                }
+            } else {
+                let ch: CacheChange<u64, u64> = if op <= 1 {
+                    .Add { key: k, current: v, current_index: .None }
+                } else {
+                    .Remove { key: k, previous: 0, previous_index: .None }
+                }
+                out_buf.clear()
+                let _resp: Option<PageResponse> = cp.apply_into(ChangeSet.new([move ch], ver), mut out_buf)
+                check_cache_change_indices(mut items, mut order, out_buf.view_of())
+            }
+            assert_eq_u64(order.len(), cp.window_keys().len())
+        }
+    }
+}
+
+// ============================================================================
+// 3. Limit tests (stream + live source limiters)
+// ============================================================================
+
+test "cache_limit_keeps_newest_and_emits_expired" {
+    let lim: CacheLimit<u64, u64> = CacheLimit.new<u64, u64>(2)
+    let (b1, e1) = lim.apply_with_expired(ChangeSet.new([
+        .Add { key: 1, current: 10, current_index: .Some(0) },
+        .Add { key: 2, current: 20, current_index: .Some(1) },
+        .Add { key: 3, current: 30, current_index: .Some(2) },
+    ], 1))
+    assert_true(b1 is .Some(_))
+    assert_eq_u64(lim.len(), 2)
+    assert_eq_u64(e1.len(), 1)
+    assert_eq_u64(e1[0].key, 1)
+
+    // Updating key 2 refreshes its recency, so adding key 4 evicts key 3 (not key 2).
+    let (_b2, e2) = lim.apply_with_expired(ChangeSet.new([
+        .Update { key: 2, current: 22, previous: 20, current_index: .None, previous_index: .None },
+        .Add { key: 4, current: 40, current_index: .None },
+    ], 2))
+    assert_eq_u64(e2.len(), 1)
+    assert_eq_u64(e2[0].key, 3)
+
+    // Layer B pipe test.
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _c1: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+        u.add_or_update_key(10u64, 100u64)
+        u.add_or_update_key(20u64, 200u64)
+        u.add_or_update_key(30u64, 300u64)
+    } catch { e => { SourceCache.close(move cache); fail e } }
+    let cconn: CacheConnection<u64, u64> = cache.connect() catch { e => { SourceCache.close(move cache); fail e } }
+    let lp: CacheLimitPipe<CacheConnection<u64, u64>, u64, u64> = limit_cache_size_to(move cconn, 2)
+    let (_batches, exp) = lp.poll_with_expired() catch { e => {
+        CacheConnection.close(CacheLimitPipe.into_upstream(move lp))
+        SourceCache.close(move cache)
+        fail e
+    } }
+    assert_eq_u64(exp.len(), 1)
+    assert_eq_u64(exp[0].key, 10)
+    CacheConnection.close(CacheLimitPipe.into_upstream(move lp))
+    SourceCache.close(move cache)
+}
+
+test "list_limit_keeps_newest_and_emits_expired" {
+    let lim: ListLimit<u64> = ListLimit.new<u64>(2)
+    let (_b1, e1) = lim.apply_with_expired(ChangeSet.new([
+        .AddRange { index: 0, items: [1, 2, 3] },
+    ], 1))
+    assert_eq_u64(lim.len(), 2)
+    assert_eq_u64(e1.len(), 1)
+    assert_eq_u64(e1[0], 1)
+
+    // Replace at index 0 (value 2 -> 20) refreshes its recency, so adding 4 evicts 3.
+    let (_b2, e2) = lim.apply_with_expired(ChangeSet.new([
+        .Replace { index: 0, old: 2, new: 20 },
+        .Add { index: 2, item: 4 },
+    ], 2))
+    assert_eq_u64(e2.len(), 1)
+    assert_eq_u64(e2[0], 3)
+    assert_eq_u64(lim.items()[0], 20)
+    assert_eq_u64(lim.items()[1], 4)
+}
+
+test "source_list_and_source_cache_limiters" {
+    let list: SourceList<u64> = SourceList.new([1, 2, 3, 4])
+    let llim: SourceListLimiter<u64> = SourceListLimiter.attach(list, 2) catch { e => { SourceList.close(move list); fail e } }
+    let exp_l: Vec<u64> = llim.poll_expired() catch { e => { SourceListLimiter.close(move llim); SourceList.close(move list); fail e } }
+    assert_eq_u64(exp_l.len(), 2)
+    assert_eq_u64(exp_l[0], 1)
+    assert_eq_u64(exp_l[1], 2)
+    assert_eq_u64(list.len() catch { e => { SourceListLimiter.close(move llim); SourceList.close(move list); fail e } }, 2)
+    let _p: ChangeSet<ListChange<u64>> = list.push(5) catch { e => { SourceListLimiter.close(move llim); SourceList.close(move list); fail e } }
+    let exp_l2: Vec<u64> = llim.poll_expired() catch { e => { SourceListLimiter.close(move llim); SourceList.close(move list); fail e } }
+    assert_eq_u64(exp_l2.len(), 1)
+    assert_eq_u64(exp_l2[0], 3)
+    assert_eq_u64(list.len() catch { e => { SourceListLimiter.close(move llim); SourceList.close(move list); fail e } }, 2)
+    SourceListLimiter.close(move llim)
+    SourceList.close(move list)
+
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _r: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+        u.add_or_update_key(1u64, 10u64)
+        u.add_or_update_key(2u64, 20u64)
+        u.add_or_update_key(3u64, 30u64)
+    } catch { e => { SourceCache.close(move cache); fail e } }
+    let clim: SourceCacheLimiter<u64, u64> = SourceCacheLimiter.attach(cache, 2) catch { e => { SourceCache.close(move cache); fail e } }
+    let exp_c: Vec<CacheEntry<u64, u64>> = clim.poll_expired() catch { e => { SourceCacheLimiter.close(move clim); SourceCache.close(move cache); fail e } }
+    assert_eq_u64(exp_c.len(), 1)
+    assert_eq_u64(exp_c[0].key, 1)
+    assert_eq_u64(cache.count() catch { e => { SourceCacheLimiter.close(move clim); SourceCache.close(move cache); fail e } }, 2)
+    let _r2: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(4, 40) catch { e => { SourceCacheLimiter.close(move clim); SourceCache.close(move cache); fail e } }
+    let exp_c2: Vec<CacheEntry<u64, u64>> = clim.poll_expired() catch { e => { SourceCacheLimiter.close(move clim); SourceCache.close(move cache); fail e } }
+    assert_eq_u64(exp_c2.len(), 1)
+    assert_eq_u64(exp_c2[0].key, 2)
+    assert_eq_u64(cache.count() catch { e => { SourceCacheLimiter.close(move clim); SourceCache.close(move cache); fail e } }, 2)
+    SourceCacheLimiter.close(move clim)
+    SourceCache.close(move cache)
+}
+
+// ============================================================================
+// 4. Stream control tests (deterministic ManualScheduler, zero sleep)
+// ============================================================================
+
+test "stream_control_start_not_empty_monitor_defer_skip" {
+    let list: SourceList<u64> = SourceList.new([1, 2])
+    let sc1: ListConnection<u64> = list.connect() catch { e => { SourceList.close(move list); fail e } }
+    let sc2: ListConnection<u64> = list.connect() catch { e => { ListConnection.close(move sc1); SourceList.close(move list); fail e } }
+    let sc3: ListConnection<u64> = list.connect() catch { e => { ListConnection.close(move sc1); ListConnection.close(move sc2); SourceList.close(move list); fail e } }
+    let sw: StartWithEmptyPipe<ListConnection<u64>, ListChange<u64>> = start_with_empty(move sc1)
+    let ne: NotEmptyPipe<StartWithEmptyPipe<ListConnection<u64>, ListChange<u64>>, ListChange<u64>> = not_empty(
+        start_with_empty(move sc2),
+    )
+    let ms: MonitorStatusPipe<ListConnection<u64>, ListChange<u64>> = monitor_status(move sc3)
+    let sw_out: Vec<ChangeSet<ListChange<u64>>> = sw.poll() catch { e => {
+        ListConnection.close(StartWithEmptyPipe.into_upstream(move sw))
+        ListConnection.close(StartWithEmptyPipe.into_upstream(NotEmptyPipe.into_upstream(move ne)))
+        ListConnection.close(MonitorStatusPipe.into_upstream(move ms))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(sw_out.len(), 2)
+    assert_true(sw_out[0].is_empty())
+    assert_true(!sw_out[1].is_empty())
+
+    let ne_out: Vec<ChangeSet<ListChange<u64>>> = ne.poll() catch { e => {
+        ListConnection.close(StartWithEmptyPipe.into_upstream(move sw))
+        ListConnection.close(StartWithEmptyPipe.into_upstream(NotEmptyPipe.into_upstream(move ne)))
+        ListConnection.close(MonitorStatusPipe.into_upstream(move ms))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(ne_out.len(), 1)
+
+    let st1: Vec<StreamStatus> = ms.poll() catch { e => {
+        ListConnection.close(StartWithEmptyPipe.into_upstream(move sw))
+        ListConnection.close(StartWithEmptyPipe.into_upstream(NotEmptyPipe.into_upstream(move ne)))
+        ListConnection.close(MonitorStatusPipe.into_upstream(move ms))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(st1.len(), 2)
+    assert_true(st1[0] == .Pending)
+    assert_true(st1[1] == .Loaded)
+    let _p: ChangeSet<ListChange<u64>> = list.push(3) catch { e => {
+        ListConnection.close(StartWithEmptyPipe.into_upstream(move sw))
+        ListConnection.close(StartWithEmptyPipe.into_upstream(NotEmptyPipe.into_upstream(move ne)))
+        ListConnection.close(MonitorStatusPipe.into_upstream(move ms))
+        SourceList.close(move list)
+        fail e
+    } }
+    let st2: Vec<StreamStatus> = ms.poll() catch { e => {
+        ListConnection.close(StartWithEmptyPipe.into_upstream(move sw))
+        ListConnection.close(StartWithEmptyPipe.into_upstream(NotEmptyPipe.into_upstream(move ne)))
+        ListConnection.close(MonitorStatusPipe.into_upstream(move ms))
+        SourceList.close(move list)
+        fail e
+    } }
+    assert_eq_u64(st2.len(), 0)
+    ListConnection.close(StartWithEmptyPipe.into_upstream(move sw))
+    ListConnection.close(StartWithEmptyPipe.into_upstream(NotEmptyPipe.into_upstream(move ne)))
+    ListConnection.close(MonitorStatusPipe.into_upstream(move ms))
+
+    // DeferUntilLoaded suppresses leading empty batches.
+    let dul: DeferUntilLoaded = DeferUntilLoaded.new()
+    assert_true(dul.apply(ChangeSet.empty<ListChange<u64>>(0)) is .None)
+    let b_add: ChangeSet<ListChange<u64>> = ChangeSet.new([.Add { index: 0, item: 1 }], 1)
+    assert_true(dul.apply(move b_add) is .Some(_))
+    assert_true(dul.apply(ChangeSet.empty<ListChange<u64>>(2)) is .None)
+
+    // SkipInitial drops the first non-empty batch (snapshot) and forwards the rest.
+    let si: SkipInitial = SkipInitial.new()
+    assert_true(si.apply(ChangeSet.empty<ListChange<u64>>(0)) is .None)
+    let b_s1: ChangeSet<ListChange<u64>> = ChangeSet.new([.Add { index: 0, item: 1 }], 1)
+    let b_s2: ChangeSet<ListChange<u64>> = ChangeSet.new([.Add { index: 1, item: 2 }], 2)
+    assert_true(si.apply(move b_s1) is .None)
+    assert_true(si.apply(move b_s2) is .Some(_))
+    SourceList.close(move list)
+}
+
+test "buffer_initial_merges_within_manual_window" {
+    let clock: ManualClock = ManualClock.new()
+    let bi: BufferInitial<ListChange<u64>> = BufferInitial.new<ListChange<u64>>(10)
+    let cs1: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs1) } {
+        assert_true(bi.ingest(ChangeSet.new([.Add { index: 0, item: 1 }], 1)) is .None)
+        let due_early: Vec<u64> = clock.advance_ns(9)
+        assert_eq_u64(due_early.len(), 0)
+        assert_true(bi.ingest(ChangeSet.new([.Add { index: 1, item: 2 }], 4)) is .None)
+        let due: Vec<u64> = clock.advance_ns(1)
+        assert_eq_u64(due.len(), 1)
+        let flushed_opt: Option<ChangeSet<ListChange<u64>>> = bi.fire(due[0])
+        assert_true(flushed_opt is .Some(_))
+        if flushed_opt is .Some(flushed) {
+            assert_eq_u64(flushed.len(), 2)
+            assert_eq_u64(flushed.version, 4)
+        }
+        // Subsequent batches pass straight through.
+        let pass_opt: Option<ChangeSet<ListChange<u64>>> = bi.ingest(ChangeSet.new([.Add { index: 2, item: 3 }], 5))
+        assert_true(pass_opt is .Some(_))
+        bi.close()
+    }
+    // Zero window behaves like not_empty.
+    let zero_bi: BufferInitial<ListChange<u64>> = BufferInitial.new<ListChange<u64>>(0)
+    let cs2: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs2) } {
+        assert_true(zero_bi.ingest(ChangeSet.empty<ListChange<u64>>(0)) is .None)
+        assert_true(zero_bi.ingest(ChangeSet.new([.Add { index: 0, item: 9 }], 1)) is .Some(_))
+        zero_bi.close()
+    }
+    ManualClock.close(move clock)
+}
+
+test "batch_timed_windows_and_no_rearm_during_flush" {
+    let clock: ManualClock = ManualClock.new()
+    let bt: BatchTimed<ListChange<u64>> = BatchTimed.new<ListChange<u64>>(10)
+    let cs1: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs1) } {
+        assert_true(bt.ingest(ChangeSet.new([.Add { index: 0, item: 1 }], 1)) is .None)
+        assert_eq_u64(clock.advance_ns(5).len(), 0)
+        assert_true(bt.ingest(ChangeSet.new([.Add { index: 1, item: 2 }], 2)) is .None)
+        assert_eq_u64(clock.advance_ns(4).len(), 0)
+        let due1: Vec<u64> = clock.advance_ns(1)
+        assert_eq_u64(due1.len(), 1)
+        let f1_opt: Option<ChangeSet<ListChange<u64>>> = bt.fire(due1[0])
+        assert_true(f1_opt is .Some(_))
+        if f1_opt is .Some(f1) {
+            assert_eq_u64(f1.len(), 2)
+            assert_eq_u64(f1.version, 2)
+        }
+        // Batch arriving while flush is delivering must NOT arm a timer yet.
+        assert_true(bt.is_flushing())
+        assert_true(bt.ingest(ChangeSet.new([.Add { index: 2, item: 3 }], 3)) is .None)
+        assert_eq_u64(clock.pending_count(), 0)
+        // end_flush arms the next window.
+        bt.end_flush()
+        assert_eq_u64(clock.pending_count(), 1)
+        let due2: Vec<u64> = clock.advance_ns(10)
+        assert_eq_u64(due2.len(), 1)
+        let f2_opt: Option<ChangeSet<ListChange<u64>>> = bt.fire(due2[0])
+        assert_true(f2_opt is .Some(_))
+        bt.end_flush()
+        bt.close()
+    }
+    ManualClock.close(move clock)
+}
+
+test "batch_count_and_batch_if_with_manual_timeout" {
+    let bc: BatchCount<ListChange<u64>> = BatchCount.new<ListChange<u64>>(3)
+    assert_true(bc.apply(ChangeSet.new([.Add { index: 0, item: 1 }], 1)) is .None)
+    assert_true(bc.apply(ChangeSet.new([.Add { index: 1, item: 2 }], 2)) is .None)
+    let merged_opt: Option<ChangeSet<ListChange<u64>>> = bc.apply(ChangeSet.new([.Add { index: 2, item: 3 }], 3))
+    assert_true(merged_opt is .Some(_))
+    if merged_opt is .Some(merged) {
+        assert_eq_u64(merged.len(), 3)
+        assert_eq_u64(merged.version, 3)
+    }
+    assert_eq_u64(bc.buffered_len(), 0)
+
+    let clock: ManualClock = ManualClock.new()
+    let pause_sig: Signal<bool> = Signal.new(true)
+    let list: SourceList<u64> = SourceList.new([1, 2])
+    let lconn: ListConnection<u64> = list.connect() catch { e => {
+        SourceList.close(move list)
+        Signal.close(move pause_sig)
+        ManualClock.close(move clock)
+        fail e
+    } }
+    let bif: BatchIfPipe<ListConnection<u64>, SignalValueStream<bool>, ListChange<u64>> = buffer_if_with_timeout(
+        move lconn,
+        pause_sig.values(),
+        true,
+        20,
+    )
+    let cs1: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs1) } {
+        // While paused, batches buffer and timeout timer is armed.
+        let r0: Vec<ChangeSet<ListChange<u64>>> = bif.poll() catch { e => {
+            let (up, pv) = BatchIfPipe.close_into(move bif)
+            ListConnection.close(move up)
+            SignalValueStream.close(move pv)
+            SourceList.close(move list)
+            Signal.close(move pause_sig)
+            ManualClock.close(move clock)
+            fail e
+        } }
+        assert_eq_u64(r0.len(), 0)
+        assert_true(bif.is_paused())
+        assert_true(bif.is_armed())
+        // Timeout fires at t=20, flushing buffer and resuming.
+        let due: Vec<u64> = clock.advance_ns(20)
+        assert_eq_u64(due.len(), 1)
+        let timed_out: Option<ChangeSet<ListChange<u64>>> = bif.fire(due[0])
+        assert_true(timed_out is .Some(_))
+        assert_true(!bif.is_paused())
+        // Pause again (replace emits even though signal still holds true) and resume before timeout.
+        let _sc: SignalChange<bool> = pause_sig.replace(true)
+        let r1: Vec<ChangeSet<ListChange<u64>>> = bif.poll() catch { e => {
+            let (up, pv) = BatchIfPipe.close_into(move bif)
+            ListConnection.close(move up)
+            SignalValueStream.close(move pv)
+            SourceList.close(move list)
+            Signal.close(move pause_sig)
+            ManualClock.close(move clock)
+            fail e
+        } }
+        assert_eq_u64(r1.len(), 0)
+        let _p: ChangeSet<ListChange<u64>> = list.push(3) catch { e => {
+            let (up, pv) = BatchIfPipe.close_into(move bif)
+            ListConnection.close(move up)
+            SignalValueStream.close(move pv)
+            SourceList.close(move list)
+            Signal.close(move pause_sig)
+            ManualClock.close(move clock)
+            fail e
+        } }
+        let r2: Vec<ChangeSet<ListChange<u64>>> = bif.poll() catch { e => {
+            let (up, pv) = BatchIfPipe.close_into(move bif)
+            ListConnection.close(move up)
+            SignalValueStream.close(move pv)
+            SourceList.close(move list)
+            Signal.close(move pause_sig)
+            ManualClock.close(move clock)
+            fail e
+        } }
+        assert_eq_u64(r2.len(), 0)
+        assert_eq_u64(clock.pending_count(), 1)
+        let _sc2: Option<SignalChange<bool>> = pause_sig.set(false)
+        let resumed: Vec<ChangeSet<ListChange<u64>>> = bif.poll() catch { e => {
+            let (up, pv) = BatchIfPipe.close_into(move bif)
+            ListConnection.close(move up)
+            SignalValueStream.close(move pv)
+            SourceList.close(move list)
+            Signal.close(move pause_sig)
+            ManualClock.close(move clock)
+            fail e
+        } }
+        assert_eq_u64(resumed.len(), 1)
+        assert_eq_u64(clock.pending_count(), 0)
+        let (up_done, pv_done) = BatchIfPipe.close_into(move bif)
+        ListConnection.close(move up_done)
+        SignalValueStream.close(move pv_done)
+    }
+    SourceList.close(move list)
+    Signal.close(move pause_sig)
+    ManualClock.close(move clock)
+}
+
+// ============================================================================
+// 5. RefCount tests (KeyOrder, rollback, stale-gen guard, teardown)
+// ============================================================================
+
+test "list_ref_count_rollback_snapshot_stale_gen_and_teardown" {
+    let hub: ListRefCountHub<u64> = ListRefCountHub.new<u64>()
+    let j1: ListRefCountJoin<u64> = hub.subscribe(101) catch { e => { ListRefCountHub.close(move hub); fail e } }
+    let ListRefCountJoin { subscription: sub1, should_start: s1, generation: g1 } = j1
+    assert_true(s1)
+    // Different caller while Starting gets Contended.
+    let contended_res: Result<ListRefCountJoin<u64>, CollectionError> = try {
+        .Ok(hub.subscribe(202)?)
+    } catch { e => .Err(e) }
+    let got_contended: bool = match contended_res {
+        .Err(.Contended) => true
+        .Err(_) => false
+        .Ok(unexpected) => {
+            let ListRefCountJoin { subscription: usub, should_start: _us, generation: _ug } = unexpected
+            let _c: bool = ListRefCountSub.close(move usub)
+            false
+        }
+    }
+    assert_true(got_contended)
+
+    // Failed start rolls back cleanly and deactivates sub1.
+    assert_true(hub.rollback_start(g1))
+    assert_true(!sub1.is_active())
+    let _td0: bool = ListRefCountSub.close(move sub1)
+    assert_true((hub.phase() catch { e => { ListRefCountHub.close(move hub); fail e } }) == .Idle)
+
+    // Retry succeeds.
+    let j2: ListRefCountJoin<u64> = hub.subscribe(101) catch { e => { ListRefCountHub.close(move hub); fail e } }
+    let ListRefCountJoin { subscription: sub2, should_start: s2, generation: g2 } = j2
+    assert_true(s2)
+    assert_true(hub.finish_start(g2))
+    assert_true(hub.publish(g2, ChangeSet.new([.AddRange { index: 0, items: [1, 2] }], 1)))
+    // Stale generation publish is ignored.
+    assert_true(!hub.publish(g1, ChangeSet.new([.Add { index: 0, item: 99 }], 9)))
+
+    // Late subscriber receives snapshot [1, 2] before live batch [3].
+    let j3: ListRefCountJoin<u64> = hub.subscribe(202) catch { e => {
+        let _x: bool = ListRefCountSub.close(move sub2)
+        ListRefCountHub.close(move hub)
+        fail e
+    } }
+    let ListRefCountJoin { subscription: sub3, should_start: s3, generation: _g3 } = j3
+    assert_true(!s3)
+    assert_true(hub.publish(g2, ChangeSet.new([.Add { index: 2, item: 3 }], 2)))
+
+    let m2: Vec<u64> = []
+    let m3: Vec<u64> = []
+    let p2: Vec<ChangeSet<ListChange<u64>>> = sub2.poll()
+    let p3: Vec<ChangeSet<ListChange<u64>>> = sub3.poll()
+    for cs in p2 { check_list_change_indices(mut m2, cs.changes.view_of()) }
+    for cs in p3 { check_list_change_indices(mut m3, cs.changes.view_of()) }
+    check_list_mirror(m2, [1, 2, 3])
+    check_list_mirror(m3, [1, 2, 3])
+
+    // Closing first subscriber does not tear down; closing last returns true.
+    assert_true(!ListRefCountSub.close(move sub2))
+    assert_true(ListRefCountSub.close(move sub3))
+    assert_true((hub.phase() catch { e => { ListRefCountHub.close(move hub); fail e } }) == .Idle)
+    // Released generation cannot repopulate after teardown.
+    assert_true(!hub.publish(g2, ChangeSet.new([.Add { index: 0, item: 42 }], 3)))
+    ListRefCountHub.close(move hub)
+}
+
+test "cache_ref_count_key_order_snapshot_and_teardown" {
+    let hub: CacheRefCountHub<u64, SortRow> = CacheRefCountHub.new<u64, SortRow>()
+    let j1: CacheRefCountJoin<u64, SortRow> = hub.subscribe(1) catch { e => { CacheRefCountHub.close(move hub); fail e } }
+    let CacheRefCountJoin { subscription: sub1, should_start: s1, generation: g } = j1
+    assert_true(s1)
+    assert_true(hub.finish_start(g))
+
+    assert_true(hub.publish(g, ChangeSet.new([
+        .Add { key: 1, current: SortRow { id: 1, val: 10 }, current_index: .Some(0) },
+        .Add { key: 2, current: SortRow { id: 2, val: 20 }, current_index: .Some(1) },
+    ], 1)))
+
+    // Late subscriber receives keyed snapshot before live updates/removals.
+    let j2: CacheRefCountJoin<u64, SortRow> = hub.subscribe(2) catch { e => {
+        let _x: bool = CacheRefCountSub.close(move sub1)
+        CacheRefCountHub.close(move hub)
+        fail e
+    } }
+    let CacheRefCountJoin { subscription: sub2, should_start: s2, generation: _g2 } = j2
+    assert_true(!s2)
+    assert_true(hub.publish(g, ChangeSet.new([
+        .Add { key: 3, current: SortRow { id: 3, val: 30 }, current_index: .Some(2) },
+        .Remove { key: 1, previous: SortRow { id: 1, val: 10 }, previous_index: .Some(0) },
+    ], 2)))
+
+    let i1: Map<u64, SortRow> = Map.new<u64, SortRow>()
+    let o1: KeyOrder<u64> = KeyOrder.new<u64>()
+    let i2: Map<u64, SortRow> = Map.new<u64, SortRow>()
+    let o2: KeyOrder<u64> = KeyOrder.new<u64>()
+    let p1: Vec<ChangeSet<CacheChange<u64, SortRow>>> = sub1.poll()
+    let p2: Vec<ChangeSet<CacheChange<u64, SortRow>>> = sub2.poll()
+    for cs in p1 { apply_cache_changes(mut i1, mut o1, cs.changes.view_of()) }
+    for cs in p2 { apply_cache_changes(mut i2, mut o2, cs.changes.view_of()) }
+    assert_eq_u64(o1.len(), 2)
+    assert_eq_u64(o2.len(), 2)
+    assert_eq_u64(o2.index_of(2) ?? 999, 0)
+    assert_eq_u64(o2.index_of(3) ?? 999, 1)
+    assert_true(o2.index_of(1) is .None)
+
+    assert_true(!CacheRefCountSub.close(move sub1))
+    assert_true(CacheRefCountSub.close(move sub2))
+    assert_true((hub.phase() catch { e => { CacheRefCountHub.close(move hub); fail e } }) == .Idle)
+    CacheRefCountHub.close(move hub)
+}

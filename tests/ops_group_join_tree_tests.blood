@@ -1,0 +1,1775 @@
+namespace breactive
+
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct GjtRow {
+    id: u64
+    group: u64
+    value: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct GjtAccount {
+    id: u64
+    name: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct GjtBalance {
+    id: u64
+    amount: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct GjtJoined {
+    id: u64
+    name: Option<u64>
+    amount: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv struct GjtChild {
+    id: u64
+    parent: u64
+    weight: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct GjtTreeItem {
+    id: u64
+    parent: u64
+    label: u64
+}
+
+@derive(Copy)
+priv struct GjtRowGroupKey {}
+
+impl KeySelector<GjtRow, u64> for GjtRowGroupKey {
+    fn key(_s: GjtRowGroupKey, item: GjtRow) -> u64 {
+        item.group
+    }
+}
+
+@derive(Copy)
+priv struct GjtU64Mod {
+    modulus: u64
+}
+
+impl KeySelector<u64, u64> for GjtU64Mod {
+    fn key(s: GjtU64Mod, item: u64) -> u64 {
+        item % s.modulus
+    }
+}
+
+@derive(Copy)
+priv struct GjtChildParentKey {}
+
+impl KeySelector<GjtChild, u64> for GjtChildParentKey {
+    fn key(_s: GjtChildParentKey, item: GjtChild) -> u64 {
+        item.parent
+    }
+}
+
+@derive(Copy)
+priv struct GjtTreeParentKey {}
+
+impl KeySelector<GjtTreeItem, u64> for GjtTreeParentKey {
+    fn key(_s: GjtTreeParentKey, item: GjtTreeItem) -> u64 {
+        item.parent
+    }
+}
+
+@derive(Copy)
+priv enum GjtTreeMode {
+    All
+    RootsOnly
+}
+
+impl TreePredicate<u64, GjtTreeItem> for GjtTreeMode {
+    fn matches_node(s: GjtTreeMode, node: TreeNode<u64, GjtTreeItem>) -> bool {
+        match s {
+            .All => true
+            .RootsOnly => node.is_root()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct GjtAccountBalanceJoiner {}
+
+impl JoinMapper<u64, GjtAccount, GjtBalance, GjtJoined> for GjtAccountBalanceJoiner {
+    fn join_map(
+        _s: GjtAccountBalanceJoiner,
+        key: u64,
+        left: Option<view GjtAccount>,
+        right: Option<view GjtBalance>,
+    ) -> Option<GjtJoined> {
+        let name: Option<u64> = match left {
+            .Some(a) => .Some(a.name)
+            .None => .None
+        }
+        let amount: Option<u64> = match right {
+            .Some(b) => .Some(b.amount)
+            .None => .None
+        }
+        .Some(GjtJoined { id: key, name, amount })
+    }
+}
+
+@derive(Copy)
+priv struct GjtJoinManyCounter {}
+
+impl JoinManyMapper<u64, GjtAccount, u64, GjtChild, u64> for GjtJoinManyCounter {
+    fn join_many_map(
+        _s: GjtJoinManyCounter,
+        _key: u64,
+        _left: Option<view GjtAccount>,
+        group: LiveCacheGroup<u64, GjtChild, u64>,
+    ) -> Option<u64> {
+        .Some(group.count())
+    }
+}
+
+priv fn gjt_row_group_fn(row: GjtRow) -> u64 {
+    row.group
+}
+
+priv fn gjt_u64_div10(x: u64) -> u64 {
+    x / 10
+}
+
+priv fn gjt_child_parent_fn(c: GjtChild) -> u64 {
+    c.parent
+}
+
+priv fn gjt_tree_parent_fn(item: GjtTreeItem) -> u64 {
+    item.parent
+}
+
+priv fn gjt_tree_all_fn(_node: TreeNode<u64, GjtTreeItem>) -> bool {
+    true
+}
+
+priv fn gjt_join_pair_fn(
+    key: u64,
+    left: Option<view GjtAccount>,
+    right: Option<view GjtBalance>,
+) -> Option<GjtJoined> {
+    let name: Option<u64> = match left {
+        .Some(a) => .Some(a.name)
+        .None => .None
+    }
+    let amount: Option<u64> = match right {
+        .Some(b) => .Some(b.amount)
+        .None => .None
+    }
+    .Some(GjtJoined { id: key, name, amount })
+}
+
+priv fn gjt_join_many_sum_fn(
+    _key: u64,
+    _left: Option<view GjtAccount>,
+    group: LiveCacheGroup<u64, GjtChild, u64>,
+) -> Option<u64> {
+    let total: u64 = 0
+    for c in group.items() {
+        total += c.weight
+    }
+    .Some(total)
+}
+
+priv fn check_apply_strict_cache<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut order: KeyOrder<K>,
+    mut items: Map<K, T>,
+    changes: [CacheChange<K, T>],
+) {
+    for change in changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let idx: u64 = current_index ?? order.len()
+                assert idx <= order.len()
+                assert !items.contains(key)
+                let _p: u64 = order.insert(idx, key.clone())
+                items.insert(key.clone(), current.clone())
+            }
+            .Update { key, current, current_index, previous_index, .. } => {
+                assert items.contains(key)
+                let cur_idx: u64 = current_index ?? 0
+                let prev_idx: u64 = previous_index ?? 0
+                assert prev_idx < order.len()
+                assert cur_idx < order.len()
+                if prev_idx != cur_idx {
+                    let _m: u64 = order.move_to(prev_idx, cur_idx)
+                }
+                items.insert(key.clone(), current.clone())
+            }
+            .Remove { key, previous_index, .. } => {
+                let prev_idx: u64 = previous_index ?? 0
+                assert prev_idx < order.len()
+                assert order.index_of(key) == .Some(prev_idx)
+                let _ro: Option<u64> = order.remove(key)
+                let _ri: Option<T> = items.remove(key)
+            }
+            .Refresh { key, current, current_index } => {
+                assert items.contains(key)
+                if current_index is .Some(ci) {
+                    assert order.index_of(key) == .Some(ci)
+                }
+                items.insert(key.clone(), current.clone())
+            }
+            .Move { key, current_index, previous_index, .. } => {
+                assert previous_index < order.len()
+                assert current_index < order.len()
+                assert order.index_of(key) == .Some(previous_index)
+                let _m: u64 = order.move_to(previous_index, current_index)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    order.clear()
+                    items.clear()
+                } else {
+                    for entry in previous {
+                        let _ro: Option<u64> = order.remove(entry.key)
+                        let _ri: Option<T> = items.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Grouping Tests
+// =========================================================================
+
+test "immutable group snapshots reuse RayGroup and preserve order" {
+    let entries: Vec<CacheEntry<u64, GjtRow>> = [
+        CacheEntry.new(1, GjtRow { id: 1, group: 2, value: 20 }),
+        CacheEntry.new(2, GjtRow { id: 2, group: 1, value: 10 }),
+        CacheEntry.new(3, GjtRow { id: 3, group: 2, value: 21 }),
+        CacheEntry.new(4, GjtRow { id: 4, group: 1, value: 11 }),
+    ]
+    let sorted: Vec<RayGroup<u64, GjtRow>> = group_cache_snapshot(entries.view_of()) { r => r.group }
+    assert sorted.len() == 2
+    assert sorted[0].key == 1 && sorted[0].items.len() == 2
+    assert sorted[0].items[0].id == 2 && sorted[0].items[1].id == 4
+    assert sorted[1].key == 2 && sorted[1].items.len() == 2
+    assert sorted[1].items[0].id == 1 && sorted[1].items[1].id == 3
+
+    let imm_cache: Vec<ImmutableCacheGroup<u64, GjtRow, u64>> = group_immutable_cache_snapshot(entries.view_of()) { r => r.group }
+    assert imm_cache.len() == 2
+    assert imm_cache[0].key == 2 && imm_cache[0].len() == 2
+    assert imm_cache[1].key == 1 && imm_cache[1].len() == 2
+
+    let raw_list: Vec<u64> = [21, 12, 22, 11]
+    let imm_list: Vec<ImmutableListGroup<u64, u64>> = group_immutable_list_snapshot(raw_list.view_of()) { x => x / 10 }
+    assert imm_list.len() == 2
+    assert imm_list[0].key == 1 && imm_list[0].values().len() == 2
+    assert imm_list[0].values()[0] == 12 && imm_list[0].values()[1] == 11
+    let ray: RayGroup<u64, u64> = imm_list[0].clone().to_ray_group()
+    assert ray.key == 1 && ray.items.len() == 2
+}
+
+test "layer A CacheGroup handles live updates migration and orphan-free removal" {
+    let g: CacheGroup<u64, GjtRow, u64> = CacheGroup.with_capacity(8)
+    g.reserve_scratch(8)
+    let outer: Vec<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = []
+
+    let b1: ChangeSet<CacheChange<u64, GjtRow>> = ChangeSet.new([
+        .Add { key: 1, current: GjtRow { id: 1, group: 1, value: 10 }, current_index: .Some(0) },
+        .Add { key: 2, current: GjtRow { id: 2, group: 1, value: 11 }, current_index: .Some(1) },
+        .Add { key: 3, current: GjtRow { id: 3, group: 2, value: 20 }, current_index: .Some(2) },
+    ], 1)
+    let n1: u64 = g.apply_into(move b1, mut outer) { r => r.group }
+    assert_eq_u64(n1, 2)
+    assert_eq_u64(g.group_count(), 2)
+    assert g.group_keys() == [1u64, 2u64]
+    let g1_id: u64 = g.group_id_of(1) ?? 0
+    let g2_id: u64 = g.group_id_of(2) ?? 0
+    assert g1_id > 0 && g2_id > g1_id
+    let mb1: Vec<GroupMemberBatch<u64, CacheChange<u64, GjtRow>>> = g.drain_member_batches()
+    assert_eq_u64(mb1.len(), 2)
+
+    // In-place update inside group 1: zero outer changes, one inner Update.
+    outer.clear()
+    let b2: ChangeSet<CacheChange<u64, GjtRow>> = ChangeSet.new([
+        .Update {
+            key: 2,
+            current: GjtRow { id: 2, group: 1, value: 19 },
+            previous: GjtRow { id: 2, group: 1, value: 11 },
+            current_index: .Some(1),
+            previous_index: .Some(1),
+        },
+    ], 2)
+    let n2: u64 = g.apply_into(move b2, mut outer) { r => r.group }
+    assert_eq_u64(n2, 0)
+    assert_eq_u64(g.group_id_of(1) ?? 0, g1_id)
+    let drained_g1: Vec<CacheChange<u64, GjtRow>> = []
+    let dc: u64 = g.drain_member_into(1, mut drained_g1)
+    assert_eq_u64(dc, 1)
+    assert drained_g1[0] is .Update { key: 2, .. }
+    g.clear_pending()
+
+    // Migrate item 1 from group 1 -> group 2: outer stays silent.
+    outer.clear()
+    let b3: ChangeSet<CacheChange<u64, GjtRow>> = ChangeSet.new([
+        .Update {
+            key: 1,
+            current: GjtRow { id: 1, group: 2, value: 21 },
+            previous: GjtRow { id: 1, group: 1, value: 10 },
+            current_index: .Some(0),
+            previous_index: .Some(0),
+        },
+    ], 3)
+    assert_eq_u64(g.apply_into(move b3, mut outer) { r => r.group }, 0)
+    assert g.group_member_keys(1) == [2u64]
+    assert g.group_member_keys(2) == [1u64, 3u64]
+    g.clear_pending()
+
+    // Remove last member of group 1: outer emits Remove, zero orphan groups.
+    outer.clear()
+    let b4: ChangeSet<CacheChange<u64, GjtRow>> = ChangeSet.new([
+        .Remove { key: 2, previous: GjtRow { id: 2, group: 1, value: 19 }, previous_index: .Some(1) },
+    ], 4)
+    assert_eq_u64(g.apply_into(move b4, mut outer) { r => r.group }, 1)
+    assert outer[0] is .Remove { key: 1, .. }
+    assert_eq_u64(g.group_count(), 1)
+    assert g.group_keys() == [2u64]
+    assert g.group_id_of(1) is .None
+}
+
+test "CacheGroup keeps refilled group identity and handles created-then-emptied batch" {
+    let g: CacheGroup<u64, GjtRow, u64> = CacheGroup.new()
+    let init: ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = g.apply(ChangeSet.new([
+        .Add { key: 1, current: GjtRow { id: 1, group: 10, value: 1 }, current_index: .Some(0) },
+    ], 1)) { r => r.group }
+    assert_eq_u64(init.len(), 1)
+    let orig_id: u64 = g.group_id_of(10) ?? 0
+    g.clear_pending()
+
+    // Remove key 1 (empties group 10) and add key 2 (refills group 10) in same batch.
+    let refill: ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = g.apply(ChangeSet.new([
+        .Remove { key: 1, previous: GjtRow { id: 1, group: 10, value: 1 }, previous_index: .Some(0) },
+        .Add { key: 2, current: GjtRow { id: 2, group: 10, value: 2 }, current_index: .Some(0) },
+    ], 2)) { r => r.group }
+    assert_eq_u64(refill.len(), 0)
+    assert_eq_u64(g.group_id_of(10) ?? 0, orig_id)
+    assert g.group_member_keys(10) == [2u64]
+    g.clear_pending()
+
+    // Create group 20 and empty it in the same batch: Add then Remove, valid index contract.
+    let churn: ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = g.apply(ChangeSet.new([
+        .Add { key: 3, current: GjtRow { id: 3, group: 20, value: 3 }, current_index: .Some(1) },
+        .Remove { key: 3, previous: GjtRow { id: 3, group: 20, value: 3 }, previous_index: .Some(1) },
+    ], 3)) { r => r.group }
+    let mo: KeyOrder<u64> = KeyOrder.new<u64>()
+    let mm: Map<u64, LiveCacheGroup<u64, GjtRow, u64>> = Map.new<u64, LiveCacheGroup<u64, GjtRow, u64>>()
+    check_apply_strict_cache(mut mo, mut mm, init.changes.view_of())
+    assert churn.len() == 2
+    assert churn.changes[0] is .Add { key: 20, current_index: .Some(1), .. }
+    assert churn.changes[1] is .Remove { key: 20, previous_index: .Some(1), .. }
+    assert_eq_u64(g.group_count(), 1)
+
+    // regroup_all migrates items when key function changes without source edits.
+    let regrouped: ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = g.apply(ChangeSet.new([
+        .Add { key: 4, current: GjtRow { id: 4, group: 10, value: 99 }, current_index: .Some(1) },
+    ], 4)) { r => r.group }
+    let _rg_ok: u64 = regrouped.len()
+    let reg: ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = g.regroup_all { r => r.value % 2 }
+    assert g.group_count() == 2
+    assert reg.changes.len() == 3
+    let clear_cs: ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = g.apply(
+        ChangeSet.new([.Clear { previous: [] }], 5),
+    ) { r => r.value % 2 }
+    assert_eq_u64(clear_cs.len(), 2)
+    assert_eq_u64(g.group_count(), 0)
+    assert_eq_u64(g.item_count(), 0)
+}
+
+test "LiveCacheGroupStream mirrors cache group deltas to subscribers" {
+    let stream: LiveCacheGroupStream<u64, GjtRow, u64> = LiveCacheGroupStream.new(7, 10)
+    let outcome: Result<(u64, u64, u64), CollectionError> = try {
+        let conn: CacheConnection<u64, GjtRow> = stream.connect()?
+        let res: Result<(u64, u64, u64), CollectionError> = try {
+            let _cs: ChangeSet<CacheChange<u64, GjtRow>> = stream.apply_batch([
+                .Add { key: 1, current: GjtRow { id: 1, group: 10, value: 5 }, current_index: .Some(0) },
+                .Add { key: 2, current: GjtRow { id: 2, group: 10, value: 6 }, current_index: .Some(1) },
+            ])?
+            let cnt: u64 = stream.count()?
+            let batches: Vec<ChangeSet<CacheChange<u64, GjtRow>>> = ChangePipe.poll_changes(mut conn)?
+            (cnt, batches.len(), batches[0].changes.len())
+        }
+        conn.close()
+        res?
+    }
+    stream.close()
+    let (cnt, blen, clen) = outcome?
+    assert_eq_u64(cnt, 2)
+    assert_eq_u64(blen, 1)
+    assert_eq_u64(clen, 2)
+}
+
+test "ListGroup moves inner members without outer group change" {
+    let g: ListGroup<u64, u64> = ListGroup.new()
+    let init: ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
+        .AddRange { index: 0, items: [10u64, 20u64, 11u64, 12u64] },
+    ], 1)) { x => x / 10 }
+    assert_eq_u64(init.len(), 2)
+    let _m1: Vec<GroupMemberBatch<u64, ListChange<u64>>> = g.drain_member_batches()
+
+    let moved: ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
+        .Move { from: 3, to: 0, item: 12u64 },
+    ], 2)) { x => x / 10 }
+    assert_eq_u64(moved.len(), 0)
+    let mb: Vec<GroupMemberBatch<u64, ListChange<u64>>> = g.drain_member_batches()
+    assert_eq_u64(mb.len(), 1)
+    assert mb[0].group_key == 1
+    if g.group_view(1) is .Some(g1) {
+        assert g1.items() == [12u64, 10u64, 11u64]
+    } else {
+        assert false
+    }
+
+    // Replace migrates item 20 from group 2 to group 1 and removes empty group 2.
+    let rep: ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
+        .Replace { index: 2, old: 20u64, new: 19u64 },
+    ], 3)) { x => x / 10 }
+    assert_eq_u64(rep.len(), 1)
+    assert rep.changes[0] is .Remove { key: 2, .. }
+    assert_eq_u64(g.group_count(), 1)
+}
+
+test "ImmutableCacheGrouper CacheGroupBy and ImmutableListGrouper track snapshots" {
+    let imm: ImmutableCacheGrouper<u64, GjtRow, u64> = ImmutableCacheGrouper.new()
+    let cs1: ChangeSet<CacheChange<u64, ImmutableCacheGroup<u64, GjtRow, u64>>> = imm.apply(
+        ChangeSet.new([
+            .Add { key: 1, current: GjtRow { id: 1, group: 1, value: 10 }, current_index: .Some(0) },
+            .Add { key: 2, current: GjtRow { id: 2, group: 2, value: 20 }, current_index: .Some(1) },
+            .Add { key: 3, current: GjtRow { id: 3, group: 1, value: 11 }, current_index: .Some(2) },
+        ], 1),
+    ) { r => r.group }
+    let mirror_order: KeyOrder<u64> = KeyOrder.new()
+    let mirror_map: Map<u64, ImmutableCacheGroup<u64, GjtRow, u64>> = Map.new()
+    check_apply_strict_cache(mut mirror_order, mut mirror_map, cs1.changes.view_of())
+    assert_eq_u64(mirror_map.len(), 2)
+    let cs2: ChangeSet<CacheChange<u64, ImmutableCacheGroup<u64, GjtRow, u64>>> = imm.apply(
+        ChangeSet.new([
+            .Remove { key: 2, previous: GjtRow { id: 2, group: 2, value: 20 }, previous_index: .Some(1) },
+        ], 2),
+    ) { r => r.group }
+    check_apply_strict_cache(mut mirror_order, mut mirror_map, cs2.changes.view_of())
+    assert_eq_u64(mirror_map.len(), 1)
+
+    let gby: CacheGroupBy<u64, GjtRow, u64> = CacheGroupBy.new()
+    let gb1: ChangeSet<ListChange<RayGroup<u64, GjtRow>>> = gby.apply(
+        ChangeSet.new([
+            .Add { key: 1, current: GjtRow { id: 1, group: 2, value: 20 }, current_index: .Some(0) },
+            .Add { key: 2, current: GjtRow { id: 2, group: 1, value: 10 }, current_index: .Some(1) },
+        ], 1),
+    ) { r => r.group }
+    let gby_list: Vec<RayGroup<u64, GjtRow>> = []
+    apply_list_changes(mut gby_list, gb1.changes.view_of())
+    assert gby_list.len() == 2 && gby_list[0].key == 1 && gby_list[1].key == 2
+    let gb2: ChangeSet<ListChange<RayGroup<u64, GjtRow>>> = gby.apply(
+        ChangeSet.new([.Clear { previous: [] }], 2),
+    ) { r => r.group }
+    apply_list_changes(mut gby_list, gb2.changes.view_of())
+    assert gby_list.is_empty()
+
+    let il: ImmutableListGrouper<u64, u64> = ImmutableListGrouper.new()
+    let il1: ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>> = il.apply(
+        ChangeSet.new([.AddRange { index: 0, items: [10u64, 20u64, 11u64] }], 1),
+    ) { x => x / 10 }
+    assert_eq_u64(il1.len(), 2)
+    let il2: ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>> = il.apply(
+        ChangeSet.new([.Clear { old: [] }], 2),
+    ) { x => x / 10 }
+    assert_eq_u64(il2.len(), 2)
+}
+
+priv fn gjt_try_connect_cache<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    c: SourceCache<K, T>,
+) -> Option<CacheConnection<K, T>> {
+    try {
+        .Some(c.connect()?)
+    } catch {
+        CollectionError.Poisoned => .None
+        CollectionError.MissingKey => .None
+        CollectionError.IndexOutOfRange => .None
+        CollectionError.NestedUpdate => .None
+        CollectionError.Contended => .None
+        CollectionError.Disposed => .None
+    }
+}
+
+priv fn gjt_try_connect_list<T: std.Clone + std.Portable + std.Storable>(
+    l: SourceList<T>,
+) -> Option<ListConnection<T>> {
+    try {
+        .Some(l.connect()?)
+    } catch {
+        CollectionError.Poisoned => .None
+        CollectionError.MissingKey => .None
+        CollectionError.IndexOutOfRange => .None
+        CollectionError.NestedUpdate => .None
+        CollectionError.Contended => .None
+        CollectionError.Disposed => .None
+    }
+}
+
+test "layer B grouping ChangePipes and fn shorthands work end to end" {
+    let cache: SourceCache<u64, GjtRow> = SourceCache.new()
+    let .Some(c1) = gjt_try_connect_cache(cache) else {
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(c2) = gjt_try_connect_cache(cache) else {
+        c1.close()
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(c3) = gjt_try_connect_cache(cache) else {
+        c1.close()
+        c2.close()
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(c4) = gjt_try_connect_cache(cache) else {
+        c1.close()
+        c2.close()
+        c3.close()
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(c5) = gjt_try_connect_cache(cache) else {
+        c1.close()
+        c2.close()
+        c3.close()
+        c4.close()
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(c6) = gjt_try_connect_cache(cache) else {
+        c1.close()
+        c2.close()
+        c3.close()
+        c4.close()
+        c5.close()
+        cache.close()
+        assert false
+        return
+    }
+    let p_live = cache_group(move c1, GjtRowGroupKey {})
+    let p_live_fn = cache_group_fn(move c2, gjt_row_group_fn)
+    let p_by = cache_group_by(move c3, GjtRowGroupKey {})
+    let p_by_fn = cache_group_by_fn(move c4, gjt_row_group_fn)
+    let p_imm = cache_group_immutable(move c5, GjtRowGroupKey {})
+    let p_imm_fn = cache_group_immutable_fn(move c6, gjt_row_group_fn)
+
+    let cache_ok: bool = try {
+        assert_false(CacheGroupPipe.has_pending(p_live))
+        let _e1: ChangeSet<CacheChange<u64, GjtRow>> = cache.add_or_update_key(1, GjtRow { id: 1, group: 1, value: 10 })?
+        let _e2: ChangeSet<CacheChange<u64, GjtRow>> = cache.add_or_update_key(2, GjtRow { id: 2, group: 2, value: 20 })?
+        assert_true(CacheGroupPipe.has_pending(p_live))
+
+        let _o1: Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>>> = CacheGroupPipe.poll(mut p_live)?
+        let _o2: Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>>> = CacheGroupPipe.poll(mut p_live_fn)?
+        assert_eq_u64(CacheGroupPipe.group_count(p_live), 2)
+        assert_eq_u64(CacheGroupPipe.group_count(p_live_fn), 2)
+        let members_live: Vec<GroupMemberBatch<u64, CacheChange<u64, GjtRow>>> = p_live.drain_member_batches()
+        assert_eq_u64(members_live.len(), 2)
+
+        let b_out: Vec<ChangeSet<ListChange<RayGroup<u64, GjtRow>>>> = CacheGroupByPipe.poll(mut p_by)?
+        let bf_out: Vec<ChangeSet<ListChange<RayGroup<u64, GjtRow>>>> = CacheGroupByPipe.poll(mut p_by_fn)?
+        assert !b_out.is_empty() && !bf_out.is_empty()
+
+        let i_out: Vec<ChangeSet<CacheChange<u64, ImmutableCacheGroup<u64, GjtRow, u64>>>> = CacheImmutableGroupPipe.poll(mut p_imm)?
+        let if_out: Vec<ChangeSet<CacheChange<u64, ImmutableCacheGroup<u64, GjtRow, u64>>>> = CacheImmutableGroupPipe.poll(mut p_imm_fn)?
+        assert !i_out.is_empty() && !if_out.is_empty()
+        true
+    } catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+
+    CacheGroupPipe.into_inner(move p_live).close()
+    CacheGroupPipe.into_inner(move p_live_fn).close()
+    CacheGroupByPipe.into_inner(move p_by).close()
+    CacheGroupByPipe.into_inner(move p_by_fn).close()
+    CacheImmutableGroupPipe.into_inner(move p_imm).close()
+    CacheImmutableGroupPipe.into_inner(move p_imm_fn).close()
+    cache.close()
+    assert cache_ok
+
+    let list: SourceList<u64> = SourceList.new([10u64, 20u64, 15u64])
+    let .Some(lc1) = gjt_try_connect_list(list) else {
+        list.close()
+        assert false
+        return
+    }
+    let .Some(lc2) = gjt_try_connect_list(list) else {
+        lc1.close()
+        list.close()
+        assert false
+        return
+    }
+    let .Some(lc3) = gjt_try_connect_list(list) else {
+        lc1.close()
+        lc2.close()
+        list.close()
+        assert false
+        return
+    }
+    let .Some(lc4) = gjt_try_connect_list(list) else {
+        lc1.close()
+        lc2.close()
+        lc3.close()
+        list.close()
+        assert false
+        return
+    }
+    let lp = list_group(move lc1, GjtU64Mod { modulus: 10 })
+    let lp_fn = list_group_fn(move lc2, gjt_u64_div10)
+    let lip = list_group_immutable(move lc3, GjtU64Mod { modulus: 10 })
+    let lip_fn = list_group_immutable_fn(move lc4, gjt_u64_div10)
+    let list_ok: bool = try {
+        let o_lp: Vec<ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>>> = ListGroupPipe.poll(mut lp)?
+        let o_lpf: Vec<ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>>> = ListGroupPipe.poll(mut lp_fn)?
+        let o_lip: Vec<ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>>> = ListImmutableGroupPipe.poll(mut lip)?
+        let o_lipf: Vec<ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>>> = ListImmutableGroupPipe.poll(mut lip_fn)?
+        assert !o_lp.is_empty() && !o_lpf.is_empty() && !o_lip.is_empty() && !o_lipf.is_empty()
+        true
+    } catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+    ListGroupPipe.into_inner(move lp).close()
+    ListGroupPipe.into_inner(move lp_fn).close()
+    ListImmutableGroupPipe.into_inner(move lip).close()
+    ListImmutableGroupPipe.into_inner(move lip_fn).close()
+    list.close()
+    assert list_ok
+}
+
+// =========================================================================
+// Join & JoinMany Tests
+// =========================================================================
+
+test "layer A CacheJoin tracks inner left right and full join asymmetry" {
+    let left_cs: ChangeSet<CacheChange<u64, GjtAccount>> = ChangeSet.new([
+        .Add { key: 1, current: GjtAccount { id: 1, name: 100 }, current_index: .Some(0) },
+        .Add { key: 2, current: GjtAccount { id: 2, name: 200 }, current_index: .Some(1) },
+    ], 1)
+    let right_cs: ChangeSet<CacheChange<u64, GjtBalance>> = ChangeSet.new([
+        .Add { key: 1, current: GjtBalance { id: 1, amount: 10 }, current_index: .Some(0) },
+        .Add { key: 3, current: GjtBalance { id: 3, amount: 30 }, current_index: .Some(1) },
+    ], 1)
+
+    let j_inner: CacheJoin<u64, GjtAccount, GjtBalance, GjtJoined> = CacheJoin.with_capacity(.Inner, 8)
+    j_inner.reserve_scratch(8)
+    let j_left: CacheJoin<u64, GjtAccount, GjtBalance, GjtJoined> = CacheJoin.left()
+    let j_right: CacheJoin<u64, GjtAccount, GjtBalance, GjtJoined> = CacheJoin.right()
+    let j_full: CacheJoin<u64, GjtAccount, GjtBalance, GjtJoined> = CacheJoin.full()
+
+    let _ = j_inner.apply_left(left_cs.clone(), gjt_join_pair_fn)
+    let _ = j_inner.apply_right(right_cs.clone(), gjt_join_pair_fn)
+    let _ = j_left.apply_left(left_cs.clone(), gjt_join_pair_fn)
+    let _ = j_left.apply_right(right_cs.clone(), gjt_join_pair_fn)
+    let _ = j_right.apply_left(left_cs.clone(), gjt_join_pair_fn)
+    let _ = j_right.apply_right(right_cs.clone(), gjt_join_pair_fn)
+    let _ = j_full.apply_left(left_cs, gjt_join_pair_fn)
+    let _ = j_full.apply_right(right_cs, gjt_join_pair_fn)
+
+    assert j_inner.keys() == [1u64]
+    assert j_left.keys() == [1u64, 2u64]
+    assert j_right.keys() == [1u64, 3u64]
+    assert j_full.keys() == [1u64, 2u64, 3u64]
+
+    // Remove key 1 from left: stays in Right and Full with name = None, removed from Inner and Left.
+    let rm_left: ChangeSet<CacheChange<u64, GjtAccount>> = ChangeSet.new([
+        .Remove { key: 1, previous: GjtAccount { id: 1, name: 100 }, previous_index: .Some(0) },
+    ], 2)
+    let _ = j_inner.apply_left(rm_left.clone(), gjt_join_pair_fn)
+    let _ = j_left.apply_left(rm_left.clone(), gjt_join_pair_fn)
+    let _ = j_right.apply_left(rm_left.clone(), gjt_join_pair_fn)
+    let _ = j_full.apply_left(rm_left, gjt_join_pair_fn)
+
+    assert j_inner.keys().is_empty()
+    assert j_left.keys() == [2u64]
+    assert j_right.keys() == [1u64, 3u64]
+    assert j_full.keys() == [2u64, 1u64, 3u64]
+    assert (j_right.lookup(1) ?? GjtJoined { id: 0, name: .Some(1), amount: .None }).name is .None
+
+    // Refresh propagates Refresh change when output is unchanged.
+    let out: Vec<CacheChange<u64, GjtJoined>> = []
+    let rf: u64 = j_left.apply_left_into(
+        ChangeSet.new([
+            .Refresh { key: 2, current: GjtAccount { id: 2, name: 200 }, current_index: .Some(0) },
+        ], 3),
+        mut out,
+        gjt_join_pair_fn,
+    )
+    assert_eq_u64(rf, 1)
+    assert out[0] is .Refresh { key: 2, .. }
+}
+
+test "CacheJoinMany preserves right order on moving updates and cleans unused groups" {
+    let jm: CacheJoinMany<u64, GjtAccount, u64, GjtChild, u64> = CacheJoinMany.new(.Left)
+    let _ = jm.apply_left(
+        ChangeSet.new([
+            .Add { key: 1, current: GjtAccount { id: 1, name: 1 }, current_index: .Some(0) },
+            .Add { key: 2, current: GjtAccount { id: 2, name: 2 }, current_index: .Some(1) },
+        ], 1),
+        gjt_join_many_sum_fn,
+    )
+    let _ = jm.apply_right(
+        ChangeSet.new([
+            .Add { key: 10, current: GjtChild { id: 10, parent: 1, weight: 1 }, current_index: .Some(0) },
+            .Add { key: 11, current: GjtChild { id: 11, parent: 1, weight: 2 }, current_index: .Some(1) },
+            .Add { key: 20, current: GjtChild { id: 20, parent: 2, weight: 5 }, current_index: .Some(2) },
+        ], 1),
+        gjt_child_parent_fn,
+        gjt_join_many_sum_fn,
+    )
+    assert_eq_u64(jm.lookup(1) ?? 0, 3)
+    assert_eq_u64(jm.lookup(2) ?? 0, 5)
+    if jm.group_view(1) is .Some(g1) {
+        assert g1.keys() == [10u64, 11u64]
+    } else {
+        assert false
+    }
+
+    // Moving update of key 11 to front of right source reorders group 1.
+    let _ = jm.apply_right(
+        ChangeSet.new([
+            .Update {
+                key: 11,
+                current: GjtChild { id: 11, parent: 1, weight: 2 },
+                previous: GjtChild { id: 11, parent: 1, weight: 2 },
+                current_index: .Some(0),
+                previous_index: .Some(1),
+            },
+        ], 2),
+        gjt_child_parent_fn,
+        gjt_join_many_sum_fn,
+    )
+    if jm.group_view(1) is .Some(g1_after) {
+        assert g1_after.keys() == [11u64, 10u64]
+    } else {
+        assert false
+    }
+
+    // Moving update of key 11 into group 2 at index 0 updates both groups and totals.
+    let _ = jm.apply_right(
+        ChangeSet.new([
+            .Update {
+                key: 11,
+                current: GjtChild { id: 11, parent: 2, weight: 4 },
+                previous: GjtChild { id: 11, parent: 1, weight: 2 },
+                current_index: .Some(0),
+                previous_index: .Some(0),
+            },
+        ], 3),
+        gjt_child_parent_fn,
+        gjt_join_many_sum_fn,
+    )
+    assert_eq_u64(jm.lookup(1) ?? 0, 1)
+    assert_eq_u64(jm.lookup(2) ?? 0, 9)
+    if jm.group_view(2) is .Some(g2_after) {
+        assert g2_after.keys() == [11u64, 20u64]
+    } else {
+        assert false
+    }
+    assert !jm.drain_group_batches().is_empty()
+
+    // Add orphan right child for missing left key 99, then remove it -> group 99 cleaned up.
+    let _ = jm.apply_right(
+        ChangeSet.new([
+            .Add { key: 990, current: GjtChild { id: 990, parent: 99, weight: 7 }, current_index: .Some(3) },
+        ], 4),
+        gjt_child_parent_fn,
+        gjt_join_many_sum_fn,
+    )
+    assert_eq_u64(jm.group_count(), 3)
+    let _ = jm.apply_right(
+        ChangeSet.new([
+            .Remove { key: 990, previous: GjtChild { id: 990, parent: 99, weight: 7 }, previous_index: .Some(3) },
+        ], 5),
+        gjt_child_parent_fn,
+        gjt_join_many_sum_fn,
+    )
+    assert_eq_u64(jm.group_count(), 2)
+    assert jm.group_view(99) is .None
+}
+
+priv fn gjt_open_cache_conns<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    c: SourceCache<K, T>,
+    count: u64,
+) -> Option<Vec<CacheConnection<K, T>>> {
+    let out: Vec<CacheConnection<K, T>> = Vec.new_linear<CacheConnection<K, T>>()
+    for _ in 0..count {
+        match gjt_try_connect_cache(c) {
+            .Some(conn) => Vec.push_linear(mut out, move conn)
+            .None => {
+                Vec.drain_with(move out) { move old => old.close() }
+                return .None
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn gjt_pop_conn<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut v: Vec<CacheConnection<K, T>>,
+) -> Option<CacheConnection<K, T>> {
+    try {
+        .Some(Vec.pop_linear(mut v)?)
+    } catch {
+        NotFound { .. } => .None
+    }
+}
+
+priv fn gjt_close_conns<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    move v: Vec<CacheConnection<K, T>>,
+) {
+    Vec.drain_with(move v) { move old => old.close() }
+}
+
+test "layer B join and join_many ChangePipes match all four join modes" {
+    let accounts: SourceCache<u64, GjtAccount> = SourceCache.new()
+    let balances: SourceCache<u64, GjtBalance> = SourceCache.new()
+    let children: SourceCache<u64, GjtChild> = SourceCache.new()
+    let setup_ok: bool = try {
+        let _ = accounts.add_or_update_key(1, GjtAccount { id: 1, name: 11 })?
+        let _ = accounts.add_or_update_key(2, GjtAccount { id: 2, name: 22 })?
+        let _ = balances.add_or_update_key(1, GjtBalance { id: 1, amount: 100 })?
+        let _ = balances.add_or_update_key(3, GjtBalance { id: 3, amount: 300 })?
+        let _ = children.add_or_update_key(10, GjtChild { id: 10, parent: 1, weight: 4 })?
+        let _ = children.add_or_update_key(30, GjtChild { id: 30, parent: 3, weight: 9 })?
+        true
+    } catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+    assert setup_ok
+
+    let .Some(ac) = gjt_open_cache_conns(accounts, 8) else {
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(bc) = gjt_open_cache_conns(balances, 4) else {
+        Vec.drain_with(move ac) { move old => old.close() }
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(cc) = gjt_open_cache_conns(children, 4) else {
+        Vec.drain_with(move ac) { move old => old.close() }
+        Vec.drain_with(move bc) { move old => old.close() }
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a0) = gjt_pop_conn(mut ac) else {
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a1) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a2) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        a1.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a3) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a4) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a5) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a6) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(a7) = gjt_pop_conn(mut ac) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        gjt_close_conns(move ac)
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    gjt_close_conns(move ac)
+    let .Some(b0) = gjt_pop_conn(mut bc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(b1) = gjt_pop_conn(mut bc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(b2) = gjt_pop_conn(mut bc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        b1.close()
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(b3) = gjt_pop_conn(mut bc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        b1.close()
+        b2.close()
+        gjt_close_conns(move bc)
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    gjt_close_conns(move bc)
+    let .Some(c0) = gjt_pop_conn(mut cc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        b1.close()
+        b2.close()
+        b3.close()
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(c1) = gjt_pop_conn(mut cc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        b1.close()
+        b2.close()
+        b3.close()
+        c0.close()
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(c2) = gjt_pop_conn(mut cc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        b1.close()
+        b2.close()
+        b3.close()
+        c0.close()
+        c1.close()
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    let .Some(c3) = gjt_pop_conn(mut cc) else {
+        a0.close()
+        a1.close()
+        a2.close()
+        a3.close()
+        a4.close()
+        a5.close()
+        a6.close()
+        a7.close()
+        b0.close()
+        b1.close()
+        b2.close()
+        b3.close()
+        c0.close()
+        c1.close()
+        c2.close()
+        gjt_close_conns(move cc)
+        accounts.close()
+        balances.close()
+        children.close()
+        assert false
+        return
+    }
+    gjt_close_conns(move cc)
+
+    let pi = inner_join(move a0, move b0, GjtAccountBalanceJoiner {})
+    let pl = left_join_fn(move a1, move b1, gjt_join_pair_fn)
+    let pr = right_join(move a2, move b2, GjtAccountBalanceJoiner {})
+    let pf = full_join_fn(move a3, move b3, gjt_join_pair_fn)
+    let view_i: ObservableCacheView<u64, GjtJoined, CacheJoinPipe<u64, GjtAccount, GjtBalance, GjtJoined, CacheConnection<u64, GjtAccount>, CacheConnection<u64, GjtBalance>, GjtAccountBalanceJoiner>> = ObservableCacheView.new(move pi)
+    let mi = inner_join_many(move a4, move c0, GjtChildParentKey {}, GjtJoinManyCounter {})
+    let ml = left_join_many_fn(move a5, move c1, gjt_child_parent_fn, gjt_join_many_sum_fn)
+    let mr = right_join_many(move a6, move c2, GjtChildParentKey {}, GjtJoinManyCounter {})
+    let mf = full_join_many_fn(move a7, move c3, gjt_child_parent_fn, gjt_join_many_sum_fn)
+
+    let pipes_ok: bool = try {
+        assert view_i.keys()? == [1u64]
+        let out_l: Vec<ChangeSet<CacheChange<u64, GjtJoined>>> = CacheJoinPipe.poll(mut pl)?
+        let out_r: Vec<ChangeSet<CacheChange<u64, GjtJoined>>> = CacheJoinPipe.poll(mut pr)?
+        let out_f: Vec<ChangeSet<CacheChange<u64, GjtJoined>>> = CacheJoinPipe.poll(mut pf)?
+        assert !out_l.is_empty() && !out_r.is_empty() && !out_f.is_empty()
+
+        let out_mi: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut mi)?
+        let out_ml: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut ml)?
+        let out_mr: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut mr)?
+        let out_mf: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut mf)?
+        assert !out_mi.is_empty() && !out_ml.is_empty() && !out_mr.is_empty() && !out_mf.is_empty()
+
+        // Subsequent update on existing left/right keys:
+        // - mi's mapper counts children only, so left name update is suppressed and only right Add(1 -> 2) emits Update.
+        // - ml's mapper sums weights (4 -> 10 -> 4).
+        // - pl's mapper includes left name, so left update emits Update.
+        let _ = accounts.add_or_update_key(1, GjtAccount { id: 1, name: 19 })?
+        let _ = children.add_or_update_key(11, GjtChild { id: 11, parent: 1, weight: 6 })?
+        let upd_mi: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut mi)?
+        assert_eq_u64(upd_mi.len(), 1)
+        assert upd_mi[0].changes[0] is .Update { key: 1, current: 2, .. }
+        let upd_ml: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut ml)?
+        assert_eq_u64(upd_ml.len(), 1)
+        assert upd_ml[0].changes[0] is .Update { key: 1, current: 10, .. }
+        let upd_l: Vec<ChangeSet<CacheChange<u64, GjtJoined>>> = CacheJoinPipe.poll(mut pl)?
+        assert_eq_u64(upd_l.len(), 1)
+        assert upd_l[0].changes[0] is .Update { key: 1, .. }
+        // Subsequent right removal drops child 11 -> mi Update(2 -> 1), ml Update(10 -> 4).
+        let _ = children.remove_key(11)?
+        let rm_mi: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut mi)?
+        assert_eq_u64(rm_mi.len(), 1)
+        assert rm_mi[0].changes[0] is .Update { key: 1, current: 1, .. }
+        let rm_ml: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheJoinManyPipe.poll(mut ml)?
+        assert_eq_u64(rm_ml.len(), 1)
+        assert rm_ml[0].changes[0] is .Update { key: 1, current: 4, .. }
+        true
+    } catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+
+    let (i_l, i_r) = CacheJoinPipe.into_parts(move view_i.into_pipe())
+    i_l.close()
+    i_r.close()
+    let (l_l, l_r) = CacheJoinPipe.into_parts(move pl)
+    l_l.close()
+    l_r.close()
+    let (r_l, r_r) = CacheJoinPipe.into_parts(move pr)
+    r_l.close()
+    r_r.close()
+    let (f_l, f_r) = CacheJoinPipe.into_parts(move pf)
+    f_l.close()
+    f_r.close()
+    let (mi_l, mi_r) = CacheJoinManyPipe.into_parts(move mi)
+    mi_l.close()
+    mi_r.close()
+    let (ml_l, ml_r) = CacheJoinManyPipe.into_parts(move ml)
+    ml_l.close()
+    ml_r.close()
+    let (mr_l, mr_r) = CacheJoinManyPipe.into_parts(move mr)
+    mr_l.close()
+    mr_r.close()
+    let (mf_l, mf_r) = CacheJoinManyPipe.into_parts(move mf)
+    mf_l.close()
+    mf_r.close()
+    accounts.close()
+    balances.close()
+    children.close()
+    assert pipes_ok
+}
+
+// =========================================================================
+// Set Combiner Tests (Static & Dynamic, Cache & List)
+// =========================================================================
+
+test "static cache combiners enforce And Or Xor Except and update-then-refresh" {
+    let c_and: CacheCombiner<u64, u64> = CacheCombiner.and(2)
+    let c_or: CacheCombiner<u64, u64> = CacheCombiner.or(2)
+    let c_xor: CacheCombiner<u64, u64> = CacheCombiner.xor(2)
+    let c_exc: CacheCombiner<u64, u64> = CacheCombiner.except(2)
+
+    let s0: ChangeSet<CacheChange<u64, u64>> = ChangeSet.new([
+        .Add { key: 1, current: 10, current_index: .Some(0) },
+        .Add { key: 2, current: 20, current_index: .Some(1) },
+    ], 1)
+    let s1: ChangeSet<CacheChange<u64, u64>> = ChangeSet.new([
+        .Add { key: 2, current: 200, current_index: .Some(0) },
+        .Add { key: 3, current: 300, current_index: .Some(1) },
+    ], 1)
+
+    let _ = c_and.apply_source(0, s0.clone())
+    let _ = c_and.apply_source(1, s1.clone())
+    let _ = c_or.apply_source(0, s0.clone())
+    let _ = c_or.apply_source(1, s1.clone())
+    let _ = c_xor.apply_source(0, s0.clone())
+    let _ = c_xor.apply_source(1, s1.clone())
+    let _ = c_exc.apply_source(0, s0)
+    let _ = c_exc.apply_source(1, s1)
+
+    assert c_and.keys() == [2u64] && c_and.lookup(2) == .Some(20)
+    assert c_or.keys() == [1u64, 2u64, 3u64] && c_or.lookup(2) == .Some(20)
+    assert c_xor.keys() == [1u64, 3u64]
+    assert c_exc.keys() == [1u64]
+
+    // Update followed by Refresh in the same batch must keep the updated value.
+    let ur: ChangeSet<CacheChange<u64, u64>> = ChangeSet.new([
+        .Update { key: 2, current: 99, previous: 20, current_index: .Some(1), previous_index: .Some(1) },
+        .Refresh { key: 2, current: 99, current_index: .Some(1) },
+    ], 2)
+    let _ = c_and.apply_source(0, ur.clone())
+    let _ = c_or.apply_source(0, ur)
+    assert c_and.lookup(2) == .Some(99)
+    assert c_or.lookup(2) == .Some(99)
+}
+
+test "dynamic cache and list combiners leak zero keys on source removal" {
+    let dc: DynamicCacheCombiner<u64, u64> = DynamicCacheCombiner.new(.Except)
+    let id0: u64 = dc.add_source(0)
+    let id1: u64 = dc.add_source(1)
+    let _ = dc.apply_child_batch(id0, ChangeSet.new([
+        .Add { key: 1, current: 1, current_index: .Some(0) },
+        .Add { key: 2, current: 2, current_index: .Some(1) },
+    ], 1))
+    let _ = dc.apply_child_batch(id1, ChangeSet.new([
+        .Add { key: 2, current: 20, current_index: .Some(0) },
+    ], 2))
+    assert dc.keys() == [1u64]
+
+    // Remove excluded source id1 -> key 2 becomes visible again.
+    let _rm1: Option<u64> = dc.remove_source_at(1)
+    let _rc1 = dc.recompute(3)
+    assert dc.keys() == [1u64, 2u64]
+
+    // Remove primary source id0 -> zero leaked keys remain!
+    let _rm0: Option<u64> = dc.remove_source_at(0)
+    let rc2: ChangeSet<CacheChange<u64, u64>> = dc.recompute(4)
+    assert_eq_u64(rc2.len(), 2)
+    assert dc.is_empty()
+
+    // List combiner deduplicates and ref-counts duplicate copies.
+    let lc: ListCombiner<u64> = ListCombiner.new(.And, 2)
+    let _ = lc.apply_source(0, ChangeSet.new([.AddRange { index: 0, items: [1u64, 1u64, 2u64] }], 1))
+    let _ = lc.apply_source(1, ChangeSet.new([.AddRange { index: 0, items: [1u64, 3u64] }], 1))
+    assert lc.items() == [1u64]
+    let _ = lc.apply_source(0, ChangeSet.new([.Remove { index: 0, old: 1u64 }], 2))
+    assert lc.items() == [1u64]
+    let _ = lc.apply_source(0, ChangeSet.new([.Remove { index: 0, old: 1u64 }], 3))
+    assert lc.is_empty()
+
+    // Dynamic list combiner handles add/remove/move/clear cleanly.
+    let dl: DynamicListCombiner<u64> = DynamicListCombiner.new(.Xor)
+    let lid0: u64 = dl.add_source(0)
+    let lid1: u64 = dl.add_source(1)
+    let _ = dl.apply_child_batch(lid0, ChangeSet.new([.AddRange { index: 0, items: [1u64, 2u64] }], 1))
+    let _ = dl.apply_child_batch(lid1, ChangeSet.new([.AddRange { index: 0, items: [2u64, 3u64] }], 2))
+    assert dl.items() == [1u64, 3u64]
+    let _ = dl.remove_source_at(1)
+    let _ = dl.recompute(3)
+    assert dl.items() == [1u64, 2u64]
+    let _ = dl.clear_sources()
+    let _ = dl.recompute(4)
+    assert dl.is_empty()
+}
+
+test "layer B static and dynamic combiner pipes work for cache and list" {
+    let a: SourceCache<u64, u64> = SourceCache.new()
+    let b: SourceCache<u64, u64> = SourceCache.new()
+    let _ = a.add_or_update_key(1, 10) ?? ChangeSet.empty(0)
+    let _ = a.add_or_update_key(2, 20) ?? ChangeSet.empty(0)
+    let _ = b.add_or_update_key(2, 200) ?? ChangeSet.empty(0)
+    let _ = b.add_or_update_key(3, 300) ?? ChangeSet.empty(0)
+
+    let c_and_ok: bool = if (try { (a.connect()?, b.connect()?) }).ok() is .Some((c0, c1)) {
+        let pa = cache_and(move c0, move c1)
+        let ok: bool = match (try { CacheCombine2Pipe.poll(mut pa)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = CacheCombine2Pipe.into_parts(move pa)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let c_or_ok: bool = if (try { (a.connect()?, b.connect()?) }).ok() is .Some((c0, c1)) {
+        let po = cache_or(move c0, move c1)
+        let ok: bool = match (try { CacheCombine2Pipe.poll(mut po)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = CacheCombine2Pipe.into_parts(move po)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let c_xor_ok: bool = if (try { (a.connect()?, b.connect()?) }).ok() is .Some((c0, c1)) {
+        let px = cache_xor(move c0, move c1)
+        let ok: bool = match (try { CacheCombine2Pipe.poll(mut px)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = CacheCombine2Pipe.into_parts(move px)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let c_exc_ok: bool = if (try { (a.connect()?, b.connect()?) }).ok() is .Some((c0, c1)) {
+        let pe = cache_except(move c0, move c1)
+        let ok: bool = match (try { CacheCombine2Pipe.poll(mut pe)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = CacheCombine2Pipe.into_parts(move pe)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let c_dyn_ok: bool = if (try { (a.connect()?, b.connect()?) }).ok() is .Some((c0, c1)) {
+        let dyn_c: DynamicCacheCombinePipe<u64, u64, CacheConnection<u64, u64>> = DynamicCacheCombinePipe.new(.Or)
+        let _ = dyn_c.add_source(0, move c0)
+        let _ = dyn_c.add_source(1, move c1)
+        let d1_ok: bool = match (try { DynamicCacheCombinePipe.poll(mut dyn_c)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        if dyn_c.remove_source_at(1) is .Some(rm_b) {
+            rm_b.close()
+        }
+        let d2_ok: bool = match (try { DynamicCacheCombinePipe.poll(mut dyn_c)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let dyn_c_pipes: Vec<CacheConnection<u64, u64>> = dyn_c.into_pipes()
+        Vec.drain_with(move dyn_c_pipes) { move p => p.close() }
+        d1_ok && d2_ok
+    } else { false }
+    a.close()
+    b.close()
+    assert c_and_ok && c_or_ok && c_xor_ok && c_exc_ok && c_dyn_ok
+
+    let la: SourceList<u64> = SourceList.new([1u64, 2u64])
+    let lb: SourceList<u64> = SourceList.new([2u64, 3u64])
+    let l_and_ok: bool = if (try { (la.connect()?, lb.connect()?) }).ok() is .Some((c0, c1)) {
+        let lpa = list_and(move c0, move c1)
+        let ok: bool = match (try { ListCombine2Pipe.poll(mut lpa)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = ListCombine2Pipe.into_parts(move lpa)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let l_or_ok: bool = if (try { (la.connect()?, lb.connect()?) }).ok() is .Some((c0, c1)) {
+        let lpo = list_or(move c0, move c1)
+        let ok: bool = match (try { ListCombine2Pipe.poll(mut lpo)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = ListCombine2Pipe.into_parts(move lpo)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let l_xor_ok: bool = if (try { (la.connect()?, lb.connect()?) }).ok() is .Some((c0, c1)) {
+        let lpx = list_xor(move c0, move c1)
+        let ok: bool = match (try { ListCombine2Pipe.poll(mut lpx)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = ListCombine2Pipe.into_parts(move lpx)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let l_exc_ok: bool = if (try { (la.connect()?, lb.connect()?) }).ok() is .Some((c0, c1)) {
+        let lpe = list_except(move c0, move c1)
+        let ok: bool = match (try { ListCombine2Pipe.poll(mut lpe)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let (p0, p1) = ListCombine2Pipe.into_parts(move lpe)
+        p0.close()
+        p1.close()
+        ok
+    } else { false }
+    let l_dyn_ok: bool = if (try { (la.connect()?, lb.connect()?) }).ok() is .Some((c0, c1)) {
+        let dyn_l: DynamicListCombinePipe<u64, ListConnection<u64>> = DynamicListCombinePipe.new(.And)
+        let _ = dyn_l.add_source(0, move c0)
+        let _ = dyn_l.add_source(1, move c1)
+        let ok: bool = match (try { DynamicListCombinePipe.poll(mut dyn_l)? }) {
+            .Ok(bs) => !bs.is_empty()
+            .Err(_) => false
+        }
+        let dyn_l_pipes: Vec<ListConnection<u64>> = dyn_l.into_pipes()
+        Vec.drain_with(move dyn_l_pipes) { move p => p.close() }
+        ok
+    } else { false }
+    la.close()
+    lb.close()
+    assert l_and_ok && l_or_ok && l_xor_ok && l_exc_ok && l_dyn_ok
+}
+
+// =========================================================================
+// Tree Projection Tests (Orphan Adoption, Reparenting, Cycle Safety)
+// =========================================================================
+
+test "CacheTree handles orphan adoption reparenting refresh identity and parent removal" {
+    let tree: CacheTree<u64, GjtTreeItem> = CacheTree.new()
+    // Add child 2 (wants parent 1) before parent 1 exists -> starts as root.
+    let cs1: ChangeSet<CacheChange<u64, TreeNode<u64, GjtTreeItem>>> = tree.apply_roots(
+        ChangeSet.new([
+            .Add { key: 2, current: GjtTreeItem { id: 2, parent: 1, label: 20 }, current_index: .Some(0) },
+        ], 1),
+        gjt_tree_parent_fn,
+    )
+    assert tree.root_keys() == [2u64]
+    assert_eq_u64(tree.depth_of(2), 0)
+    assert_eq_u64(cs1.len(), 1)
+    let child_id_v1: u64 = match tree.node_snapshot(2) {
+        .Some(n) => n.node_id
+        .None => 0
+    }
+
+    // Late parent 1 arrives -> adopts child 2!
+    let _cs2: ChangeSet<CacheChange<u64, TreeNode<u64, GjtTreeItem>>> = tree.apply_roots(
+        ChangeSet.new([
+            .Add { key: 1, current: GjtTreeItem { id: 1, parent: 0, label: 10 }, current_index: .Some(1) },
+        ], 2),
+        gjt_tree_parent_fn,
+    )
+    assert tree.root_keys() == [1u64]
+    assert_eq_u64(tree.depth_of(2), 1)
+    assert tree.parent_of(2) == .Some(1)
+    if tree.node_snapshot(1) is .Some(root_node) {
+        assert_eq_u64(root_node.child_count(), 1)
+        assert root_node.find_child_view(2) is .Some(_)
+    } else {
+        assert false
+    }
+
+    // Refresh keeps node_id; Update replaces node_id.
+    let _ = tree.apply_roots(
+        ChangeSet.new([
+            .Refresh { key: 2, current: GjtTreeItem { id: 2, parent: 1, label: 21 }, current_index: .Some(0) },
+        ], 3),
+        gjt_tree_parent_fn,
+    )
+    assert_eq_u64((tree.node_snapshot(2) ?? TreeNode.new(0, GjtTreeItem { id: 0, parent: 0, label: 0 })).node_id, child_id_v1)
+
+    let _ = tree.apply_roots(
+        ChangeSet.new([
+            .Update {
+                key: 2,
+                current: GjtTreeItem { id: 2, parent: 1, label: 22 },
+                previous: GjtTreeItem { id: 2, parent: 1, label: 21 },
+                current_index: .Some(0),
+                previous_index: .Some(0),
+            },
+        ], 4),
+        gjt_tree_parent_fn,
+    )
+    let child_id_v2: u64 = (tree.node_snapshot(2) ?? TreeNode.new(0, GjtTreeItem { id: 0, parent: 0, label: 0 })).node_id
+    assert child_id_v2 != child_id_v1
+
+    // Add node 3 and reparent node 2 under node 3.
+    let _ = tree.apply_roots(
+        ChangeSet.new([
+            .Add { key: 3, current: GjtTreeItem { id: 3, parent: 0, label: 30 }, current_index: .Some(2) },
+            .Refresh { key: 2, current: GjtTreeItem { id: 2, parent: 3, label: 22 }, current_index: .Some(0) },
+        ], 5),
+        gjt_tree_parent_fn,
+    )
+    assert tree.parent_of(2) == .Some(3)
+    assert tree.children_keys(1).is_empty()
+    assert tree.children_keys(3) == [2u64]
+
+    // Remove parent 3 -> child 2 promoted back to root.
+    let _ = tree.apply_roots(
+        ChangeSet.new([
+            .Remove { key: 3, previous: GjtTreeItem { id: 3, parent: 0, label: 30 }, previous_index: .Some(2) },
+        ], 6),
+        gjt_tree_parent_fn,
+    )
+    assert tree.is_root(2)
+    assert_eq_u64(tree.depth_of(2), 0)
+    assert tree.root_keys() == [2u64, 1u64]
+}
+
+test "CacheTree rejects self-parent and multi-node cycles safely" {
+    let tree: CacheTree<u64, GjtTreeItem> = CacheTree.new()
+    let _ = tree.apply_roots(
+        ChangeSet.new([
+            .Add { key: 1, current: GjtTreeItem { id: 1, parent: 1, label: 1 }, current_index: .Some(0) },
+            .Add { key: 2, current: GjtTreeItem { id: 2, parent: 3, label: 2 }, current_index: .Some(1) },
+            .Add { key: 3, current: GjtTreeItem { id: 3, parent: 4, label: 3 }, current_index: .Some(2) },
+            .Add { key: 4, current: GjtTreeItem { id: 4, parent: 2, label: 4 }, current_index: .Some(3) },
+        ], 1),
+        gjt_tree_parent_fn,
+    )
+    assert_true(tree.has_cycle_edge())
+    assert tree.is_root(1)
+    assert_eq_u64(tree.depth_of(1), 0)
+    assert tree.depth_of(2) < 4
+    assert tree.depth_of(3) < 4
+    assert tree.depth_of(4) < 4
+    assert tree.node_snapshot(2) is .Some(_)
+    assert tree.node_snapshot(3) is .Some(_)
+    assert tree.node_snapshot(4) is .Some(_)
+}
+
+test "layer B transform_to_tree and filtered tree pipes update dynamically" {
+    let cache: SourceCache<u64, GjtTreeItem> = SourceCache.new()
+    let setup_ok: bool = try {
+        let _ = cache.add_or_update_key(1, GjtTreeItem { id: 1, parent: 0, label: 1 })?
+        let _ = cache.add_or_update_key(2, GjtTreeItem { id: 2, parent: 1, label: 2 })?
+        true
+    } catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+    assert setup_ok
+
+    let .Some(tc1) = gjt_try_connect_cache(cache) else {
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(tc2) = gjt_try_connect_cache(cache) else {
+        tc1.close()
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(tc3) = gjt_try_connect_cache(cache) else {
+        tc1.close()
+        tc2.close()
+        cache.close()
+        assert false
+        return
+    }
+    let .Some(tc4) = gjt_try_connect_cache(cache) else {
+        tc1.close()
+        tc2.close()
+        tc3.close()
+        cache.close()
+        assert false
+        return
+    }
+    let tp = transform_to_tree(move tc1, GjtTreeParentKey {})
+    let tpf = transform_to_tree_fn(move tc2, gjt_tree_parent_fn)
+    let ftp = transform_to_tree_with_predicate(move tc3, GjtTreeParentKey {}, GjtTreeMode.All)
+    let ftpf = transform_to_tree_with_predicate_fn(move tc4, gjt_tree_parent_fn, gjt_tree_all_fn)
+
+    let tree_ok: bool = try {
+        let out_tp: Vec<ChangeSet<CacheChange<u64, TreeNode<u64, GjtTreeItem>>>> = TreePipe.poll(mut tp)?
+        let out_tpf: Vec<ChangeSet<CacheChange<u64, TreeNode<u64, GjtTreeItem>>>> = TreePipe.poll(mut tpf)?
+        let out_ftp: Vec<ChangeSet<CacheChange<u64, TreeNode<u64, GjtTreeItem>>>> = FilteredTreePipe.poll(mut ftp)?
+        let out_ftpf: Vec<ChangeSet<CacheChange<u64, TreeNode<u64, GjtTreeItem>>>> = FilteredTreePipe.poll(mut ftpf)?
+        assert_eq_u64(out_tp[0].len(), 1)
+        assert_eq_u64(out_tpf[0].len(), 1)
+        assert_eq_u64(out_ftp[0].len(), 2)
+        assert_eq_u64(out_ftpf[0].len(), 2)
+
+        // Switch predicate dynamically from all nodes -> roots only (emits Remove for child 2).
+        let sw = ftp.set_predicate(GjtTreeMode.RootsOnly)
+        assert_eq_u64(sw.len(), 1)
+        assert sw.changes[0] is .Remove { key: 2, .. }
+        true
+    } catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+
+    TreePipe.into_inner(move tp).close()
+    TreePipe.into_inner(move tpf).close()
+    FilteredTreePipe.into_inner(move ftp).close()
+    FilteredTreePipe.into_inner(move ftpf).close()
+    cache.close()
+    assert tree_ok
+}
+
+// =========================================================================
+// Deterministic Seeded Fuzzer Tests
+// =========================================================================
+
+test "deterministic seeded fuzzer verifies CacheGroup and CacheJoin invariants" {
+    let rng: TestRng = TestRng.new(0xBADC0FFE_1234_5678u64)
+    let g: CacheGroup<u64, GjtRow, u64> = CacheGroup.new()
+    let oracle_group: Map<u64, u64> = Map.new()
+    let outer_order: KeyOrder<u64> = KeyOrder.new()
+    let outer_map: Map<u64, LiveCacheGroup<u64, GjtRow, u64>> = Map.new()
+
+    for step in 0..50 {
+        let key: u64 = rng.next_bound(8)
+        let grp: u64 = rng.next_bound(4)
+        let val: u64 = rng.next_bound(100)
+        let op: u64 = rng.next_bound(3)
+        let batch: ChangeSet<CacheChange<u64, GjtRow>> = if op == 0 {
+            let _old = oracle_group.insert(key, grp)
+            ChangeSet.new([.Add { key, current: GjtRow { id: key, group: grp, value: val }, current_index: .None }], step + 1)
+        } else if op == 1 {
+            if oracle_group.contains(key) {
+                let _old = oracle_group.insert(key, grp)
+                ChangeSet.new([.Update {
+                    key,
+                    current: GjtRow { id: key, group: grp, value: val },
+                    previous: GjtRow { id: key, group: grp, value: 0 },
+                    current_index: .None,
+                    previous_index: .None,
+                }], step + 1)
+            } else {
+                ChangeSet.empty(step + 1)
+            }
+        } else {
+            if oracle_group.remove(key) is .Some(_) {
+                ChangeSet.new([.Remove { key, previous: GjtRow { id: key, group: grp, value: 0 }, previous_index: .None }], step + 1)
+            } else {
+                ChangeSet.empty(step + 1)
+            }
+        }
+        let cs = g.apply(move batch) { r => r.group }
+        check_apply_strict_cache(mut outer_order, mut outer_map, cs.changes.view_of())
+        g.clear_pending()
+        assert_eq_u64(g.item_count(), oracle_group.len())
+        assert_eq_u64(g.group_count(), outer_map.len())
+        for gk in g.group_keys() {
+            assert (g.group_view(gk) ?? LiveCacheGroup.new(0, gk, 0)).count() > 0
+        }
+    }
+
+    let j: CacheJoin<u64, GjtAccount, GjtBalance, GjtJoined> = CacheJoin.inner()
+    let left_o: Map<u64, u64> = Map.new()
+    let right_o: Map<u64, u64> = Map.new()
+    for step in 0..50 {
+        let key: u64 = rng.next_bound(8)
+        let side: u64 = rng.next_bound(2)
+        let add: bool = rng.next_bound(2) == 0
+        if side == 0 {
+            if add {
+                left_o.insert(key, step)
+                let _ = j.apply_left(
+                    ChangeSet.new([.Add { key, current: GjtAccount { id: key, name: step }, current_index: .None }], step + 1),
+                    gjt_join_pair_fn,
+                )
+            } else if left_o.remove(key) is .Some(prev) {
+                let _ = j.apply_left(
+                    ChangeSet.new([.Remove { key, previous: GjtAccount { id: key, name: prev }, previous_index: .None }], step + 1),
+                    gjt_join_pair_fn,
+                )
+            }
+        } else {
+            if add {
+                right_o.insert(key, step)
+                let _ = j.apply_right(
+                    ChangeSet.new([.Add { key, current: GjtBalance { id: key, amount: step }, current_index: .None }], step + 1),
+                    gjt_join_pair_fn,
+                )
+            } else if right_o.remove(key) is .Some(prev) {
+                let _ = j.apply_right(
+                    ChangeSet.new([.Remove { key, previous: GjtBalance { id: key, amount: prev }, previous_index: .None }], step + 1),
+                    gjt_join_pair_fn,
+                )
+            }
+        }
+        let expected_count: u64 = 0
+        for k in 0..8 {
+            if left_o.contains(k) && right_o.contains(k) {
+                expected_count += 1
+            }
+        }
+        assert_eq_u64(j.len(), expected_count)
+    }
+}

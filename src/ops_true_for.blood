@@ -1,0 +1,770 @@
+namespace breactive
+
+/// Evaluation mode for true_for_all / true_for_any operators.
+@derive(Copy, Eq, Show)
+pub enum TrueForMode {
+    All
+    Any
+}
+
+/// Functor trait testing (item, stream_value) for per-item true_for operators.
+pub trait ItemValuePredicate<T, U> {
+    fn matches_item_value(s: Self, item: T, value: U) -> bool
+}
+
+/// Functor trait creating a per-item ValuePipe stream for CacheTrueForPipe.
+pub trait KeyedStreamFactory<K, T, Sub: ?Discard> {
+    fn make_stream(s: Self, item: T, key: K) -> Sub
+}
+
+/// Metadata returned by TrueForState.apply_source for each item needing a child stream.
+@derive(Copy)
+pub struct TrueForStart<K, T> {
+    pub key: K
+    pub item: T
+    pub generation: u64
+}
+
+@derive(Copy)
+priv struct TrueForEntry<T, U> {
+    item: T
+    latest: Option<U>
+    generation: u64
+}
+
+// ---------- Layer A: Direct item-predicate true_for state machines ----------
+
+/// Layer A state machine tracking true_for_all / true_for_any over cache items directly.
+pub struct CacheTrueForItemState<K, T> {
+    priv items: Map<K, T>
+    priv last: Option<bool>
+    priv mode: TrueForMode
+}
+
+pub fn CacheTrueForItemState.new<K, T>(mode: TrueForMode) -> CacheTrueForItemState<K, T> {
+    CacheTrueForItemState {
+        items: Map.new<K, T>(),
+        last: .None,
+        mode,
+    }
+}
+
+priv fn cache_eval_items<K, T>(s: CacheTrueForItemState<K, T>, pred: T -> bool) -> bool {
+    let mode: TrueForMode = s.mode
+    let result: bool = match mode {
+        .All => true
+        .Any => false
+    }
+    s.items.for_each { _k, item =>
+        let ok: bool = pred(item)
+        match mode {
+            .All => {
+                if !ok {
+                    result = false
+                }
+            }
+            .Any => {
+                if ok {
+                    result = true
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn CacheTrueForItemState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut s: CacheTrueForItemState<K, T>,
+    changes: [CacheChange<K, T>],
+    pred: T -> bool,
+) -> Option<bool> {
+    if changes.is_empty() {
+        return .None
+    }
+    for change in changes {
+        match change {
+            .Add { key, current, .. } | .Update { key, current, .. } | .Refresh { key, current, .. } => {
+                s.items.insert(key.clone(), current.clone())
+            }
+            .Move { .. } => {}
+            .Remove { key, .. } => {
+                let _r: Option<T> = s.items.remove(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.items.clear()
+                } else {
+                    for entry in previous {
+                        let _r: Option<T> = s.items.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+    let next: bool = cache_eval_items(s, pred)
+    if s.last == .Some(next) {
+        .None
+    } else {
+        s.last = .Some(next)
+        .Some(next)
+    }
+}
+
+pub fn CacheTrueForItemState.ensure_initial<K, T>(mut s: CacheTrueForItemState<K, T>) -> Option<bool> {
+    if s.last is .None {
+        let initial: bool = match s.mode {
+            .All => true
+            .Any => false
+        }
+        s.last = .Some(initial)
+        .Some(initial)
+    } else {
+        .None
+    }
+}
+
+/// Layer A state machine tracking true_for_all / true_for_any over list items directly.
+pub struct ListTrueForItemState<T> {
+    priv items: Vec<T>
+    priv last: Option<bool>
+    priv mode: TrueForMode
+}
+
+pub fn ListTrueForItemState.new<T>(mode: TrueForMode) -> ListTrueForItemState<T> {
+    ListTrueForItemState {
+        items: [],
+        last: .None,
+        mode,
+    }
+}
+
+priv fn list_eval_items<T>(s: ListTrueForItemState<T>, pred: T -> bool) -> bool {
+    match s.mode {
+        .All => {
+            for item in s.items {
+                if !pred(item) {
+                    return false
+                }
+            }
+            true
+        }
+        .Any => {
+            for item in s.items {
+                if pred(item) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn ListTrueForItemState.apply_changes_with<T: std.Clone>(
+    mut s: ListTrueForItemState<T>,
+    changes: [ListChange<T>],
+    pred: T -> bool,
+) -> Option<bool> {
+    if changes.is_empty() {
+        return .None
+    }
+    apply_list_changes(mut s.items, changes)
+    let next: bool = list_eval_items(s, pred)
+    if s.last == .Some(next) {
+        .None
+    } else {
+        s.last = .Some(next)
+        .Some(next)
+    }
+}
+
+pub fn ListTrueForItemState.ensure_initial<T>(mut s: ListTrueForItemState<T>) -> Option<bool> {
+    if s.last is .None {
+        let initial: bool = match s.mode {
+            .All => true
+            .Any => false
+        }
+        s.last = .Some(initial)
+        .Some(initial)
+    } else {
+        .None
+    }
+}
+
+// ---------- Layer A: Per-item observable stream true_for state machine ----------
+
+/// Affine state machine reducing per-item ValuePipe streams to one bool.
+/// Items whose child stream has not yet emitted count as false.
+pub struct TrueForState<K, T, U> {
+    priv items: Map<K, TrueForEntry<T, U>>
+    priv last: Option<bool>
+    priv next_generation: u64
+    priv starting: u64
+    priv mode: TrueForMode
+}
+
+pub fn TrueForState.new<K, T, U>(mode: TrueForMode) -> TrueForState<K, T, U> {
+    TrueForState {
+        items: Map.new<K, TrueForEntry<T, U>>(),
+        last: .None,
+        next_generation: 0,
+        starting: 0,
+        mode,
+    }
+}
+
+pub fn TrueForState.len<K, T, U>(s: TrueForState<K, T, U>) -> u64 {
+    s.items.len()
+}
+
+pub fn TrueForState.begin_start<K, T, U>(mut s: TrueForState<K, T, U>) {
+    s.starting += 1
+}
+
+@overflow(wrap)
+priv fn true_for_replace_item<K: std.Clone + std.Eq + std.Hash, T: std.Clone, U>(
+    mut s: TrueForState<K, T, U>,
+    move key: K,
+    move item: T,
+    mut starts: Vec<TrueForStart<K, T>>,
+) {
+    let _old: Option<TrueForEntry<T, U>> = s.items.remove(key)
+    s.next_generation = s.next_generation + 1
+    let gen: u64 = s.next_generation
+    s.items.insert(key.clone(), TrueForEntry {
+        item: item.clone(),
+        latest: .None,
+        generation: gen,
+    })
+    starts.push(TrueForStart { key, item, generation: gen })
+}
+
+/// Applies a source batch and returns items whose per-item child streams must be started.
+pub fn TrueForState.apply_source<K: std.Clone + std.Eq + std.Hash, T: std.Clone, U>(
+    mut s: TrueForState<K, T, U>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> Vec<TrueForStart<K, T>> {
+    let starts: Vec<TrueForStart<K, T>> = []
+    for change in batch.changes {
+        match change {
+            .Add { key, current, .. } | .Update { key, current, .. } => {
+                true_for_replace_item(mut s, key.clone(), current.clone(), mut starts)
+            }
+            .Remove { key, .. } => {
+                let _old: Option<TrueForEntry<T, U>> = s.items.remove(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.items.clear()
+                } else {
+                    for entry in previous {
+                        let _old: Option<TrueForEntry<T, U>> = s.items.remove(entry.key)
+                    }
+                }
+            }
+            .Move { .. } | .Refresh { .. } => {}
+        }
+    }
+    starts
+}
+
+priv fn true_for_eval_distinct<K, T, U>(
+    mut s: TrueForState<K, T, U>,
+    cond: (T, U) -> bool,
+) -> Option<bool> {
+    let mode: TrueForMode = s.mode
+    let next: bool = match mode {
+        .All => true
+        .Any => false
+    }
+    s.items.for_each { _k, entry =>
+        let passed: bool = match entry.latest {
+            .Some(v) => cond(entry.item, v)
+            .None => false
+        }
+        match mode {
+            .All => {
+                if !passed {
+                    next = false
+                }
+            }
+            .Any => {
+                if passed {
+                    next = true
+                }
+            }
+        }
+    }
+    if s.last == .Some(next) {
+        .None
+    } else {
+        s.last = .Some(next)
+        .Some(next)
+    }
+}
+
+/// Records a value from a child stream if generation still matches the live entry.
+pub fn TrueForState.set_latest_with<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Storable>(
+    mut s: TrueForState<K, T, U>,
+    key: K,
+    generation: u64,
+    move value: U,
+    cond: (T, U) -> bool,
+) -> Option<bool> {
+    let matched: bool = match s.items.get_view(key) {
+        .Some(entry) => entry.generation == generation
+        .None => false
+    }
+    if !matched {
+        return .None
+    }
+    if s.items.remove(key) is .Some(entry) {
+        s.items.insert(clone_detached(key), TrueForEntry {
+            item: entry.item,
+            latest: .Some(move value),
+            generation: entry.generation,
+        })
+    }
+    if s.starting > 0 {
+        return .None
+    }
+    true_for_eval_distinct(mut s, cond)
+}
+
+/// Records a value from a child stream (key passed by move) without extra Storable bounds.
+pub fn TrueForState.set_latest_keyed<K: std.Clone + std.Eq + std.Hash, T, U>(
+    mut s: TrueForState<K, T, U>,
+    move key: K,
+    generation: u64,
+    move value: U,
+    cond: (T, U) -> bool,
+) -> Option<bool> {
+    let .Some(entry) = s.items.remove(key) else {
+        return .None
+    }
+    if entry.generation != generation {
+        s.items.insert(move key, move entry)
+        return .None
+    }
+    s.items.insert(move key, TrueForEntry {
+        item: move entry.item,
+        latest: .Some(move value),
+        generation: entry.generation,
+    })
+    if s.starting > 0 {
+        return .None
+    }
+    true_for_eval_distinct(mut s, cond)
+}
+
+/// Finishes a source batch's startup window and evaluates once (zero startup flicker).
+pub fn TrueForState.finish_start_with<K, T, U>(
+    mut s: TrueForState<K, T, U>,
+    cond: (T, U) -> bool,
+) -> Option<bool> {
+    s.starting = std.u64.saturating_sub(s.starting, 1)
+    if s.starting == 0 {
+        true_for_eval_distinct(mut s, cond)
+    } else {
+        .None
+    }
+}
+
+/// Emits the initial empty-state result if no source batch has produced one yet.
+pub fn TrueForState.evaluate_empty_if_needed<K, T, U>(
+    mut s: TrueForState<K, T, U>,
+    cond: (T, U) -> bool,
+) -> Option<bool> {
+    if s.last is .None && s.starting == 0 {
+        true_for_eval_distinct(mut s, cond)
+    } else {
+        .None
+    }
+}
+
+pub fn TrueForState.clear<K, T, U>(mut s: TrueForState<K, T, U>) {
+    s.items.clear()
+}
+
+// ---------- Layer B: Thin generic ValuePipe wrappers ----------
+
+pub linear struct CacheTrueForItemPipe<K, T, P, Pred> {
+    priv pipe: P
+    priv pred: Pred
+    priv state: CacheTrueForItemState<K, T>
+}
+
+pub fn CacheTrueForItemPipe.all<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>>(
+    move pipe: P,
+    move pred: Pred,
+) -> CacheTrueForItemPipe<K, T, P, Pred> {
+    CacheTrueForItemPipe { pipe, pred, state: CacheTrueForItemState.new<K, T>(.All) }
+}
+
+pub fn CacheTrueForItemPipe.any<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>>(
+    move pipe: P,
+    move pred: Pred,
+) -> CacheTrueForItemPipe<K, T, P, Pred> {
+    CacheTrueForItemPipe { pipe, pred, state: CacheTrueForItemState.new<K, T>(.Any) }
+}
+
+pub fn CacheTrueForItemPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred>(
+    p: CacheTrueForItemPipe<K, T, P, Pred>,
+) -> bool {
+    p.state.last is .None || ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_cache_true_for_pred<K: std.Clone + std.Eq + std.Hash, T: std.Clone, Pred: Predicate<T>>(
+    mut st: CacheTrueForItemState<K, T>,
+    changes: [CacheChange<K, T>],
+    pred: Pred,
+) -> Option<bool> {
+    st.apply_changes_with(changes, { item => Predicate.matches(pred, item) })
+}
+
+pub fn CacheTrueForItemPipe.poll<K: std.Clone + std.Eq + std.Hash, T: std.Clone, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>>(
+    mut p: CacheTrueForItemPipe<K, T, P, Pred>,
+) -> Vec<bool> fails { CollectionError } {
+    let out: Vec<bool> = []
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            if apply_cache_true_for_pred(mut p.state, batch.changes.view_of(), p.pred) is .Some(b) {
+                out.push(b)
+            }
+        }
+    }
+    if p.state.ensure_initial() is .Some(b) {
+        out.push(b)
+    }
+    out
+}
+
+pub fn CacheTrueForItemPipe.into_pipe<K, T, P: ?Discard, Pred>(move p: CacheTrueForItemPipe<K, T, P, Pred>) -> P {
+    let CacheTrueForItemPipe { pipe, pred: _pr, state: _st } = p
+    move pipe
+}
+
+pub fn cache_true_for_all_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> bool,
+) -> CacheTrueForItemPipe<K, T, P, FnPredicate<T>> {
+    CacheTrueForItemPipe.all(move pipe, FnPredicate.new(func))
+}
+
+pub fn cache_true_for_any_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> bool,
+) -> CacheTrueForItemPipe<K, T, P, FnPredicate<T>> {
+    CacheTrueForItemPipe.any(move pipe, FnPredicate.new(func))
+}
+
+pub linear struct ListTrueForItemPipe<T, P, Pred> {
+    priv pipe: P
+    priv pred: Pred
+    priv state: ListTrueForItemState<T>
+}
+
+pub fn ListTrueForItemPipe.all<T, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>>(
+    move pipe: P,
+    move pred: Pred,
+) -> ListTrueForItemPipe<T, P, Pred> {
+    ListTrueForItemPipe { pipe, pred, state: ListTrueForItemState.new<T>(.All) }
+}
+
+pub fn ListTrueForItemPipe.any<T, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>>(
+    move pipe: P,
+    move pred: Pred,
+) -> ListTrueForItemPipe<T, P, Pred> {
+    ListTrueForItemPipe { pipe, pred, state: ListTrueForItemState.new<T>(.Any) }
+}
+
+pub fn ListTrueForItemPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, Pred>(
+    p: ListTrueForItemPipe<T, P, Pred>,
+) -> bool {
+    p.state.last is .None || ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_list_true_for_pred<T: std.Clone, Pred: Predicate<T>>(
+    mut st: ListTrueForItemState<T>,
+    changes: [ListChange<T>],
+    pred: Pred,
+) -> Option<bool> {
+    st.apply_changes_with(changes, { item => Predicate.matches(pred, item) })
+}
+
+pub fn ListTrueForItemPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>>(
+    mut p: ListTrueForItemPipe<T, P, Pred>,
+) -> Vec<bool> fails { CollectionError } {
+    let out: Vec<bool> = []
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            if apply_list_true_for_pred(mut p.state, batch.changes.view_of(), p.pred) is .Some(b) {
+                out.push(b)
+            }
+        }
+    }
+    if p.state.ensure_initial() is .Some(b) {
+        out.push(b)
+    }
+    out
+}
+
+pub fn ListTrueForItemPipe.into_pipe<T, P: ?Discard, Pred>(move p: ListTrueForItemPipe<T, P, Pred>) -> P {
+    let ListTrueForItemPipe { pipe, pred: _pr, state: _st } = p
+    move pipe
+}
+
+pub fn list_true_for_all_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> bool,
+) -> ListTrueForItemPipe<T, P, FnPredicate<T>> {
+    ListTrueForItemPipe.all(move pipe, FnPredicate.new(func))
+}
+
+pub fn list_true_for_any_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> bool,
+) -> ListTrueForItemPipe<T, P, FnPredicate<T>> {
+    ListTrueForItemPipe.any(move pipe, FnPredicate.new(func))
+}
+
+/// Linear child subscription record stored in CacheTrueForPipe.
+pub linear struct TrueForChild<K, Sub> {
+    pub key: K
+    pub generation: u64
+    pub pipe: Sub
+}
+
+/// Layer B per-item observable stream true_for_all / true_for_any driver.
+/// Child streams are started before evaluating each source batch (no startup flicker).
+pub linear struct CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond> {
+    priv pipe: P
+    priv factory: Sel
+    priv cond: Cond
+    priv state: TrueForState<K, T, U>
+    priv children: Vec<TrueForChild<K, Sub>>
+}
+
+pub fn CacheTrueForPipe.all<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Cond: ItemValuePredicate<T, U>>(
+    move pipe: P,
+    move factory: Sel,
+    move cond: Cond,
+) -> CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond> {
+    CacheTrueForPipe {
+        pipe,
+        factory,
+        cond,
+        state: TrueForState.new<K, T, U>(.All),
+        children: Vec.new_linear<TrueForChild<K, Sub>>(),
+    }
+}
+
+pub fn CacheTrueForPipe.any<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Cond: ItemValuePredicate<T, U>>(
+    move pipe: P,
+    move factory: Sel,
+    move cond: Cond,
+) -> CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond> {
+    CacheTrueForPipe {
+        pipe,
+        factory,
+        cond,
+        state: TrueForState.new<K, T, U>(.Any),
+        children: Vec.new_linear<TrueForChild<K, Sub>>(),
+    }
+}
+
+priv fn tf_set_latest_cond<K: std.Clone + std.Eq + std.Hash, T, U, Cond: ItemValuePredicate<T, U>>(
+    mut st: TrueForState<K, T, U>,
+    move key: K,
+    gen: u64,
+    move value: U,
+    cond: Cond,
+) -> Option<bool> {
+    st.set_latest_keyed(move key, gen, move value, { item, val => ItemValuePredicate.matches_item_value(cond, item, val) })
+}
+
+priv fn tf_finish_start_cond<K, T, U, Cond: ItemValuePredicate<T, U>>(
+    mut st: TrueForState<K, T, U>,
+    cond: Cond,
+) -> Option<bool> {
+    st.finish_start_with { item, val => ItemValuePredicate.matches_item_value(cond, item, val) }
+}
+
+priv fn tf_empty_cond<K, T, U, Cond: ItemValuePredicate<T, U>>(
+    mut st: TrueForState<K, T, U>,
+    cond: Cond,
+) -> Option<bool> {
+    st.evaluate_empty_if_needed { item, val => ItemValuePredicate.matches_item_value(cond, item, val) }
+}
+
+pub fn CacheTrueForPipe.has_pending<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: ?Discard, Cond>(
+    p: CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond>,
+) -> bool {
+    if p.state.last is .None || ChangePipe.has_pending(p.pipe) {
+        return true
+    }
+    let children_view: [TrueForChild<K, Sub>] = Vec.view_linear(p.children)
+    for child in children_view {
+        if ValuePipe.has_pending(child.pipe) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + std.Storable + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Cond: ItemValuePredicate<T, U>>(
+    mut p: CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond>,
+    close_child: (move Sub) -> (),
+) -> Vec<bool> fails { CollectionError } {
+    let out: Vec<bool> = []
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            p.state.begin_start()
+            let starts: Vec<TrueForStart<K, T>> = p.state.apply_source(batch)
+            let old_children: Vec<TrueForChild<K, Sub>> = std.mem.replace(mut p.children, Vec.new_linear<TrueForChild<K, Sub>>())
+            let kept: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
+            loop {
+                let .Ok(child) = (try { Vec.pop_linear(mut old_children)? }) else {
+                    break
+                }
+                let alive: bool = match p.state.items.get_view(child.key) {
+                    .Some(entry) => entry.generation == child.generation
+                    .None => false
+                }
+                if alive {
+                    Vec.push_linear(mut kept, move child)
+                } else {
+                    let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+                    close_child(move child_pipe)
+                }
+            }
+            Vec.drain_with(move old_children) { move child =>
+                let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+                close_child(move child_pipe)
+            }
+            let old_empty: Vec<TrueForChild<K, Sub>> = std.mem.replace(mut p.children, move kept)
+            Vec.drain_with(move old_empty) { move child =>
+                let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+                close_child(move child_pipe)
+            }
+            for start in move starts {
+                let sub: Sub = KeyedStreamFactory.make_stream(p.factory, start.item, start.key)
+                let poll_res: Result<Vec<U>, ReactiveError> = try {
+                    ValuePipe.poll_values(mut sub)?
+                }
+                let vals: Vec<U> = match move poll_res {
+                    .Ok(vs) => move vs
+                    .Err(e) => {
+                        close_child(move sub)
+                        match e {
+                            .Poisoned => fail .Poisoned
+                            .Cycle => fail .NestedUpdate
+                            .Disposed => fail .Disposed
+                            .External(_) => fail .Poisoned
+                        }
+                    }
+                }
+                for v in move vals {
+                    let _ign: Option<bool> = tf_set_latest_cond(
+                        mut p.state,
+                        start.key.clone(),
+                        start.generation,
+                        move v,
+                        p.cond,
+                    )
+                }
+                Vec.push_linear(mut p.children, TrueForChild {
+                    key: move start.key,
+                    generation: start.generation,
+                    pipe: move sub,
+                })
+            }
+            if tf_finish_start_cond(mut p.state, p.cond) is .Some(b) {
+                out.push(b)
+            }
+        }
+    }
+    let active: Vec<TrueForChild<K, Sub>> = std.mem.replace(mut p.children, Vec.new_linear<TrueForChild<K, Sub>>())
+    let next_active: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
+    let first_err: Option<CollectionError> = .None
+    loop {
+        let .Ok(child) = (try { Vec.pop_linear(mut active)? }) else {
+            break
+        }
+        if first_err is .None && ValuePipe.has_pending(child.pipe) {
+            let poll_res: Result<Vec<U>, ReactiveError> = try {
+                ValuePipe.poll_values(mut child.pipe)?
+            }
+            match move poll_res {
+                .Ok(vals) => {
+                    for v in move vals {
+                        if tf_set_latest_cond(
+                            mut p.state,
+                            child.key.clone(),
+                            child.generation,
+                            move v,
+                            p.cond,
+                        ) is .Some(b) {
+                            out.push(b)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    first_err = .Some(match e {
+                        .Poisoned => .Poisoned
+                        .Cycle => .NestedUpdate
+                        .Disposed => .Disposed
+                        .External(_) => .Poisoned
+                    })
+                }
+            }
+        }
+        Vec.push_linear(mut next_active, move child)
+    }
+    Vec.drain_with(move active) { move child =>
+        let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+        close_child(move child_pipe)
+    }
+    let empty_old: Vec<TrueForChild<K, Sub>> = std.mem.replace(mut p.children, move next_active)
+    Vec.drain_with(move empty_old) { move child =>
+        let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+        close_child(move child_pipe)
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+    if tf_empty_cond(mut p.state, p.cond) is .Some(b) {
+        out.push(b)
+    }
+    out
+}
+
+pub fn CacheTrueForPipe.close<K, T, U, P: ?Discard, Sub: ?Discard, Sel: ?Discard, Cond>(
+    move p: CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond>,
+    close_child: (move Sub) -> (),
+    close_factory: (move Sel) -> (),
+) -> P {
+    let CacheTrueForPipe { pipe, factory, cond: _c, state: _st, children } = p
+    Vec.drain_with(move children) { move child =>
+        let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+        close_child(move child_pipe)
+    }
+    close_factory(move factory)
+    move pipe
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T: std.Clone, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for CacheTrueForItemPipe<K, T, P, Pred> {
+    fn has_pending(s: CacheTrueForItemPipe<K, T, P, Pred>) -> bool { CacheTrueForItemPipe.has_pending(s) }
+    fn poll_values(mut s: CacheTrueForItemPipe<K, T, P, Pred>) -> Vec<bool> fails { ReactiveError } {
+        CacheTrueForItemPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for ListTrueForItemPipe<T, P, Pred> {
+    fn has_pending(s: ListTrueForItemPipe<T, P, Pred>) -> bool { ListTrueForItemPipe.has_pending(s) }
+    fn poll_values(mut s: ListTrueForItemPipe<T, P, Pred>) -> Vec<bool> fails { ReactiveError } {
+        ListTrueForItemPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}

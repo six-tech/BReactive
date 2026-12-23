@@ -1,0 +1,2167 @@
+namespace breactive
+
+/// Join matching mode shared by CacheJoin and CacheJoinMany.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum JoinKind {
+    Inner
+    Left
+    Right
+    Full
+}
+
+priv fn ops_join_allows(kind: JoinKind, has_left: bool, has_right: bool) -> bool {
+    match kind {
+        .Inner => has_left && has_right
+        .Left => has_left
+        .Right => has_right
+        .Full => has_left || has_right
+    }
+}
+
+/// Functor trait projecting a joined pair for Layer B CacheJoinPipe.
+pub trait JoinMapper<K, L, R, U> {
+    fn join_map(s: Self, key: K, left: Option<view L>, right: Option<view R>) -> Option<U> from {}
+}
+
+/// Stateless single-thread fn wrapper implementing JoinMapper.
+@derive(Copy)
+pub struct FnJoinMapper<K, L, R, U> {
+    pub func: fn(K, Option<view L>, Option<view R>) -> Option<U>
+}
+
+pub fn FnJoinMapper.new<K, L, R, U>(
+    func: fn(K, Option<view L>, Option<view R>) -> Option<U>,
+) -> FnJoinMapper<K, L, R, U> {
+    FnJoinMapper { func }
+}
+
+impl<K, L, R, U: std.Clone + std.Storable> JoinMapper<K, L, R, U> for FnJoinMapper<K, L, R, U> {
+    fn join_map(
+        s: FnJoinMapper<K, L, R, U>,
+        key: K,
+        left: Option<view L>,
+        right: Option<view R>,
+    ) -> Option<U> {
+        let f: fn(K, Option<view L>, Option<view R>) -> Option<U> = s.func
+        match f(key, left, right) {
+            .Some(u) => .Some(clone_detached(u))
+            .None => .None
+        }
+    }
+}
+
+/// Functor trait projecting a left item paired with its live right group for Layer B CacheJoinManyPipe.
+pub trait JoinManyMapper<K, L, RK, R, U> {
+    fn join_many_map(
+        s: Self,
+        key: K,
+        left: Option<view L>,
+        group: LiveCacheGroup<RK, R, K>,
+    ) -> Option<U> from {}
+}
+
+/// Stateless single-thread fn wrapper implementing JoinManyMapper.
+@derive(Copy)
+pub struct FnJoinManyMapper<K, L, RK, R, U> {
+    pub func: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>
+}
+
+pub fn FnJoinManyMapper.new<K, L, RK, R, U>(
+    func: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> FnJoinManyMapper<K, L, RK, R, U> {
+    FnJoinManyMapper { func }
+}
+
+impl<K, L, RK, R, U: std.Clone + std.Storable> JoinManyMapper<K, L, RK, R, U>
+    for FnJoinManyMapper<K, L, RK, R, U>
+{
+    fn join_many_map(
+        s: FnJoinManyMapper<K, L, RK, R, U>,
+        key: K,
+        left: Option<view L>,
+        group: LiveCacheGroup<RK, R, K>,
+    ) -> Option<U> {
+        let f: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U> = s.func
+        match f(key, left, group) {
+            .Some(u) => .Some(clone_detached(u))
+            .None => .None
+        }
+    }
+}
+
+priv fn ops_join_keeps_order<K: std.Eq + std.Hash, T>(
+    order: KeyOrder<K>,
+    changes: [CacheChange<K, T>],
+) -> bool {
+    for change in changes {
+        match change {
+            .Update { key, current_index, .. } => {
+                let .Some(existing) = order.index_of(key) else {
+                    return false
+                }
+                if current_index is .Some(ci) {
+                    if ci != existing {
+                        return false
+                    }
+                }
+            }
+            .Refresh { key, current_index, .. } => {
+                let .Some(existing) = order.index_of(key) else {
+                    return false
+                }
+                if current_index is .Some(ci) {
+                    if ci != existing {
+                        return false
+                    }
+                }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn ops_join_upsert_affected<K: std.Clone + std.Eq + std.Hash>(
+    mut keys: Vec<K>,
+    mut refreshes: Vec<bool>,
+    mut seen: Map<K, u64>,
+    key: K,
+    refresh: bool,
+) {
+    if seen.get_view(key) is .Some(idx_v) {
+        let idx: u64 = idx_v.to_owned()
+        refreshes[idx] = refresh
+    } else {
+        let idx: u64 = keys.len()
+        seen.insert(key.clone(), idx)
+        keys.push(key.clone())
+        refreshes.push(refresh)
+    }
+}
+
+priv fn ops_join_collect_affected<K: std.Clone + std.Eq + std.Hash, T>(
+    items: Map<K, T>,
+    order: KeyOrder<K>,
+    changes: [CacheChange<K, T>],
+    mut keys: Vec<K>,
+    mut refreshes: Vec<bool>,
+    mut seen: Map<K, u64>,
+) {
+    keys.clear()
+    refreshes.clear()
+    seen.clear()
+    for change in changes {
+        match change {
+            .Add { key, .. } => ops_join_upsert_affected(mut keys, mut refreshes, mut seen, key.clone(), false)
+            .Update { key, .. } => ops_join_upsert_affected(mut keys, mut refreshes, mut seen, key.clone(), false)
+            .Remove { key, .. } => ops_join_upsert_affected(mut keys, mut refreshes, mut seen, key.clone(), false)
+            .Refresh { key, .. } => ops_join_upsert_affected(mut keys, mut refreshes, mut seen, key.clone(), true)
+            .Move { key, .. } => ops_join_upsert_affected(mut keys, mut refreshes, mut seen, key.clone(), false)
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let ks: [K] = order.as_slice()
+                    for k in ks {
+                        if items.contains(k) {
+                            ops_join_upsert_affected(mut keys, mut refreshes, mut seen, k.clone(), false)
+                        }
+                    }
+                } else {
+                    for entry in previous {
+                        ops_join_upsert_affected(mut keys, mut refreshes, mut seen, entry.key.clone(), false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ops_join_build_ranks<K: std.Clone + std.Eq + std.Hash>(
+    desired: [K],
+    mut ranks: Map<K, u64>,
+) {
+    ranks.clear()
+    ranks.reserve(desired.len())
+    for i in 0..desired.len() {
+        ranks.insert(desired[i].clone(), i)
+    }
+}
+
+priv fn ops_join_provisional_index<K: std.Eq + std.Hash>(
+    order: KeyOrder<K>,
+    ranks: Map<K, u64>,
+    key: K,
+) -> u64 {
+    let .Some(rank_v) = ranks.get_view(key) else {
+        return order.len()
+    }
+    let rank: u64 = rank_v.to_owned()
+    let existing: [K] = order.as_slice()
+    let n: u64 = existing.len()
+    if n == 0 {
+        return 0
+    }
+    if ranks.get_view(existing[n - 1]) is .Some(last_v) {
+        if last_v.to_owned() < rank {
+            return n
+        }
+    }
+    for i in 0..n {
+        if ranks.get_view(existing[i]) is .Some(rv) {
+            if rv.to_owned() > rank {
+                return i
+            }
+        }
+    }
+    n
+}
+
+priv fn ops_join_reorder_result<K: std.Clone + std.Eq + std.Hash, U: std.Clone>(
+    mut result_items: Map<K, U>,
+    mut result_order: KeyOrder<K>,
+    desired: [K],
+    mut out: Vec<CacheChange<K, U>>,
+) {
+    for target_idx in 0..desired.len() {
+        let key: K = desired[target_idx].clone()
+        if result_order.index_of(key) is .Some(prev_idx) {
+            if prev_idx != target_idx {
+                let final_idx: u64 = result_order.move_to(prev_idx, target_idx)
+                if final_idx != prev_idx {
+                    if result_items.get_cloned(key) is .Some(val) {
+                        out.push(.Move {
+                            key: move key,
+                            current: move val,
+                            current_index: final_idx,
+                            previous_index: prev_idx,
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Affine incremental 1:1 keyed cache join with reusable scratch Vec/Map buffers (Trap 2).
+/// Steady-state in-place updates via apply_left_into / apply_right_into perform zero heap allocations.
+pub struct CacheJoin<K, L, R, U> {
+    pub kind: JoinKind
+    priv left_items: Map<K, L>
+    priv left_order: KeyOrder<K>
+    priv right_items: Map<K, R>
+    priv right_order: KeyOrder<K>
+    priv result_items: Map<K, U>
+    priv result_order: KeyOrder<K>
+    priv version: u64
+    priv scratch_affected_keys: Vec<K>
+    priv scratch_affected_refresh: Vec<bool>
+    priv scratch_affected_seen: Map<K, u64>
+    priv scratch_desired: Vec<K>
+    priv scratch_ranks: Map<K, u64>
+}
+
+pub fn CacheJoin.new<K, L, R, U>(kind: JoinKind) -> CacheJoin<K, L, R, U> {
+    CacheJoin {
+        kind,
+        left_items: Map.new<K, L>(),
+        left_order: KeyOrder.new<K>(),
+        right_items: Map.new<K, R>(),
+        right_order: KeyOrder.new<K>(),
+        result_items: Map.new<K, U>(),
+        result_order: KeyOrder.new<K>(),
+        version: 0,
+        scratch_affected_keys: [],
+        scratch_affected_refresh: [],
+        scratch_affected_seen: Map.new<K, u64>(),
+        scratch_desired: [],
+        scratch_ranks: Map.new<K, u64>(),
+    }
+}
+
+pub fn CacheJoin.with_capacity<K, L, R, U>(kind: JoinKind, cap: u64) -> CacheJoin<K, L, R, U> {
+    CacheJoin {
+        kind,
+        left_items: Map.with_capacity<K, L>(cap),
+        left_order: KeyOrder.with_capacity<K>(cap),
+        right_items: Map.with_capacity<K, R>(cap),
+        right_order: KeyOrder.with_capacity<K>(cap),
+        result_items: Map.with_capacity<K, U>(cap),
+        result_order: KeyOrder.with_capacity<K>(cap),
+        version: 0,
+        scratch_affected_keys: Vec.with_capacity<K>(cap),
+        scratch_affected_refresh: Vec.with_capacity<bool>(cap),
+        scratch_affected_seen: Map.with_capacity<K, u64>(cap),
+        scratch_desired: Vec.with_capacity<K>(cap),
+        scratch_ranks: Map.with_capacity<K, u64>(cap),
+    }
+}
+
+pub fn CacheJoin.reserve_scratch<K, L, R, U>(mut j: CacheJoin<K, L, R, U>, cap: u64) {
+    j.scratch_affected_keys.reserve(cap)
+    j.scratch_affected_refresh.reserve(cap)
+    j.scratch_affected_seen.reserve(cap)
+    j.scratch_desired.reserve(cap)
+    j.scratch_ranks.reserve(cap)
+}
+
+pub fn CacheJoin.inner<K, L, R, U>() -> CacheJoin<K, L, R, U> {
+    CacheJoin.new(.Inner)
+}
+
+pub fn CacheJoin.left<K, L, R, U>() -> CacheJoin<K, L, R, U> {
+    CacheJoin.new(.Left)
+}
+
+pub fn CacheJoin.right<K, L, R, U>() -> CacheJoin<K, L, R, U> {
+    CacheJoin.new(.Right)
+}
+
+pub fn CacheJoin.full<K, L, R, U>() -> CacheJoin<K, L, R, U> {
+    CacheJoin.new(.Full)
+}
+
+pub fn CacheJoin.len<K, L, R, U>(j: CacheJoin<K, L, R, U>) -> u64 {
+    j.result_items.len()
+}
+
+pub fn CacheJoin.is_empty<K, L, R, U>(j: CacheJoin<K, L, R, U>) -> bool {
+    j.result_items.is_empty()
+}
+
+pub fn CacheJoin.version<K, L, R, U>(j: CacheJoin<K, L, R, U>) -> u64 {
+    j.version
+}
+
+pub fn CacheJoin.lookup<K: std.Eq + std.Hash, L, R, U: std.Clone>(
+    j: CacheJoin<K, L, R, U>,
+    key: K,
+) -> Option<U> {
+    j.result_items.get_cloned(key)
+}
+
+pub fn CacheJoin.lookup_view<K: std.Eq + std.Hash, L, R, U>(
+    j: CacheJoin<K, L, R, U>,
+    key: K,
+) -> Option<view U> from { j } {
+    j.result_items.get_view(key)
+}
+
+pub fn CacheJoin.keys<K: std.Clone, L, R, U>(j: CacheJoin<K, L, R, U>) -> Vec<K> {
+    j.result_order.to_vec()
+}
+
+pub fn CacheJoin.key_values<K: std.Clone + std.Eq + std.Hash, L, R, U: std.Clone>(
+    j: CacheJoin<K, L, R, U>,
+) -> Vec<CacheEntry<K, U>> {
+    let ks: Vec<K> = j.result_order.to_vec()
+    let out: Vec<CacheEntry<K, U>> = Vec.with_capacity<CacheEntry<K, U>>(ks.len())
+    for k in move ks {
+        if j.result_items.get_cloned(k) is .Some(v) {
+            out.push(CacheEntry.new(move k, move v))
+        }
+    }
+    out
+}
+
+priv fn ops_join_fill_desired<K: std.Clone + std.Eq + std.Hash, L, R, U>(
+    j: CacheJoin<K, L, R, U>,
+    mut out: Vec<K>,
+) {
+    out.clear()
+    match j.kind {
+        .Inner => {
+            let ls: Vec<K> = j.left_order.to_vec()
+            for k in move ls {
+                if j.right_items.contains(k) {
+                    out.push(move k)
+                }
+            }
+        }
+        .Left => {
+            let ls: Vec<K> = j.left_order.to_vec()
+            Vec.append_move(mut out, move ls)
+        }
+        .Right => {
+            let rs: Vec<K> = j.right_order.to_vec()
+            Vec.append_move(mut out, move rs)
+        }
+        .Full => {
+            let ls: Vec<K> = j.left_order.to_vec()
+            Vec.append_move(mut out, move ls)
+            let rs: Vec<K> = j.right_order.to_vec()
+            for k in move rs {
+                if !j.left_items.contains(k) {
+                    out.push(move k)
+                }
+            }
+        }
+    }
+}
+
+priv fn ops_join_apply_desired_entry<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    key: K,
+    is_refresh: bool,
+    move desired: Option<U>,
+    ranks_ready: bool,
+    mut out: Vec<CacheChange<K, U>>,
+) -> (bool, bool) {
+    let had_prev: bool = j.result_items.contains(key)
+    let next_ranks_ready: bool = ranks_ready
+    match (had_prev, desired) {
+        (false, .None) => (false, next_ranks_ready)
+        (true, .None) => {
+            let prev_idx: Option<u64> = j.result_order.remove(key)
+            if j.result_items.remove(key) is .Some(prev) {
+                out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
+                (true, next_ranks_ready)
+            } else {
+                (false, next_ranks_ready)
+            }
+        }
+        (false, .Some(cur)) => {
+            if !next_ranks_ready {
+                ops_join_fill_desired(j, mut j.scratch_desired)
+                ops_join_build_ranks(j.scratch_desired.view_of(), mut j.scratch_ranks)
+                next_ranks_ready = true
+            }
+            let idx: u64 = ops_join_provisional_index(j.result_order, j.scratch_ranks, key)
+            let _pos: u64 = j.result_order.insert(idx, key.clone())
+            j.result_items.insert(key.clone(), cur.clone())
+            out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+            (true, next_ranks_ready)
+        }
+        (true, .Some(cur)) => {
+            let prev_idx: Option<u64> = j.result_order.index_of(key)
+            let differs: bool = match j.result_items.get_view(key) {
+                .Some(prev_v) => prev_v != cur
+                .None => true
+            }
+            if differs {
+                let prev_opt: Option<U> = j.result_items.get_cloned(key)
+                j.result_items.insert(key.clone(), cur.clone())
+                if prev_opt is .Some(prev) {
+                    out.push(.Update {
+                        key: key.clone(),
+                        current: move cur,
+                        previous: move prev,
+                        current_index: prev_idx,
+                        previous_index: prev_idx,
+                    })
+                }
+            } else if is_refresh {
+                out.push(.Refresh {
+                    key: key.clone(),
+                    current: move cur,
+                    current_index: prev_idx,
+                })
+            }
+            (false, next_ranks_ready)
+        }
+    }
+}
+
+priv fn ops_join_update_affected_with_desired<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    keeps_order: bool,
+    desired_list: [Option<U>],
+    mut out: Vec<CacheChange<K, U>>,
+) {
+    let ranks_ready: bool = false
+    let keys_changed: bool = false
+    for i in 0..j.scratch_affected_keys.len() {
+        let key: K = j.scratch_affected_keys[i].clone()
+        let is_refresh: bool = j.scratch_affected_refresh[i]
+        let desired: Option<U> = desired_list[i].clone()
+        let (changed, rr): (bool, bool) = ops_join_apply_desired_entry(mut j, key, is_refresh, move desired, ranks_ready, mut out)
+        keys_changed = keys_changed || changed
+        ranks_ready = rr
+    }
+    if !keeps_order || keys_changed {
+        if !ranks_ready {
+            ops_join_fill_desired(j, mut j.scratch_desired)
+        }
+        ops_join_reorder_result(mut j.result_items, mut j.result_order, j.scratch_desired.view_of(), mut out)
+    }
+}
+
+priv fn ops_join_update_affected<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    keeps_order: bool,
+    mut out: Vec<CacheChange<K, U>>,
+    selector: (K, Option<view L>, Option<view R>) -> Option<U>,
+) {
+    let ranks_ready: bool = false
+    let keys_changed: bool = false
+    for i in 0..j.scratch_affected_keys.len() {
+        let key: K = j.scratch_affected_keys[i].clone()
+        let is_refresh: bool = j.scratch_affected_refresh[i]
+        let left_v: Option<view L> = j.left_items.get_view(key)
+        let right_v: Option<view R> = j.right_items.get_view(key)
+        let desired: Option<U> = if ops_join_allows(j.kind, left_v.is_some(), right_v.is_some()) {
+            selector(key, left_v, right_v)
+        } else {
+            .None
+        }
+        let (changed, rr): (bool, bool) = ops_join_apply_desired_entry(mut j, key, is_refresh, move desired, ranks_ready, mut out)
+        keys_changed = keys_changed || changed
+        ranks_ready = rr
+    }
+    if !keeps_order || keys_changed {
+        if !ranks_ready {
+            ops_join_fill_desired(j, mut j.scratch_desired)
+        }
+        ops_join_reorder_result(mut j.result_items, mut j.result_order, j.scratch_desired.view_of(), mut out)
+    }
+}
+
+priv fn ops_join_apply_left_batch<K: std.Clone + std.Eq + std.Hash, L: std.Clone, R, U>(
+    mut j: CacheJoin<K, L, R, U>,
+    changes: [CacheChange<K, L>],
+) {
+    j.scratch_affected_keys.clear()
+    j.scratch_affected_refresh.clear()
+    j.scratch_affected_seen.clear()
+    for change in changes {
+        match change {
+            .Add { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Update { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Remove { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Refresh { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), true)
+            .Move { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let ks: Vec<K> = j.left_order.to_vec()
+                    for k in move ks {
+                        if j.left_items.contains(k) {
+                            ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, k.clone(), false)
+                        }
+                    }
+                } else {
+                    for entry in previous {
+                        ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, entry.key.clone(), false)
+                    }
+                }
+            }
+        }
+    }
+    apply_cache_changes(mut j.left_items, mut j.left_order, changes)
+}
+
+priv fn ops_join_apply_right_batch<K: std.Clone + std.Eq + std.Hash, L, R: std.Clone, U>(
+    mut j: CacheJoin<K, L, R, U>,
+    changes: [CacheChange<K, R>],
+) {
+    j.scratch_affected_keys.clear()
+    j.scratch_affected_refresh.clear()
+    j.scratch_affected_seen.clear()
+    for change in changes {
+        match change {
+            .Add { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Update { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Remove { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Refresh { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), true)
+            .Move { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let ks: Vec<K> = j.right_order.to_vec()
+                    for k in move ks {
+                        if j.right_items.contains(k) {
+                            ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, k.clone(), false)
+                        }
+                    }
+                } else {
+                    for entry in previous {
+                        ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, entry.key.clone(), false)
+                    }
+                }
+            }
+        }
+    }
+    apply_cache_changes(mut j.right_items, mut j.right_order, changes)
+}
+
+/// Applies a left batch into CacheJoin, appending result deltas to out with zero steady-state allocs.
+pub fn CacheJoin.apply_left_into<
+    K: std.Clone + std.Eq + std.Hash,
+    L: std.Clone,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    batch: ChangeSet<CacheChange<K, L>>,
+    mut out: Vec<CacheChange<K, U>>,
+    selector: (K, Option<view L>, Option<view R>) -> Option<U>,
+) -> u64 {
+    if batch.is_empty() {
+        return 0
+    }
+    let start_len: u64 = out.len()
+    if batch.version > j.version {
+        j.version = batch.version
+    }
+    let keeps_order: bool = ops_join_keeps_order(j.left_order, batch.changes.view_of())
+    ops_join_apply_left_batch(mut j, batch.changes.view_of())
+    ops_join_update_affected(mut j, keeps_order, mut out, selector)
+    out.len() - start_len
+}
+
+/// Applies a right batch into CacheJoin, appending result deltas to out with zero steady-state allocs.
+pub fn CacheJoin.apply_right_into<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    R: std.Clone,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    batch: ChangeSet<CacheChange<K, R>>,
+    mut out: Vec<CacheChange<K, U>>,
+    selector: (K, Option<view L>, Option<view R>) -> Option<U>,
+) -> u64 {
+    if batch.is_empty() {
+        return 0
+    }
+    let start_len: u64 = out.len()
+    if batch.version > j.version {
+        j.version = batch.version
+    }
+    let keeps_order: bool = ops_join_keeps_order(j.right_order, batch.changes.view_of())
+    ops_join_apply_right_batch(mut j, batch.changes.view_of())
+    ops_join_update_affected(mut j, keeps_order, mut out, selector)
+    out.len() - start_len
+}
+
+pub fn CacheJoin.apply_left<
+    K: std.Clone + std.Eq + std.Hash,
+    L: std.Clone,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    batch: ChangeSet<CacheChange<K, L>>,
+    selector: (K, Option<view L>, Option<view R>) -> Option<U>,
+) -> ChangeSet<CacheChange<K, U>> {
+    let ver: u64 = batch.version
+    let out: Vec<CacheChange<K, U>> = []
+    let _n: u64 = j.apply_left_into(batch, mut out, selector)
+    ChangeSet.new(move out, ver)
+}
+
+pub fn CacheJoin.apply_right<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    R: std.Clone,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoin<K, L, R, U>,
+    batch: ChangeSet<CacheChange<K, R>>,
+    selector: (K, Option<view L>, Option<view R>) -> Option<U>,
+) -> ChangeSet<CacheChange<K, U>> {
+    let ver: u64 = batch.version
+    let out: Vec<CacheChange<K, U>> = []
+    let _n: u64 = j.apply_right_into(batch, mut out, selector)
+    ChangeSet.new(move out, ver)
+}
+
+@derive(Copy)
+priv struct JoinRightEntry<K, R> {
+    group_key: K
+    item: R
+}
+
+priv struct JoinGroupSlot<RK, R, K> {
+    occupied: bool
+    group: LiveCacheGroup<RK, R, K>
+    pending: Vec<CacheChange<RK, R>>
+    is_dirty: bool
+}
+
+/// Affine incremental 1:N join_many operator reusing LiveCacheGroup and scratch Vec buffers.
+pub struct CacheJoinMany<K, L, RK, R, U> {
+    pub kind: JoinKind
+    priv left_items: Map<K, L>
+    priv left_order: KeyOrder<K>
+    priv right_items: Map<RK, JoinRightEntry<K, R>>
+    priv right_order: KeyOrder<RK>
+    priv group_map: Map<K, u64>
+    priv group_order: KeyOrder<K>
+    priv group_slots: Vec<JoinGroupSlot<RK, R, K>>
+    priv free_slots: Vec<u64>
+    priv next_group_id: u64
+    priv result_items: Map<K, U>
+    priv result_order: KeyOrder<K>
+    priv version: u64
+    priv dirty_slots: Vec<u64>
+    priv scratch_affected_keys: Vec<K>
+    priv scratch_affected_refresh: Vec<bool>
+    priv scratch_affected_seen: Map<K, u64>
+    priv scratch_desired: Vec<K>
+    priv scratch_ranks: Map<K, u64>
+    priv scratch_clear_rks: Vec<RK>
+}
+
+pub fn CacheJoinMany.new<K, L, RK, R, U>(kind: JoinKind) -> CacheJoinMany<K, L, RK, R, U> {
+    CacheJoinMany {
+        kind,
+        left_items: Map.new<K, L>(),
+        left_order: KeyOrder.new<K>(),
+        right_items: Map.new<RK, JoinRightEntry<K, R>>(),
+        right_order: KeyOrder.new<RK>(),
+        group_map: Map.new<K, u64>(),
+        group_order: KeyOrder.new<K>(),
+        group_slots: [],
+        free_slots: [],
+        next_group_id: 1,
+        result_items: Map.new<K, U>(),
+        result_order: KeyOrder.new<K>(),
+        version: 0,
+        dirty_slots: [],
+        scratch_affected_keys: [],
+        scratch_affected_refresh: [],
+        scratch_affected_seen: Map.new<K, u64>(),
+        scratch_desired: [],
+        scratch_ranks: Map.new<K, u64>(),
+        scratch_clear_rks: [],
+    }
+}
+
+pub fn CacheJoinMany.len<K, L, RK, R, U>(j: CacheJoinMany<K, L, RK, R, U>) -> u64 {
+    j.result_items.len()
+}
+
+pub fn CacheJoinMany.is_empty<K, L, RK, R, U>(j: CacheJoinMany<K, L, RK, R, U>) -> bool {
+    j.result_items.is_empty()
+}
+
+pub fn CacheJoinMany.group_count<K, L, RK, R, U>(j: CacheJoinMany<K, L, RK, R, U>) -> u64 {
+    j.group_map.len()
+}
+
+pub fn CacheJoinMany.lookup<K: std.Eq + std.Hash, L, RK, R, U: std.Clone>(
+    j: CacheJoinMany<K, L, RK, R, U>,
+    key: K,
+) -> Option<U> {
+    j.result_items.get_cloned(key)
+}
+
+pub fn CacheJoinMany.keys<K: std.Clone, L, RK, R, U>(j: CacheJoinMany<K, L, RK, R, U>) -> Vec<K> {
+    j.result_order.to_vec()
+}
+
+pub fn CacheJoinMany.key_values<K: std.Clone + std.Eq + std.Hash, L, RK, R, U: std.Clone>(
+    j: CacheJoinMany<K, L, RK, R, U>,
+) -> Vec<CacheEntry<K, U>> {
+    let ks: Vec<K> = j.result_order.to_vec()
+    let out: Vec<CacheEntry<K, U>> = Vec.with_capacity<CacheEntry<K, U>>(ks.len())
+    for k in move ks {
+        if j.result_items.get_cloned(k) is .Some(v) {
+            out.push(CacheEntry.new(move k, move v))
+        }
+    }
+    out
+}
+
+pub fn CacheJoinMany.group_view<K: std.Eq + std.Hash, L, RK, R, U>(
+    j: CacheJoinMany<K, L, RK, R, U>,
+    key: K,
+) -> Option<view LiveCacheGroup<RK, R, K>> from { j } {
+    let slot_idx: u64 = j.group_map.get_view(key)?.to_owned()
+    if j.group_slots[slot_idx].occupied {
+        .Some(j.group_slots[slot_idx].group)
+    } else {
+        .None
+    }
+}
+
+pub fn CacheJoinMany.drain_group_batches<K: std.Clone, L, RK: std.Storable, R: std.Storable, U>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+) -> Vec<GroupMemberBatch<K, CacheChange<RK, R>>> {
+    let out: Vec<GroupMemberBatch<K, CacheChange<RK, R>>> = []
+    let dirty: Vec<u64> = std.mem.take(mut j.dirty_slots)
+    for slot_idx in move dirty {
+        if slot_idx < j.group_slots.len() {
+            let pending: Vec<CacheChange<RK, R>> = std.mem.take(mut j.group_slots[slot_idx].pending)
+            j.group_slots[slot_idx].is_dirty = false
+            if !pending.is_empty() && j.group_slots[slot_idx].occupied {
+                let gid: u64 = j.group_slots[slot_idx].group.id
+                let gk: K = j.group_slots[slot_idx].group.key.clone()
+                out.push(GroupMemberBatch.new(gid, move gk, ChangeSet.new(move pending, j.version)))
+            }
+        }
+    }
+    out
+}
+
+priv fn ops_jm_mark_dirty<K, L, RK, R, U>(mut j: CacheJoinMany<K, L, RK, R, U>, slot_idx: u64) {
+    if !j.group_slots[slot_idx].is_dirty {
+        j.group_slots[slot_idx].is_dirty = true
+        j.dirty_slots.push(slot_idx)
+    }
+}
+
+priv fn ops_jm_get_or_create_group<K: std.Clone + std.Eq + std.Hash, L, RK, R, U>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    group_key: K,
+) -> u64 {
+    if j.group_map.get_view(group_key) is .Some(existing_v) {
+        return existing_v.to_owned()
+    }
+    let gid: u64 = j.next_group_id
+    j.next_group_id += 1
+    let _p: u64 = j.group_order.push(group_key.clone())
+    let slot_idx: u64 = match j.free_slots.try_pop() {
+        .Some(recycled) => {
+            j.group_slots[recycled].occupied = true
+            j.group_slots[recycled].group.id = gid
+            j.group_slots[recycled].group.key = group_key.clone()
+            j.group_slots[recycled].group.items.clear()
+            j.group_slots[recycled].group.order.clear()
+            j.group_slots[recycled].group.version = j.version
+            j.group_slots[recycled].pending.clear()
+            j.group_slots[recycled].is_dirty = false
+            recycled
+        }
+        .None => {
+            let idx: u64 = j.group_slots.len()
+            j.group_slots.push(JoinGroupSlot {
+                occupied: true,
+                group: LiveCacheGroup.new(gid, group_key.clone(), j.version),
+                pending: [],
+                is_dirty: false,
+            })
+            idx
+        }
+    }
+    j.group_map.insert(group_key.clone(), slot_idx)
+    slot_idx
+}
+
+priv fn ops_jm_cleanup_group_if_unused<K: std.Eq + std.Hash, L, RK, R, U>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    group_key: K,
+) {
+    if j.left_items.contains(group_key) {
+        return
+    }
+    let .Some(slot_idx_v) = j.group_map.get_view(group_key) else {
+        return
+    }
+    let slot_idx: u64 = slot_idx_v.to_owned()
+    if !j.group_slots[slot_idx].group.is_empty() {
+        return
+    }
+    let _ro: Option<u64> = j.group_order.remove(group_key)
+    let _rm: Option<u64> = j.group_map.remove(group_key)
+    j.group_slots[slot_idx].occupied = false
+    j.group_slots[slot_idx].pending.clear()
+    j.group_slots[slot_idx].is_dirty = false
+    j.free_slots.push(slot_idx)
+}
+
+priv fn ops_jm_should_include<K: std.Eq + std.Hash, L, RK, R, U>(
+    j: CacheJoinMany<K, L, RK, R, U>,
+    key: K,
+) -> bool {
+    let has_left: bool = j.left_items.contains(key)
+    let has_right: bool = match j.group_map.get_view(key) {
+        .Some(slot_idx_v) => !j.group_slots[slot_idx_v.to_owned()].group.is_empty()
+        .None => false
+    }
+    ops_join_allows(j.kind, has_left, has_right)
+}
+
+priv fn ops_jm_fill_desired<K: std.Clone + std.Eq + std.Hash, L, RK, R, U>(
+    j: CacheJoinMany<K, L, RK, R, U>,
+    mut out: Vec<K>,
+) {
+    out.clear()
+    let ls: Vec<K> = j.left_order.to_vec()
+    for k in move ls {
+        if ops_jm_should_include(j, k) {
+            out.push(move k)
+        }
+    }
+    let gs: Vec<K> = j.group_order.to_vec()
+    for k in move gs {
+        if !j.left_items.contains(k) && ops_jm_should_include(j, k) {
+            out.push(move k)
+        }
+    }
+}
+
+priv fn ops_jm_remove_right_item<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    rk: RK,
+) {
+    let .Some(entry) = j.right_items.remove(rk) else {
+        let _ro: Option<u64> = j.right_order.remove(rk)
+        return
+    }
+    let _ro: Option<u64> = j.right_order.remove(rk)
+    if j.group_map.get_view(entry.group_key) is .Some(slot_idx_v) {
+        let slot_idx: u64 = slot_idx_v.to_owned()
+        let removed: bool = j.group_slots[slot_idx].group.remove_item(
+            rk,
+            j.version,
+            mut j.group_slots[slot_idx].pending,
+        )
+        if removed {
+            ops_jm_mark_dirty(mut j, slot_idx)
+        }
+    }
+    ops_join_upsert_affected(
+        mut j.scratch_affected_keys,
+        mut j.scratch_affected_refresh,
+        mut j.scratch_affected_seen,
+        entry.group_key.clone(),
+        false,
+    )
+    ops_jm_cleanup_group_if_unused(mut j, entry.group_key)
+}
+
+priv fn ops_jm_prepare_ranks<K: std.Clone + std.Eq + std.Hash, L, RK, R, U>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+) {
+    j.scratch_desired.clear()
+    let ls: Vec<K> = j.left_order.to_vec()
+    for lk in move ls {
+        if ops_jm_should_include(j, lk) {
+            j.scratch_desired.push(move lk)
+        }
+    }
+    let gs: Vec<K> = j.group_order.to_vec()
+    for gk in move gs {
+        if !j.left_items.contains(gk) && ops_jm_should_include(j, gk) {
+            j.scratch_desired.push(move gk)
+        }
+    }
+    j.scratch_ranks.clear()
+    j.scratch_ranks.reserve(j.scratch_desired.len())
+    for ri in 0..j.scratch_desired.len() {
+        let rk: K = j.scratch_desired[ri].clone()
+        j.scratch_ranks.insert(move rk, ri)
+    }
+}
+
+priv fn ops_jm_apply_desired_entry<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    key: K,
+    is_refresh: bool,
+    move desired: Option<U>,
+    ranks_ready: bool,
+    mut out: Vec<CacheChange<K, U>>,
+) -> (bool, bool) {
+    let had_prev: bool = j.result_items.contains(key)
+    let next_ranks_ready: bool = ranks_ready
+    match (had_prev, desired) {
+        (false, .None) => (false, next_ranks_ready)
+        (true, .None) => {
+            let prev_idx: Option<u64> = j.result_order.remove(key)
+            if j.result_items.remove(key) is .Some(prev) {
+                out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
+                (true, next_ranks_ready)
+            } else {
+                (false, next_ranks_ready)
+            }
+        }
+        (false, .Some(cur)) => {
+            if !next_ranks_ready {
+                ops_jm_prepare_ranks(mut j)
+                next_ranks_ready = true
+            }
+            let idx: u64 = ops_join_provisional_index(j.result_order, j.scratch_ranks, key)
+            let _pos: u64 = j.result_order.insert(idx, key.clone())
+            j.result_items.insert(key.clone(), cur.clone())
+            out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+            (true, next_ranks_ready)
+        }
+        (true, .Some(cur)) => {
+            let prev_idx: Option<u64> = j.result_order.index_of(key)
+            let differs: bool = match j.result_items.get_view(key) {
+                .Some(prev_v) => prev_v != cur
+                .None => true
+            }
+            if differs {
+                let prev_opt: Option<U> = j.result_items.get_cloned(key)
+                j.result_items.insert(key.clone(), cur.clone())
+                if prev_opt is .Some(prev) {
+                    out.push(.Update {
+                        key: key.clone(),
+                        current: move cur,
+                        previous: move prev,
+                        current_index: prev_idx,
+                        previous_index: prev_idx,
+                    })
+                }
+            } else if is_refresh {
+                out.push(.Refresh {
+                    key: key.clone(),
+                    current: move cur,
+                    current_index: prev_idx,
+                })
+            }
+            (false, next_ranks_ready)
+        }
+    }
+}
+
+priv fn ops_jm_ensure_groups_for_affected<K: std.Clone + std.Eq + std.Hash, L, RK, R, U>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+) {
+    if j.kind is .Left || j.kind is .Full {
+        for i in 0..j.scratch_affected_keys.len() {
+            let key: K = j.scratch_affected_keys[i].clone()
+            if j.left_items.contains(key) {
+                let _slot: u64 = ops_jm_get_or_create_group(mut j, key)
+            }
+        }
+    }
+}
+
+priv fn ops_jm_apply_left_state<
+    K: std.Clone + std.Eq + std.Hash,
+    L: std.Clone,
+    RK,
+    R,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    changes: [CacheChange<K, L>],
+) -> bool {
+    let keeps_order: bool = ops_join_keeps_order(j.left_order, changes)
+    j.scratch_affected_keys.clear()
+    j.scratch_affected_refresh.clear()
+    j.scratch_affected_seen.clear()
+    for change in changes {
+        match change {
+            .Add { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Update { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Remove { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Refresh { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), true)
+            .Move { key, .. } => ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, key.clone(), false)
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let ks: Vec<K> = j.left_order.to_vec()
+                    for k in move ks {
+                        if j.left_items.contains(k) {
+                            ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, k.clone(), false)
+                        }
+                    }
+                } else {
+                    for entry in previous {
+                        ops_join_upsert_affected(mut j.scratch_affected_keys, mut j.scratch_affected_refresh, mut j.scratch_affected_seen, entry.key.clone(), false)
+                    }
+                }
+            }
+        }
+    }
+    apply_cache_changes(mut j.left_items, mut j.left_order, changes)
+    keeps_order
+}
+
+priv fn ops_jm_finalize_left<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    keeps_order: bool,
+    keys_changed: bool,
+    mut out: Vec<CacheChange<K, U>>,
+) {
+    for i in 0..j.scratch_affected_keys.len() {
+        let key: K = j.scratch_affected_keys[i].clone()
+        if !j.left_items.contains(key) {
+            ops_jm_cleanup_group_if_unused(mut j, key)
+        }
+    }
+    if !keeps_order || keys_changed {
+        ops_jm_prepare_ranks(mut j)
+        ops_join_reorder_result(mut j.result_items, mut j.result_order, j.scratch_desired.view_of(), mut out)
+    }
+}
+
+priv fn ops_jm_upsert_right_entry<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    key: RK,
+    current: R,
+    current_index: Option<u64>,
+    next_gk: K,
+) {
+    let prev_gk: Option<K> = match j.right_items.get_cloned(key) {
+        .Some(entry) => .Some(entry.group_key)
+        .None => .None
+    }
+    if prev_gk is .Some(old_gk) {
+        if old_gk != next_gk {
+            ops_jm_remove_right_item(mut j, key)
+        }
+    }
+    match current_index {
+        .Some(ci) => {
+            let _i: u64 = j.right_order.insert(ci, key.clone())
+        }
+        .None => {
+            if j.right_order.index_of(key) is .None {
+                let _p: u64 = j.right_order.push(key.clone())
+            }
+        }
+    }
+    j.right_items.insert(key.clone(), JoinRightEntry { group_key: next_gk.clone(), item: current.clone() })
+    let slot_idx: u64 = ops_jm_get_or_create_group(mut j, next_gk.clone())
+    let pos: u64 = ops_group_member_position(j.group_slots[slot_idx].group.order, j.right_order, key)
+    j.group_slots[slot_idx].group.upsert_at(
+        key.clone(),
+        current.clone(),
+        pos,
+        j.version,
+        mut j.group_slots[slot_idx].pending,
+    )
+    ops_jm_mark_dirty(mut j, slot_idx)
+    ops_join_upsert_affected(
+        mut j.scratch_affected_keys,
+        mut j.scratch_affected_refresh,
+        mut j.scratch_affected_seen,
+        next_gk,
+        false,
+    )
+}
+
+priv fn ops_jm_refresh_right_entry<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    key: RK,
+    current: R,
+    next_gk: K,
+) {
+    let prev_gk: Option<K> = match j.right_items.get_cloned(key) {
+        .Some(entry) => .Some(entry.group_key)
+        .None => .None
+    }
+    if prev_gk is .Some(old_gk) {
+        if old_gk != next_gk {
+            ops_jm_remove_right_item(mut j, key)
+        }
+    }
+    j.right_items.insert(key.clone(), JoinRightEntry { group_key: next_gk.clone(), item: current.clone() })
+    let slot_idx: u64 = ops_jm_get_or_create_group(mut j, next_gk.clone())
+    j.group_slots[slot_idx].group.refresh_item(
+        key.clone(),
+        current.clone(),
+        j.version,
+        mut j.group_slots[slot_idx].pending,
+    )
+    ops_jm_mark_dirty(mut j, slot_idx)
+    ops_join_upsert_affected(
+        mut j.scratch_affected_keys,
+        mut j.scratch_affected_refresh,
+        mut j.scratch_affected_seen,
+        next_gk,
+        true,
+    )
+}
+
+priv fn ops_jm_move_right_entry<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    key: RK,
+    current: R,
+    current_index: u64,
+    next_gk: K,
+) {
+    let _i: u64 = j.right_order.insert(current_index, key.clone())
+    j.right_items.insert(key.clone(), JoinRightEntry { group_key: next_gk.clone(), item: current.clone() })
+    let slot_idx: u64 = ops_jm_get_or_create_group(mut j, next_gk.clone())
+    let pos: u64 = ops_group_member_position(j.group_slots[slot_idx].group.order, j.right_order, key)
+    j.group_slots[slot_idx].group.move_item(
+        key.clone(),
+        current.clone(),
+        pos,
+        j.version,
+        mut j.group_slots[slot_idx].pending,
+    )
+    ops_jm_mark_dirty(mut j, slot_idx)
+    ops_join_upsert_affected(
+        mut j.scratch_affected_keys,
+        mut j.scratch_affected_refresh,
+        mut j.scratch_affected_seen,
+        next_gk,
+        false,
+    )
+}
+
+priv fn ops_jm_clear_right<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    previous: [CacheEntry<RK, R>],
+) {
+    let clear_rks: Vec<RK> = []
+    if previous.is_empty() {
+        let rks: Vec<RK> = j.right_order.to_vec()
+        clear_rks = move rks
+    } else {
+        for entry in previous {
+            clear_rks.push(entry.key.clone())
+        }
+    }
+    for rk in move clear_rks {
+        ops_jm_remove_right_item(mut j, rk)
+    }
+}
+
+priv fn ops_jm_apply_right_state<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    changes: [CacheChange<RK, R>],
+    right_key_fn: R -> K,
+) {
+    j.scratch_affected_keys.clear()
+    j.scratch_affected_refresh.clear()
+    j.scratch_affected_seen.clear()
+    for change in changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let next_gk: K = right_key_fn(current)
+                ops_jm_upsert_right_entry(mut j, key, current, current_index, next_gk)
+            }
+            .Update { key, current, current_index, .. } => {
+                let next_gk: K = right_key_fn(current)
+                ops_jm_upsert_right_entry(mut j, key, current, current_index, next_gk)
+            }
+            .Remove { key, .. } => ops_jm_remove_right_item(mut j, key)
+            .Refresh { key, current, .. } => {
+                let next_gk: K = right_key_fn(current)
+                ops_jm_refresh_right_entry(mut j, key, current, next_gk)
+            }
+            .Move { key, current, current_index, .. } => {
+                let next_gk: K = right_key_fn(current)
+                ops_jm_move_right_entry(mut j, key, current, current_index, next_gk)
+            }
+            .Clear { previous } => ops_jm_clear_right(mut j, previous.view_of())
+        }
+    }
+}
+
+priv fn ops_jm_apply_right_state_selector<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U,
+    RKS: KeySelector<R, K>,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    changes: [CacheChange<RK, R>],
+    rks: RKS,
+) {
+    j.scratch_affected_keys.clear()
+    j.scratch_affected_refresh.clear()
+    j.scratch_affected_seen.clear()
+    for change in changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let next_gk: K = clone_detached(KeySelector.key(rks, current))
+                ops_jm_upsert_right_entry(mut j, key, current, current_index, next_gk)
+            }
+            .Update { key, current, current_index, .. } => {
+                let next_gk: K = clone_detached(KeySelector.key(rks, current))
+                ops_jm_upsert_right_entry(mut j, key, current, current_index, next_gk)
+            }
+            .Remove { key, .. } => ops_jm_remove_right_item(mut j, key)
+            .Refresh { key, current, .. } => {
+                let next_gk: K = clone_detached(KeySelector.key(rks, current))
+                ops_jm_refresh_right_entry(mut j, key, current, next_gk)
+            }
+            .Move { key, current, current_index, .. } => {
+                let next_gk: K = clone_detached(KeySelector.key(rks, current))
+                ops_jm_move_right_entry(mut j, key, current, current_index, next_gk)
+            }
+            .Clear { previous } => ops_jm_clear_right(mut j, previous.view_of())
+        }
+    }
+}
+
+priv fn ops_jm_finalize_right<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    follows_left: bool,
+    keys_changed: bool,
+    mut out: Vec<CacheChange<K, U>>,
+) {
+    if !follows_left || keys_changed {
+        ops_jm_prepare_ranks(mut j)
+        ops_join_reorder_result(mut j.result_items, mut j.result_order, j.scratch_desired.view_of(), mut out)
+    }
+}
+
+priv fn ops_jm_update_key<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    key: K,
+    is_refresh: bool,
+    ranks_ready: bool,
+    mut out: Vec<CacheChange<K, U>>,
+    selector: (K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> (bool, bool) {
+    if (j.kind is .Left || j.kind is .Full) && j.left_items.contains(key) {
+        let _slot: u64 = ops_jm_get_or_create_group(mut j, key.clone())
+    }
+    let include: bool = ops_jm_should_include(j, key)
+    let desired: Option<U> = if include {
+        match j.group_map.get_view(key) {
+            .Some(slot_idx_v) => {
+                let slot_idx: u64 = slot_idx_v.to_owned()
+                let left_v: Option<view L> = j.left_items.get_view(key)
+                selector(key, left_v, j.group_slots[slot_idx].group)
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    ops_jm_apply_desired_entry(mut j, key, is_refresh, move desired, ranks_ready, mut out)
+}
+
+pub fn CacheJoinMany.apply_left_into<
+    K: std.Clone + std.Eq + std.Hash,
+    L: std.Clone,
+    RK,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    batch: ChangeSet<CacheChange<K, L>>,
+    mut out: Vec<CacheChange<K, U>>,
+    selector: (K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> u64 {
+    if batch.is_empty() {
+        return 0
+    }
+    let start_len: u64 = out.len()
+    if batch.version > j.version {
+        j.version = batch.version
+    }
+    let keeps_order: bool = ops_jm_apply_left_state(mut j, batch.changes.view_of())
+    let ranks_ready: bool = false
+    let keys_changed: bool = false
+    if !keeps_order {
+        ops_jm_prepare_ranks(mut j)
+        ranks_ready = true
+    }
+    for i in 0..j.scratch_affected_keys.len() {
+        let key: K = j.scratch_affected_keys[i].clone()
+        let is_refresh: bool = j.scratch_affected_refresh[i]
+        let (changed, rr): (bool, bool) = ops_jm_update_key(mut j, key, is_refresh, ranks_ready, mut out, selector)
+        keys_changed = keys_changed || changed
+        ranks_ready = rr
+    }
+    ops_jm_finalize_left(mut j, keeps_order, keys_changed, mut out)
+    out.len() - start_len
+}
+
+pub fn CacheJoinMany.apply_right_into<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    batch: ChangeSet<CacheChange<RK, R>>,
+    mut out: Vec<CacheChange<K, U>>,
+    right_key_fn: R -> K,
+    selector: (K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> u64 {
+    if batch.is_empty() {
+        return 0
+    }
+    let start_len: u64 = out.len()
+    if batch.version > j.version {
+        j.version = batch.version
+    }
+    ops_jm_apply_right_state(mut j, batch.changes.view_of(), right_key_fn)
+    let follows_left: bool = j.kind is .Left || j.kind is .Inner
+    let ranks_ready: bool = false
+    let keys_changed: bool = false
+    if !follows_left {
+        ops_jm_prepare_ranks(mut j)
+        ranks_ready = true
+    }
+    for i in 0..j.scratch_affected_keys.len() {
+        let key: K = j.scratch_affected_keys[i].clone()
+        let is_refresh: bool = j.scratch_affected_refresh[i]
+        let (changed, rr): (bool, bool) = ops_jm_update_key(mut j, key, is_refresh, ranks_ready, mut out, selector)
+        keys_changed = keys_changed || changed
+        ranks_ready = rr
+    }
+    ops_jm_finalize_right(mut j, follows_left, keys_changed, mut out)
+    out.len() - start_len
+}
+
+pub fn CacheJoinMany.apply_left<
+    K: std.Clone + std.Eq + std.Hash,
+    L: std.Clone,
+    RK,
+    R,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    batch: ChangeSet<CacheChange<K, L>>,
+    selector: (K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> ChangeSet<CacheChange<K, U>> {
+    let ver: u64 = batch.version
+    let out: Vec<CacheChange<K, U>> = []
+    let _n: u64 = j.apply_left_into(batch, mut out, selector)
+    ChangeSet.new(move out, ver)
+}
+
+pub fn CacheJoinMany.apply_right<
+    K: std.Clone + std.Eq + std.Hash,
+    L,
+    RK: std.Clone + std.Eq + std.Hash,
+    R: std.Clone,
+    U: std.Clone + std.Eq,
+>(
+    mut j: CacheJoinMany<K, L, RK, R, U>,
+    batch: ChangeSet<CacheChange<RK, R>>,
+    right_key_fn: R -> K,
+    selector: (K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> ChangeSet<CacheChange<K, U>> {
+    let ver: u64 = batch.version
+    let out: Vec<CacheChange<K, U>> = []
+    let _n: u64 = j.apply_right_into(batch, mut out, right_key_fn, selector)
+    ChangeSet.new(move out, ver)
+}
+
+// =========================================================================
+// Layer B: Thin Generic ChangePipe Wrappers & *_fn Shorthands
+// =========================================================================
+
+pub linear struct CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    priv left: PL
+    priv right: PR
+    priv mapper: JM
+    priv state: CacheJoin<K, L, R, U>
+}
+
+pub fn CacheJoinPipe.new<
+    K,
+    L,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    kind: JoinKind,
+    move mapper: JM,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    CacheJoinPipe { left, right, mapper, state: CacheJoin.new<K, L, R, U>(kind) }
+}
+
+pub fn CacheJoinPipe.has_pending<
+    K,
+    L,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM,
+>(
+    s: CacheJoinPipe<K, L, R, U, PL, PR, JM>,
+) -> bool {
+    ChangePipe.has_pending(s.left) || ChangePipe.has_pending(s.right)
+}
+
+priv fn ops_join_map_detached<
+    K,
+    L,
+    R,
+    U: std.Clone + std.Storable,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    mapper: JM,
+    key: K,
+    left: Option<view L>,
+    right: Option<view R>,
+) -> Option<U> from {} {
+    match JoinMapper.join_map(mapper, key, left, right) {
+        .Some(u) => .Some(clone_detached(u))
+        .None => .None
+    }
+}
+
+priv fn ops_join_poll_compute<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L,
+    R,
+    U: std.Clone + std.Storable,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    j: CacheJoin<K, L, R, U>,
+    mapper: JM,
+) -> Vec<Option<U>> from {} {
+    let n: u64 = j.scratch_affected_keys.len()
+    let desired_list: Vec<Option<U>> = Vec.with_capacity<Option<U>>(n)
+    for i in 0..n {
+        let k: K = j.scratch_affected_keys[i].clone()
+        let lv: Option<view L> = j.left_items.get_view(k)
+        let rv: Option<view R> = j.right_items.get_view(k)
+        let d: Option<U> = if ops_join_allows(j.kind, lv.is_some(), rv.is_some()) {
+            ops_join_map_detached(mapper, k, lv, rv)
+        } else {
+            .None
+        }
+        desired_list.push(move d)
+    }
+    desired_list
+}
+
+priv fn ops_jm_poll_compute<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Storable,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    j: CacheJoinMany<K, L, RK, R, U>,
+    mapper: JM,
+) -> Vec<Option<U>> from {} {
+    let n: u64 = j.scratch_affected_keys.len()
+    let desired_list: Vec<Option<U>> = Vec.with_capacity<Option<U>>(n)
+    for i in 0..n {
+        let k: K = j.scratch_affected_keys[i].clone()
+        let inc: bool = ops_jm_should_include(j, k)
+        let d: Option<U> = if inc {
+            match j.group_map.get_view(k) {
+                .Some(slot_idx_v) => {
+                    let slot_idx: u64 = slot_idx_v.to_owned()
+                    let lv: Option<view L> = j.left_items.get_view(k)
+                    match JoinManyMapper.join_many_map(mapper, k, lv, j.group_slots[slot_idx].group) {
+                        .Some(u) => .Some(clone_detached(u))
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        desired_list.push(move d)
+    }
+    desired_list
+}
+
+pub fn CacheJoinPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Clone + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Clone + std.Eq + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    mut s: CacheJoinPipe<K, L, R, U, PL, PR, JM>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    if ChangePipe.has_pending(s.left) {
+        let lbatches: Vec<ChangeSet<CacheChange<K, L>>> = ChangePipe.poll_changes(mut s.left)?
+        for batch in move lbatches {
+            if !batch.is_empty() {
+                let ver: u64 = batch.version
+                if ver > s.state.version {
+                    s.state.version = ver
+                }
+                let keeps_order: bool = ops_join_keeps_order(s.state.left_order, batch.changes.view_of())
+                ops_join_apply_left_batch(mut s.state, batch.changes.view_of())
+                let desired: Vec<Option<U>> = ops_join_poll_compute(s.state, s.mapper)
+                let changes: Vec<CacheChange<K, U>> = []
+                ops_join_update_affected_with_desired(mut s.state, keeps_order, desired.view_of(), mut changes)
+                if !changes.is_empty() {
+                    out.push(ChangeSet.new(clone_detached(changes), ver))
+                }
+            }
+        }
+    }
+    if ChangePipe.has_pending(s.right) {
+        let rbatches: Vec<ChangeSet<CacheChange<K, R>>> = ChangePipe.poll_changes(mut s.right)?
+        for batch in move rbatches {
+            if !batch.is_empty() {
+                let ver: u64 = batch.version
+                if ver > s.state.version {
+                    s.state.version = ver
+                }
+                let keeps_order: bool = ops_join_keeps_order(s.state.right_order, batch.changes.view_of())
+                ops_join_apply_right_batch(mut s.state, batch.changes.view_of())
+                let desired: Vec<Option<U>> = ops_join_poll_compute(s.state, s.mapper)
+                let changes: Vec<CacheChange<K, U>> = []
+                ops_join_update_affected_with_desired(mut s.state, keeps_order, desired.view_of(), mut changes)
+                if !changes.is_empty() {
+                    out.push(ChangeSet.new(clone_detached(changes), ver))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn CacheJoinPipe.into_parts<K, L, R, U, PL: ?Discard, PR: ?Discard, JM>(
+    move s: CacheJoinPipe<K, L, R, U, PL, PR, JM>,
+) -> (PL, PR) {
+    let CacheJoinPipe { left, right, mapper: _, state: _ } = s
+    (left, right)
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Clone + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Clone + std.Eq + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+> ChangePipe<CacheChange<K, U>> for CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    fn has_pending(s: CacheJoinPipe<K, L, R, U, PL, PR, JM>) -> bool {
+        ChangePipe.has_pending(s.left) || ChangePipe.has_pending(s.right)
+    }
+
+    fn poll_changes(
+        mut s: CacheJoinPipe<K, L, R, U, PL, PR, JM>,
+    ) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn inner_join<
+    K,
+    L,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move mapper: JM,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    CacheJoinPipe.new(move left, move right, .Inner, move mapper)
+}
+
+pub fn left_join<
+    K,
+    L,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move mapper: JM,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    CacheJoinPipe.new(move left, move right, .Left, move mapper)
+}
+
+pub fn right_join<
+    K,
+    L,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move mapper: JM,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    CacheJoinPipe.new(move left, move right, .Right, move mapper)
+}
+
+pub fn full_join<
+    K,
+    L,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+    JM: JoinMapper<K, L, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move mapper: JM,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, JM> {
+    CacheJoinPipe.new(move left, move right, .Full, move mapper)
+}
+
+pub fn inner_join_fn<
+    K,
+    L,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    func: fn(K, Option<view L>, Option<view R>) -> Option<U>,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, FnJoinMapper<K, L, R, U>> {
+    CacheJoinPipe.new(move left, move right, .Inner, FnJoinMapper.new(func))
+}
+
+pub fn left_join_fn<
+    K,
+    L,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    func: fn(K, Option<view L>, Option<view R>) -> Option<U>,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, FnJoinMapper<K, L, R, U>> {
+    CacheJoinPipe.new(move left, move right, .Left, FnJoinMapper.new(func))
+}
+
+pub fn right_join_fn<
+    K,
+    L,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    func: fn(K, Option<view L>, Option<view R>) -> Option<U>,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, FnJoinMapper<K, L, R, U>> {
+    CacheJoinPipe.new(move left, move right, .Right, FnJoinMapper.new(func))
+}
+
+pub fn full_join_fn<
+    K,
+    L,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<K, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    func: fn(K, Option<view L>, Option<view R>) -> Option<U>,
+) -> CacheJoinPipe<K, L, R, U, PL, PR, FnJoinMapper<K, L, R, U>> {
+    CacheJoinPipe.new(move left, move right, .Full, FnJoinMapper.new(func))
+}
+
+pub linear struct CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    priv left: PL
+    priv right: PR
+    priv right_key_selector: RKS
+    priv mapper: JM
+    priv state: CacheJoinMany<K, L, RK, R, U>
+}
+
+pub fn CacheJoinManyPipe.new<
+    K,
+    L,
+    RK,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    kind: JoinKind,
+    move right_key_selector: RKS,
+    move mapper: JM,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    CacheJoinManyPipe {
+        left,
+        right,
+        right_key_selector,
+        mapper,
+        state: CacheJoinMany.new<K, L, RK, R, U>(kind),
+    }
+}
+
+pub fn CacheJoinManyPipe.has_pending<
+    K,
+    L,
+    RK,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS,
+    JM,
+>(
+    s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>,
+) -> bool {
+    ChangePipe.has_pending(s.left) || ChangePipe.has_pending(s.right)
+}
+
+pub fn CacheJoinManyPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Clone + std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Clone + std.Eq + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    mut s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    if ChangePipe.has_pending(s.left) {
+        let lbatches: Vec<ChangeSet<CacheChange<K, L>>> = ChangePipe.poll_changes(mut s.left)?
+        for batch in move lbatches {
+            if !batch.is_empty() {
+                let ver: u64 = batch.version
+                if ver > s.state.version {
+                    s.state.version = ver
+                }
+                let keeps_order: bool = ops_jm_apply_left_state(mut s.state, batch.changes.view_of())
+                ops_jm_ensure_groups_for_affected(mut s.state)
+                let ranks_ready: bool = false
+                let keys_changed: bool = false
+                if !keeps_order {
+                    ops_jm_prepare_ranks(mut s.state)
+                    ranks_ready = true
+                }
+                let desired: Vec<Option<U>> = ops_jm_poll_compute(s.state, s.mapper)
+                let changes: Vec<CacheChange<K, U>> = []
+                for i in 0..s.state.scratch_affected_keys.len() {
+                    let k: K = s.state.scratch_affected_keys[i].clone()
+                    let is_ref: bool = s.state.scratch_affected_refresh[i]
+                    let d: Option<U> = desired[i].clone()
+                    let (changed, rr): (bool, bool) = ops_jm_apply_desired_entry(
+                        mut s.state,
+                        k,
+                        is_ref,
+                        move d,
+                        ranks_ready,
+                        mut changes,
+                    )
+                    keys_changed = keys_changed || changed
+                    ranks_ready = rr
+                }
+                ops_jm_finalize_left(mut s.state, keeps_order, keys_changed, mut changes)
+                if !changes.is_empty() {
+                    out.push(ChangeSet.new(clone_detached(changes), ver))
+                }
+            }
+        }
+    }
+    if ChangePipe.has_pending(s.right) {
+        let rbatches: Vec<ChangeSet<CacheChange<RK, R>>> = ChangePipe.poll_changes(mut s.right)?
+        for batch in move rbatches {
+            if !batch.is_empty() {
+                let ver: u64 = batch.version
+                if ver > s.state.version {
+                    s.state.version = ver
+                }
+                ops_jm_apply_right_state_selector(mut s.state, batch.changes.view_of(), s.right_key_selector)
+                let follows_left: bool = s.state.kind is .Left || s.state.kind is .Inner
+                let ranks_ready: bool = false
+                let keys_changed: bool = false
+                if !follows_left {
+                    ops_jm_prepare_ranks(mut s.state)
+                    ranks_ready = true
+                }
+                let desired: Vec<Option<U>> = ops_jm_poll_compute(s.state, s.mapper)
+                let changes: Vec<CacheChange<K, U>> = []
+                for i in 0..s.state.scratch_affected_keys.len() {
+                    let k: K = s.state.scratch_affected_keys[i].clone()
+                    let is_ref: bool = s.state.scratch_affected_refresh[i]
+                    let d: Option<U> = desired[i].clone()
+                    let (changed, rr): (bool, bool) = ops_jm_apply_desired_entry(
+                        mut s.state,
+                        k,
+                        is_ref,
+                        move d,
+                        ranks_ready,
+                        mut changes,
+                    )
+                    keys_changed = keys_changed || changed
+                    ranks_ready = rr
+                }
+                ops_jm_finalize_right(mut s.state, follows_left, keys_changed, mut changes)
+                if !changes.is_empty() {
+                    out.push(ChangeSet.new(clone_detached(changes), ver))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn CacheJoinManyPipe.group_view<K: std.Eq + std.Hash, L, RK, R, U, PL: ?Discard, PR: ?Discard, RKS, JM>(
+    s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>,
+    key: K,
+) -> Option<view LiveCacheGroup<RK, R, K>> from { s } {
+    s.state.group_view(key)
+}
+
+pub fn CacheJoinManyPipe.drain_group_batches<
+    K: std.Clone,
+    L,
+    RK: std.Storable,
+    R: std.Storable,
+    U,
+    PL: ?Discard,
+    PR: ?Discard,
+    RKS,
+    JM,
+>(
+    mut s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>,
+) -> Vec<GroupMemberBatch<K, CacheChange<RK, R>>> {
+    s.state.drain_group_batches()
+}
+
+pub fn CacheJoinManyPipe.into_parts<K, L, RK, R, U, PL: ?Discard, PR: ?Discard, RKS, JM>(
+    move s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>,
+) -> (PL, PR) {
+    let CacheJoinManyPipe { left, right, right_key_selector: _, mapper: _, state: _ } = s
+    (left, right)
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Clone + std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Clone + std.Eq + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+> ChangePipe<CacheChange<K, U>> for CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    fn has_pending(s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>) -> bool {
+        ChangePipe.has_pending(s.left) || ChangePipe.has_pending(s.right)
+    }
+
+    fn poll_changes(
+        mut s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>,
+    ) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn inner_join_many<
+    K,
+    L,
+    RK,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move right_key_selector: RKS,
+    move mapper: JM,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    CacheJoinManyPipe.new(move left, move right, .Inner, move right_key_selector, move mapper)
+}
+
+pub fn left_join_many<
+    K,
+    L,
+    RK,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move right_key_selector: RKS,
+    move mapper: JM,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    CacheJoinManyPipe.new(move left, move right, .Left, move right_key_selector, move mapper)
+}
+
+pub fn right_join_many<
+    K,
+    L,
+    RK,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move right_key_selector: RKS,
+    move mapper: JM,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    CacheJoinManyPipe.new(move left, move right, .Right, move right_key_selector, move mapper)
+}
+
+pub fn full_join_many<
+    K,
+    L,
+    RK,
+    R,
+    U,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+    RKS: KeySelector<R, K>,
+    JM: JoinManyMapper<K, L, RK, R, U>,
+>(
+    move left: PL,
+    move right: PR,
+    move right_key_selector: RKS,
+    move mapper: JM,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM> {
+    CacheJoinManyPipe.new(move left, move right, .Full, move right_key_selector, move mapper)
+}
+
+pub fn inner_join_many_fn<
+    K,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    right_key_fn: fn(R) -> K,
+    func: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, FnKeySelector<R, K>, FnJoinManyMapper<K, L, RK, R, U>> {
+    CacheJoinManyPipe.new(move left, move right, .Inner, FnKeySelector.new(right_key_fn), FnJoinManyMapper.new(func))
+}
+
+pub fn left_join_many_fn<
+    K,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    right_key_fn: fn(R) -> K,
+    func: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, FnKeySelector<R, K>, FnJoinManyMapper<K, L, RK, R, U>> {
+    CacheJoinManyPipe.new(move left, move right, .Left, FnKeySelector.new(right_key_fn), FnJoinManyMapper.new(func))
+}
+
+pub fn right_join_many_fn<
+    K,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    right_key_fn: fn(R) -> K,
+    func: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, FnKeySelector<R, K>, FnJoinManyMapper<K, L, RK, R, U>> {
+    CacheJoinManyPipe.new(move left, move right, .Right, FnKeySelector.new(right_key_fn), FnJoinManyMapper.new(func))
+}
+
+pub fn full_join_many_fn<
+    K,
+    L,
+    RK,
+    R,
+    U: std.Clone + std.Storable,
+    PL: ChangePipe<CacheChange<K, L>> + ?Discard,
+    PR: ChangePipe<CacheChange<RK, R>> + ?Discard,
+>(
+    move left: PL,
+    move right: PR,
+    right_key_fn: fn(R) -> K,
+    func: fn(K, Option<view L>, LiveCacheGroup<RK, R, K>) -> Option<U>,
+) -> CacheJoinManyPipe<K, L, RK, R, U, PL, PR, FnKeySelector<R, K>, FnJoinManyMapper<K, L, RK, R, U>> {
+    CacheJoinManyPipe.new(move left, move right, .Full, FnKeySelector.new(right_key_fn), FnJoinManyMapper.new(func))
+}

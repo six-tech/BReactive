@@ -1,0 +1,1196 @@
+namespace breactive
+
+priv fn next_window_version(current: u64, source_version: Option<u64>) -> u64 {
+    match source_version {
+        .Some(sv) => {
+            if sv > current {
+                sv
+            } else {
+                std.u64.saturating_add(current, 1)
+            }
+        }
+        .None => std.u64.saturating_add(current, 1)
+    }
+}
+
+priv fn insert_window_vec<T>(mut vec: Vec<T>, index: u64, move item: T) {
+    let clamped: u64 = if index <= vec.len() { index } else { vec.len() }
+    let _ok: bool = try { vec.insert(clamped, move item)?; true } catch { NotFound { .. } => false }
+}
+
+priv fn copy_slice_window<T: std.Clone>(src: [T], start: u64, end: u64, mut dst: Vec<T>) {
+    dst.clear()
+    let n: u64 = src.len()
+    if start >= n || end <= start {
+        return
+    }
+    let clamped_end: u64 = if end < n { end } else { n }
+    for i in start..clamped_end {
+        dst.push(src[i].clone())
+    }
+}
+
+priv fn copy_key_window<K: std.Clone + std.Storable>(order: KeyOrder<K>, start: u64, end: u64, mut dst: Vec<K>) {
+    dst.clear()
+    let n: u64 = order.len()
+    if start >= n || end <= start {
+        return
+    }
+    let clamped_end: u64 = if end < n { end } else { n }
+    for i in start..clamped_end {
+        if order.get_view(i) is .Some(kv) {
+            dst.push(clone_detached(kv))
+        }
+    }
+}
+
+priv fn diff_key_window_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut cur_keys: Vec<K>,
+    mut cur_items: Map<K, T>,
+    next_keys: [K],
+    all_items: Map<K, T>,
+    mut scratch_next_set: Set<K>,
+    mut scratch_removed: Vec<K>,
+    mut out: Vec<CacheChange<K, T>>,
+) {
+    scratch_next_set.clear()
+    for nk in next_keys {
+        let _ins: bool = scratch_next_set.insert(nk.clone())
+    }
+    // 1. Remove keys no longer in the window (back-to-front so previous_index stays valid).
+    scratch_removed.clear()
+    let cur_len: u64 = cur_keys.len()
+    loop (i: u64 = cur_len) {
+        if i == 0 {
+            break
+        }
+        let idx: u64 = i - 1
+        if !scratch_next_set.contains(cur_keys[idx]) {
+            if cur_keys.try_remove(idx) is .Some(rk) {
+                if cur_items.remove(rk) is .Some(prev) {
+                    out.push(.Remove {
+                        key: move rk,
+                        previous: move prev,
+                        previous_index: .Some(idx),
+                    })
+                }
+            }
+        }
+        continue(idx)
+    }
+    // 2. Insert, move, or update keys to match next_keys front-to-back.
+    let next_len: u64 = next_keys.len()
+    for target_idx in 0..next_len {
+        let nk: view K = next_keys[target_idx]
+        let next_val_opt: Option<view T> = all_items.get_view(nk)
+        if next_val_opt is .Some(next_val) {
+            let found_opt: Option<u64> = for j in target_idx..cur_keys.len() {
+                if cur_keys[j] == nk {
+                    break .Some(j)
+                }
+            } else { .None }
+            match found_opt {
+                .Some(prev_idx) => {
+                    if prev_idx != target_idx {
+                        if cur_keys.try_remove(prev_idx) is .Some(mk) {
+                            insert_window_vec(mut cur_keys, target_idx, move mk)
+                            out.push(.Move {
+                                key: clone_detached(nk),
+                                current: clone_detached(next_val),
+                                current_index: target_idx,
+                                previous_index: prev_idx,
+                            })
+                        }
+                    }
+                    let prev_owned_opt: Option<T> = match cur_items.get_view(nk) {
+                        .Some(cur_val) => {
+                            if cur_val != next_val {
+                                .Some(clone_detached(cur_val))
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None
+                    }
+                    if prev_owned_opt is .Some(prev_owned) {
+                        let owned_k: K = clone_detached(nk)
+                        let owned_v: T = clone_detached(next_val)
+                        cur_items.insert(owned_k.clone(), owned_v.clone())
+                        out.push(.Update {
+                            key: move owned_k,
+                            current: move owned_v,
+                            previous: move prev_owned,
+                            current_index: .Some(target_idx),
+                            previous_index: .Some(target_idx),
+                        })
+                    }
+                }
+                .None => {
+                    let owned_k: K = clone_detached(nk)
+                    let owned_v: T = clone_detached(next_val)
+                    insert_window_vec(mut cur_keys, target_idx, owned_k.clone())
+                    cur_items.insert(owned_k.clone(), owned_v.clone())
+                    out.push(.Add {
+                        key: move owned_k,
+                        current: move owned_v,
+                        current_index: .Some(target_idx),
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn diff_sorted_window_to_list<K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut cur_entries: Vec<CacheEntry<K, T>>,
+    next_entries: [CacheEntry<K, T>],
+    mut out: Vec<ListChange<T>>,
+) {
+    let cur_len: u64 = cur_entries.len()
+    let next_len: u64 = next_entries.len()
+    // Remove entries whose keys are absent from next_entries (back-to-front).
+    loop (i: u64 = cur_len) {
+        if i == 0 {
+            break
+        }
+        let idx: u64 = i - 1
+        let still_present: bool = for j in 0..next_len {
+            if next_entries[j].key == cur_entries[idx].key {
+                break true
+            }
+        } else { false }
+        if !still_present {
+            if cur_entries.try_remove(idx) is .Some(rm) {
+                out.push(.Remove { index: idx, old: move rm.value })
+            }
+        }
+        continue(idx)
+    }
+    // Insert, move, or replace entries front-to-back.
+    for target_idx in 0..next_len {
+        let tk: view K = next_entries[target_idx].key
+        let tv: view T = next_entries[target_idx].value
+        let found_opt: Option<u64> = for j in target_idx..cur_entries.len() {
+            if cur_entries[j].key == tk {
+                break .Some(j)
+            }
+        } else { .None }
+        match found_opt {
+            .Some(prev_idx) => {
+                if prev_idx != target_idx {
+                    if cur_entries.try_remove(prev_idx) is .Some(moved) {
+                        let mv_val: T = moved.value.clone()
+                        insert_window_vec(mut cur_entries, target_idx, move moved)
+                        out.push(.Move {
+                            from: prev_idx,
+                            to: target_idx,
+                            item: move mv_val,
+                        })
+                    }
+                }
+                if cur_entries[target_idx].value != tv {
+                    let old_val: T = cur_entries[target_idx].value.clone()
+                    cur_entries[target_idx].value = clone_detached(tv)
+                    out.push(.Replace {
+                        index: target_idx,
+                        old: move old_val,
+                        new: clone_detached(tv),
+                    })
+                }
+            }
+            .None => {
+                insert_window_vec(mut cur_entries, target_idx, CacheEntry.new(clone_detached(tk), clone_detached(tv)))
+                out.push(.Add { index: target_idx, item: clone_detached(tv) })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Layer A: ListPage<T> and ListVirtualize<T>
+// ============================================================================
+
+/// Incremental list paging state machine (Proposition 3 Layer A).
+/// Emits a PageResponse whenever any response field changes once loaded and requested.
+pub struct ListPage<T> {
+    priv all: Vec<T>
+    priv page: Vec<T>
+    priv scratch_next: Vec<T>
+    priv diff_ws: ListDiffWorkspace
+    priv request: Option<PageRequest>
+    priv last_response: Option<PageResponse>
+    priv loaded: bool
+    priv version: u64
+}
+
+pub fn ListPage.new<T>() -> ListPage<T> {
+    ListPage {
+        all: [],
+        page: [],
+        scratch_next: [],
+        diff_ws: ListDiffWorkspace.new(),
+        request: .None,
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn ListPage.with_request<T>(req: PageRequest) -> ListPage<T> {
+    ListPage {
+        all: [],
+        page: [],
+        scratch_next: [],
+        diff_ws: ListDiffWorkspace.new(),
+        request: .Some(req),
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn ListPage.current_page<T>(s: ListPage<T>) -> [T] from { s } {
+    s.page.view_of()
+}
+
+pub fn ListPage.last_response<T>(s: ListPage<T>) -> Option<PageResponse> {
+    s.last_response
+}
+
+priv fn list_page_recompute_into<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPage<T>,
+    source_version: Option<u64>,
+    mut out: Vec<ListChange<T>>,
+) -> Option<PageResponse> {
+    let .Some(req) = s.request else {
+        return .None
+    }
+    if !s.loaded {
+        return .None
+    }
+    let before: u64 = out.len()
+    copy_slice_window(s.all.view_of(), req.start_index(), req.end_index(), mut s.scratch_next)
+    diff_list_by_with(
+        s.page.view_of(),
+        s.scratch_next.view_of(),
+        mut s.diff_ws,
+        mut out,
+    ) { a, b => a == b }
+    let resp: PageResponse = PageResponse.compute(
+        s.scratch_next.len(),
+        req.page,
+        s.all.len(),
+        req.size,
+    )
+    if out.len() == before && s.last_response == .Some(resp) {
+        s.scratch_next.clear()
+        return .None
+    }
+    std.mem.swap(mut s.page, mut s.scratch_next)
+    s.scratch_next.clear()
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(resp)
+}
+
+pub fn ListPage.set_request<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPage<T>,
+    req: PageRequest,
+) -> Option<PageChangeSet<T>> {
+    if s.request == .Some(req) {
+        return .None
+    }
+    s.request = .Some(req)
+    let out: Vec<ListChange<T>> = []
+    if list_page_recompute_into(mut s, .None, mut out) is .Some(resp) {
+        .Some(PageChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+pub fn ListPage.apply_into<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPage<T>,
+    batch: ChangeSet<ListChange<T>>,
+    mut out: Vec<ListChange<T>>,
+) -> Option<PageResponse> {
+    apply_list_changes(mut s.all, batch.changes.view_of())
+    s.loaded = true
+    list_page_recompute_into(mut s, .Some(batch.version), mut out)
+}
+
+pub fn ListPage.apply<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPage<T>,
+    batch: ChangeSet<ListChange<T>>,
+) -> Option<PageChangeSet<T>> {
+    let out: Vec<ListChange<T>> = []
+    if s.apply_into(batch, mut out) is .Some(resp) {
+        .Some(PageChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+/// Incremental list virtualization state machine (sliding index window).
+pub struct ListVirtualize<T> {
+    priv all: Vec<T>
+    priv window: Vec<T>
+    priv scratch_next: Vec<T>
+    priv diff_ws: ListDiffWorkspace
+    priv request: Option<VirtualRequest>
+    priv last_response: Option<VirtualResponse>
+    priv loaded: bool
+    priv version: u64
+}
+
+pub fn ListVirtualize.new<T>() -> ListVirtualize<T> {
+    ListVirtualize {
+        all: [],
+        window: [],
+        scratch_next: [],
+        diff_ws: ListDiffWorkspace.new(),
+        request: .None,
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn ListVirtualize.with_request<T>(req: VirtualRequest) -> ListVirtualize<T> {
+    ListVirtualize {
+        all: [],
+        window: [],
+        scratch_next: [],
+        diff_ws: ListDiffWorkspace.new(),
+        request: .Some(req),
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn ListVirtualize.current_window<T>(s: ListVirtualize<T>) -> [T] from { s } {
+    s.window.view_of()
+}
+
+pub fn ListVirtualize.last_response<T>(s: ListVirtualize<T>) -> Option<VirtualResponse> {
+    s.last_response
+}
+
+priv fn list_virt_recompute_into<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualize<T>,
+    source_version: Option<u64>,
+    mut out: Vec<ListChange<T>>,
+) -> Option<VirtualResponse> {
+    let .Some(req) = s.request else {
+        return .None
+    }
+    if !s.loaded {
+        return .None
+    }
+    let before: u64 = out.len()
+    copy_slice_window(s.all.view_of(), req.start, req.end_index(), mut s.scratch_next)
+    diff_list_by_with(
+        s.window.view_of(),
+        s.scratch_next.view_of(),
+        mut s.diff_ws,
+        mut out,
+    ) { a, b => a == b }
+    let resp: VirtualResponse = VirtualResponse.new(
+        s.scratch_next.len(),
+        req.start,
+        s.all.len(),
+    )
+    if out.len() == before && s.last_response == .Some(resp) {
+        s.scratch_next.clear()
+        return .None
+    }
+    std.mem.swap(mut s.window, mut s.scratch_next)
+    s.scratch_next.clear()
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(resp)
+}
+
+pub fn ListVirtualize.set_request<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualize<T>,
+    req: VirtualRequest,
+) -> Option<VirtualChangeSet<T>> {
+    if s.request == .Some(req) {
+        return .None
+    }
+    s.request = .Some(req)
+    let out: Vec<ListChange<T>> = []
+    if list_virt_recompute_into(mut s, .None, mut out) is .Some(resp) {
+        .Some(VirtualChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+pub fn ListVirtualize.apply_into<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualize<T>,
+    batch: ChangeSet<ListChange<T>>,
+    mut out: Vec<ListChange<T>>,
+) -> Option<VirtualResponse> {
+    apply_list_changes(mut s.all, batch.changes.view_of())
+    s.loaded = true
+    list_virt_recompute_into(mut s, .Some(batch.version), mut out)
+}
+
+pub fn ListVirtualize.apply<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualize<T>,
+    batch: ChangeSet<ListChange<T>>,
+) -> Option<VirtualChangeSet<T>> {
+    let out: Vec<ListChange<T>> = []
+    if s.apply_into(batch, mut out) is .Some(resp) {
+        .Some(VirtualChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Layer A: CachePage<K, T> and CacheVirtualize<K, T> (reusable scratch buffers)
+// ============================================================================
+
+/// Incremental keyed cache paging state machine with reusable scratch buffers (Trap 2).
+/// Steady-state apply_into performs zero heap allocations once pre-warmed with reserve().
+pub struct CachePage<K, T> {
+    priv all: Map<K, T>
+    priv order: KeyOrder<K>
+    priv window_keys: Vec<K>
+    priv window_items: Map<K, T>
+    priv scratch_next_keys: Vec<K>
+    priv scratch_next_set: Set<K>
+    priv scratch_removed: Vec<K>
+    priv request: Option<PageRequest>
+    priv last_response: Option<PageResponse>
+    priv loaded: bool
+    priv version: u64
+}
+
+pub fn CachePage.new<K, T>() -> CachePage<K, T> {
+    CachePage {
+        all: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        window_keys: [],
+        window_items: Map.new<K, T>(),
+        scratch_next_keys: [],
+        scratch_next_set: Set.new<K>(),
+        scratch_removed: [],
+        request: .None,
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn CachePage.with_request<K, T>(req: PageRequest) -> CachePage<K, T> {
+    CachePage {
+        all: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        window_keys: [],
+        window_items: Map.new<K, T>(),
+        scratch_next_keys: [],
+        scratch_next_set: Set.new<K>(),
+        scratch_removed: [],
+        request: .Some(req),
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn CachePage.reserve<K: std.Eq + std.Hash, T>(mut s: CachePage<K, T>, total_cap: u64, page_cap: u64) {
+    s.all.reserve(total_cap)
+    s.order.reserve(total_cap)
+    s.window_keys.reserve(page_cap)
+    s.window_items.reserve(page_cap)
+    s.scratch_next_keys.reserve(page_cap)
+    s.scratch_next_set.reserve(page_cap)
+    s.scratch_removed.reserve(page_cap)
+}
+
+pub fn CachePage.window_keys<K, T>(s: CachePage<K, T>) -> [K] from { s } {
+    s.window_keys.view_of()
+}
+
+pub fn CachePage.last_response<K, T>(s: CachePage<K, T>) -> Option<PageResponse> {
+    s.last_response
+}
+
+priv fn cache_page_recompute_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePage<K, T>,
+    source_version: Option<u64>,
+    mut out: Vec<CacheChange<K, T>>,
+) -> Option<PageResponse> {
+    let .Some(req) = s.request else {
+        return .None
+    }
+    if !s.loaded {
+        return .None
+    }
+    let before: u64 = out.len()
+    copy_key_window(s.order, req.start_index(), req.end_index(), mut s.scratch_next_keys)
+    diff_key_window_into(
+        mut s.window_keys,
+        mut s.window_items,
+        s.scratch_next_keys.view_of(),
+        s.all,
+        mut s.scratch_next_set,
+        mut s.scratch_removed,
+        mut out,
+    )
+    let resp: PageResponse = PageResponse.compute(
+        s.scratch_next_keys.len(),
+        req.page,
+        s.order.len(),
+        req.size,
+    )
+    s.scratch_next_keys.clear()
+    if out.len() == before && s.last_response == .Some(resp) {
+        return .None
+    }
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(resp)
+}
+
+pub fn CachePage.set_request<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePage<K, T>,
+    req: PageRequest,
+) -> Option<KeyedPageChangeSet<K, T>> {
+    if s.request == .Some(req) {
+        return .None
+    }
+    s.request = .Some(req)
+    let out: Vec<CacheChange<K, T>> = []
+    if cache_page_recompute_into(mut s, .None, mut out) is .Some(resp) {
+        .Some(KeyedPageChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+/// Applies a keyed batch into caller-provided out buffer (zero steady-state allocs).
+pub fn CachePage.apply_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePage<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    mut out: Vec<CacheChange<K, T>>,
+) -> Option<PageResponse> {
+    apply_cache_changes(mut s.all, mut s.order, batch.changes.view_of())
+    s.loaded = true
+    cache_page_recompute_into(mut s, .Some(batch.version), mut out)
+}
+
+pub fn CachePage.apply_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePage<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> Option<KeyedPageChangeSet<K, T>> {
+    let out: Vec<CacheChange<K, T>> = []
+    if s.apply_into(batch, mut out) is .Some(resp) {
+        .Some(KeyedPageChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+/// Incremental keyed cache virtualization state machine (sliding index window).
+pub struct CacheVirtualize<K, T> {
+    priv all: Map<K, T>
+    priv order: KeyOrder<K>
+    priv window_keys: Vec<K>
+    priv window_items: Map<K, T>
+    priv scratch_next_keys: Vec<K>
+    priv scratch_next_set: Set<K>
+    priv scratch_removed: Vec<K>
+    priv request: Option<VirtualRequest>
+    priv last_response: Option<VirtualResponse>
+    priv loaded: bool
+    priv version: u64
+}
+
+pub fn CacheVirtualize.new<K, T>() -> CacheVirtualize<K, T> {
+    CacheVirtualize {
+        all: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        window_keys: [],
+        window_items: Map.new<K, T>(),
+        scratch_next_keys: [],
+        scratch_next_set: Set.new<K>(),
+        scratch_removed: [],
+        request: .None,
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn CacheVirtualize.with_request<K, T>(req: VirtualRequest) -> CacheVirtualize<K, T> {
+    CacheVirtualize {
+        all: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        window_keys: [],
+        window_items: Map.new<K, T>(),
+        scratch_next_keys: [],
+        scratch_next_set: Set.new<K>(),
+        scratch_removed: [],
+        request: .Some(req),
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+pub fn CacheVirtualize.reserve<K: std.Eq + std.Hash, T>(mut s: CacheVirtualize<K, T>, total_cap: u64, window_cap: u64) {
+    s.all.reserve(total_cap)
+    s.order.reserve(total_cap)
+    s.window_keys.reserve(window_cap)
+    s.window_items.reserve(window_cap)
+    s.scratch_next_keys.reserve(window_cap)
+    s.scratch_next_set.reserve(window_cap)
+    s.scratch_removed.reserve(window_cap)
+}
+
+pub fn CacheVirtualize.window_keys<K, T>(s: CacheVirtualize<K, T>) -> [K] from { s } {
+    s.window_keys.view_of()
+}
+
+pub fn CacheVirtualize.last_response<K, T>(s: CacheVirtualize<K, T>) -> Option<VirtualResponse> {
+    s.last_response
+}
+
+priv fn cache_virt_recompute_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualize<K, T>,
+    source_version: Option<u64>,
+    mut out: Vec<CacheChange<K, T>>,
+) -> Option<VirtualResponse> {
+    let .Some(req) = s.request else {
+        return .None
+    }
+    if !s.loaded {
+        return .None
+    }
+    let before: u64 = out.len()
+    copy_key_window(s.order, req.start, req.end_index(), mut s.scratch_next_keys)
+    diff_key_window_into(
+        mut s.window_keys,
+        mut s.window_items,
+        s.scratch_next_keys.view_of(),
+        s.all,
+        mut s.scratch_next_set,
+        mut s.scratch_removed,
+        mut out,
+    )
+    let resp: VirtualResponse = VirtualResponse.new(
+        s.scratch_next_keys.len(),
+        req.start,
+        s.order.len(),
+    )
+    s.scratch_next_keys.clear()
+    if out.len() == before && s.last_response == .Some(resp) {
+        return .None
+    }
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(resp)
+}
+
+pub fn CacheVirtualize.set_request<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualize<K, T>,
+    req: VirtualRequest,
+) -> Option<KeyedVirtualChangeSet<K, T>> {
+    if s.request == .Some(req) {
+        return .None
+    }
+    s.request = .Some(req)
+    let out: Vec<CacheChange<K, T>> = []
+    if cache_virt_recompute_into(mut s, .None, mut out) is .Some(resp) {
+        .Some(KeyedVirtualChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+pub fn CacheVirtualize.apply_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualize<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    mut out: Vec<CacheChange<K, T>>,
+) -> Option<VirtualResponse> {
+    apply_cache_changes(mut s.all, mut s.order, batch.changes.view_of())
+    s.loaded = true
+    cache_virt_recompute_into(mut s, .Some(batch.version), mut out)
+}
+
+pub fn CacheVirtualize.apply_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualize<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> Option<KeyedVirtualChangeSet<K, T>> {
+    let out: Vec<CacheChange<K, T>> = []
+    if s.apply_into(batch, mut out) is .Some(resp) {
+        .Some(KeyedVirtualChangeSet.new(ChangeSet.new(move out, s.version), resp))
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Layer A: Combined CacheSortedPage<K, T> and CacheSortedVirtualize<K, T>
+// ============================================================================
+
+/// Combined sort + page operator matching upstream sort_and_page_dynamic_with_response.
+pub struct CacheSortedPage<K, T> {
+    priv sort: CacheKeyedSort<K, T>
+    priv page: Vec<CacheEntry<K, T>>
+    priv scratch_next: Vec<CacheEntry<K, T>>
+    priv request: PageRequest
+    priv last_response: Option<PageResponse>
+    priv loaded: bool
+    priv version: u64
+}
+
+pub fn CacheSortedPage.new<K, T>(req: PageRequest) -> CacheSortedPage<K, T> {
+    CacheSortedPage {
+        sort: CacheKeyedSort.new<K, T>(),
+        page: [],
+        scratch_next: [],
+        request: req,
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+priv fn sorted_page_recompute<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheSortedPage<K, T>,
+    source_version: Option<u64>,
+) -> Option<PageChangeSet<T>> {
+    if !s.loaded {
+        return .None
+    }
+    copy_slice_window(
+        s.sort.entries(),
+        s.request.start_index(),
+        s.request.end_index(),
+        mut s.scratch_next,
+    )
+    let out: Vec<ListChange<T>> = []
+    diff_sorted_window_to_list(mut s.page, s.scratch_next.view_of(), mut out)
+    let total: u64 = s.sort.len()
+    let resp: PageResponse = PageResponse.compute(
+        s.scratch_next.len(),
+        s.request.page,
+        total,
+        s.request.size,
+    )
+    s.scratch_next.clear()
+    if out.is_empty() && s.last_response == .Some(resp) {
+        return .None
+    }
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(PageChangeSet.new(ChangeSet.new(move out, s.version), resp))
+}
+
+pub fn CacheSortedPage.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheSortedPage<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    cmp: (T, T) -> Ordering,
+) -> Option<PageChangeSet<T>> {
+    let ver: u64 = batch.version
+    let _k: Option<ChangeSet<CacheChange<K, T>>> = s.sort.apply_keyed(batch, cmp)
+    s.loaded = true
+    sorted_page_recompute(mut s, .Some(ver))
+}
+
+pub fn CacheSortedPage.set_request<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheSortedPage<K, T>,
+    req: PageRequest,
+) -> Option<PageChangeSet<T>> {
+    if s.request == req {
+        return .None
+    }
+    s.request = req
+    sorted_page_recompute(mut s, .None)
+}
+
+/// Combined sort + virtualize operator matching upstream sort_and_virtualize_dynamic_with_response.
+pub struct CacheSortedVirtualize<K, T> {
+    priv sort: CacheKeyedSort<K, T>
+    priv window: Vec<CacheEntry<K, T>>
+    priv scratch_next: Vec<CacheEntry<K, T>>
+    priv request: VirtualRequest
+    priv last_response: Option<VirtualResponse>
+    priv loaded: bool
+    priv version: u64
+}
+
+pub fn CacheSortedVirtualize.new<K, T>(req: VirtualRequest) -> CacheSortedVirtualize<K, T> {
+    CacheSortedVirtualize {
+        sort: CacheKeyedSort.new<K, T>(),
+        window: [],
+        scratch_next: [],
+        request: req,
+        last_response: .None,
+        loaded: false,
+        version: 0,
+    }
+}
+
+priv fn sorted_virt_recompute<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheSortedVirtualize<K, T>,
+    source_version: Option<u64>,
+) -> Option<VirtualChangeSet<T>> {
+    if !s.loaded {
+        return .None
+    }
+    copy_slice_window(
+        s.sort.entries(),
+        s.request.start,
+        s.request.end_index(),
+        mut s.scratch_next,
+    )
+    let out: Vec<ListChange<T>> = []
+    diff_sorted_window_to_list(mut s.window, s.scratch_next.view_of(), mut out)
+    let resp: VirtualResponse = VirtualResponse.new(
+        s.scratch_next.len(),
+        s.request.start,
+        s.sort.len(),
+    )
+    s.scratch_next.clear()
+    if out.is_empty() && s.last_response == .Some(resp) {
+        return .None
+    }
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(VirtualChangeSet.new(ChangeSet.new(move out, s.version), resp))
+}
+
+pub fn CacheSortedVirtualize.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheSortedVirtualize<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    cmp: (T, T) -> Ordering,
+) -> Option<VirtualChangeSet<T>> {
+    let ver: u64 = batch.version
+    let _k: Option<ChangeSet<CacheChange<K, T>>> = s.sort.apply_keyed(batch, cmp)
+    s.loaded = true
+    sorted_virt_recompute(mut s, .Some(ver))
+}
+
+pub fn CacheSortedVirtualize.set_request<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheSortedVirtualize<K, T>,
+    req: VirtualRequest,
+) -> Option<VirtualChangeSet<T>> {
+    if s.request == req {
+        return .None
+    }
+    s.request = req
+    sorted_virt_recompute(mut s, .None)
+}
+
+// ============================================================================
+// Layer B: Thin generic ChangePipe wrappers
+// ============================================================================
+
+/// Generic ChangePipe wrapper paging a list change stream with optional PageResponse snapshots.
+pub struct ListPagePipe<P, T> {
+    priv upstream: P
+    priv state: ListPage<T>
+}
+
+pub fn page_list<P: ChangePipe<ListChange<T>> + ?Discard, T>(
+    move upstream: P,
+    req: PageRequest,
+) -> ListPagePipe<P, T> {
+    ListPagePipe {
+        upstream: move upstream,
+        state: ListPage.with_request<T>(req),
+    }
+}
+
+pub fn ListPagePipe.into_upstream<P: ?Discard, T>(move s: ListPagePipe<P, T>) -> P {
+    let ListPagePipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn ListPagePipe.has_pending<P: ChangePipe<ListChange<T>> + ?Discard, T>(s: ListPagePipe<P, T>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListPagePipe.set_request<P: ?Discard, T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPagePipe<P, T>,
+    req: PageRequest,
+) -> Option<PageChangeSet<T>> {
+    s.state.set_request(req)
+}
+
+pub fn ListPagePipe.poll_responses<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPagePipe<P, T>,
+) -> Vec<PageChangeSet<T>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<PageChangeSet<T>> = []
+    let st: ListPage<T> = std.mem.replace(mut s.state, ListPage.new<T>())
+    for batch in move batches {
+        if st.apply(batch) is .Some(pcs) {
+            out.push(move pcs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn ListPagePipe.poll<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListPagePipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> from {} fails { CollectionError } {
+    let pcs_list: Vec<PageChangeSet<T>> = s.poll_responses()?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for pcs in move pcs_list {
+        if !pcs.changes.is_empty() {
+            out.push(move pcs.changes)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable> ChangePipe<ListChange<T>> for ListPagePipe<P, T> {
+    fn has_pending(s: ListPagePipe<P, T>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: ListPagePipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe wrapper virtualizing a list change stream.
+pub struct ListVirtualPipe<P, T> {
+    priv upstream: P
+    priv state: ListVirtualize<T>
+}
+
+pub fn virtualize_list<P: ChangePipe<ListChange<T>> + ?Discard, T>(
+    move upstream: P,
+    req: VirtualRequest,
+) -> ListVirtualPipe<P, T> {
+    ListVirtualPipe {
+        upstream: move upstream,
+        state: ListVirtualize.with_request<T>(req),
+    }
+}
+
+pub fn top_list<P: ChangePipe<ListChange<T>> + ?Discard, T>(
+    move upstream: P,
+    count: u64,
+) -> ListVirtualPipe<P, T> {
+    virtualize_list(move upstream, VirtualRequest.new(0, count))
+}
+
+pub fn ListVirtualPipe.into_upstream<P: ?Discard, T>(move s: ListVirtualPipe<P, T>) -> P {
+    let ListVirtualPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn ListVirtualPipe.has_pending<P: ChangePipe<ListChange<T>> + ?Discard, T>(s: ListVirtualPipe<P, T>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListVirtualPipe.set_request<P: ?Discard, T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualPipe<P, T>,
+    req: VirtualRequest,
+) -> Option<VirtualChangeSet<T>> {
+    s.state.set_request(req)
+}
+
+pub fn ListVirtualPipe.poll_responses<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualPipe<P, T>,
+) -> Vec<VirtualChangeSet<T>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<VirtualChangeSet<T>> = []
+    let st: ListVirtualize<T> = std.mem.replace(mut s.state, ListVirtualize.new<T>())
+    for batch in move batches {
+        if st.apply(batch) is .Some(vcs) {
+            out.push(move vcs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn ListVirtualPipe.poll<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListVirtualPipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> from {} fails { CollectionError } {
+    let list: Vec<VirtualChangeSet<T>> = s.poll_responses()?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for vcs in move list {
+        if !vcs.changes.is_empty() {
+            out.push(move vcs.changes)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable> ChangePipe<ListChange<T>> for ListVirtualPipe<P, T> {
+    fn has_pending(s: ListVirtualPipe<P, T>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: ListVirtualPipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe wrapper paging a keyed cache change stream.
+pub struct CachePageKeyedPipe<P, K, T> {
+    priv upstream: P
+    priv state: CachePage<K, T>
+}
+
+pub fn page_keyed<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(
+    move upstream: P,
+    req: PageRequest,
+) -> CachePageKeyedPipe<P, K, T> {
+    CachePageKeyedPipe {
+        upstream: move upstream,
+        state: CachePage.with_request<K, T>(req),
+    }
+}
+
+pub fn CachePageKeyedPipe.into_upstream<P: ?Discard, K, T>(move s: CachePageKeyedPipe<P, K, T>) -> P {
+    let CachePageKeyedPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn CachePageKeyedPipe.has_pending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(s: CachePageKeyedPipe<P, K, T>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CachePageKeyedPipe.set_request<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePageKeyedPipe<P, K, T>,
+    req: PageRequest,
+) -> Option<KeyedPageChangeSet<K, T>> {
+    s.state.set_request(req)
+}
+
+pub fn CachePageKeyedPipe.poll_responses<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePageKeyedPipe<P, K, T>,
+) -> Vec<KeyedPageChangeSet<K, T>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<KeyedPageChangeSet<K, T>> = []
+    let st: CachePage<K, T> = std.mem.replace(mut s.state, CachePage.new<K, T>())
+    for batch in move batches {
+        if st.apply_keyed(batch) is .Some(kpcs) {
+            out.push(move kpcs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn CachePageKeyedPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePageKeyedPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> from {} fails { CollectionError } {
+    let list: Vec<KeyedPageChangeSet<K, T>> = s.poll_responses()?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for kpcs in move list {
+        if !kpcs.changes.is_empty() {
+            out.push(move kpcs.changes)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable> ChangePipe<CacheChange<K, T>> for CachePageKeyedPipe<P, K, T> {
+    fn has_pending(s: CachePageKeyedPipe<P, K, T>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: CachePageKeyedPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe wrapper virtualizing a keyed cache change stream.
+pub struct CacheVirtualKeyedPipe<P, K, T> {
+    priv upstream: P
+    priv state: CacheVirtualize<K, T>
+}
+
+pub fn virtualize_keyed<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(
+    move upstream: P,
+    req: VirtualRequest,
+) -> CacheVirtualKeyedPipe<P, K, T> {
+    CacheVirtualKeyedPipe {
+        upstream: move upstream,
+        state: CacheVirtualize.with_request<K, T>(req),
+    }
+}
+
+pub fn top_keyed<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(
+    move upstream: P,
+    count: u64,
+) -> CacheVirtualKeyedPipe<P, K, T> {
+    virtualize_keyed(move upstream, VirtualRequest.new(0, count))
+}
+
+pub fn CacheVirtualKeyedPipe.into_upstream<P: ?Discard, K, T>(move s: CacheVirtualKeyedPipe<P, K, T>) -> P {
+    let CacheVirtualKeyedPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn CacheVirtualKeyedPipe.has_pending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(s: CacheVirtualKeyedPipe<P, K, T>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheVirtualKeyedPipe.set_request<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualKeyedPipe<P, K, T>,
+    req: VirtualRequest,
+) -> Option<KeyedVirtualChangeSet<K, T>> {
+    s.state.set_request(req)
+}
+
+pub fn CacheVirtualKeyedPipe.poll_responses<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualKeyedPipe<P, K, T>,
+) -> Vec<KeyedVirtualChangeSet<K, T>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<KeyedVirtualChangeSet<K, T>> = []
+    let st: CacheVirtualize<K, T> = std.mem.replace(mut s.state, CacheVirtualize.new<K, T>())
+    for batch in move batches {
+        if st.apply_keyed(batch) is .Some(kvcs) {
+            out.push(move kvcs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn CacheVirtualKeyedPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheVirtualKeyedPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> from {} fails { CollectionError } {
+    let list: Vec<KeyedVirtualChangeSet<K, T>> = s.poll_responses()?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for kvcs in move list {
+        if !kvcs.changes.is_empty() {
+            out.push(move kvcs.changes)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable> ChangePipe<CacheChange<K, T>> for CacheVirtualKeyedPipe<P, K, T> {
+    fn has_pending(s: CacheVirtualKeyedPipe<P, K, T>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: CacheVirtualKeyedPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}

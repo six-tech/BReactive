@@ -1,0 +1,2092 @@
+namespace breactive
+
+/// Read-only snapshot of a cache's entries in key order, emitted by query_when_changed.
+@derive(Eq, Show)
+pub struct CacheQuery<K, T> {
+    priv key_values: Vec<CacheEntry<K, T>>
+}
+
+pub fn CacheQuery.new<K, T>(move key_values: Vec<CacheEntry<K, T>>) -> CacheQuery<K, T> {
+    CacheQuery { key_values }
+}
+
+pub fn CacheQuery.count<K, T>(q: CacheQuery<K, T>) -> u64 {
+    q.key_values.len()
+}
+
+pub fn CacheQuery.is_empty<K, T>(q: CacheQuery<K, T>) -> bool {
+    q.key_values.is_empty()
+}
+
+pub fn CacheQuery.key_values<K, T>(q: CacheQuery<K, T>) -> [CacheEntry<K, T>] from { q } {
+    q.key_values.view_of()
+}
+
+pub fn CacheQuery.keys<K: std.Clone, T>(q: CacheQuery<K, T>) -> Vec<K> {
+    let out: Vec<K> = Vec.with_capacity<K>(q.key_values.len())
+    for entry in q.key_values {
+        out.push(entry.key.clone())
+    }
+    out
+}
+
+pub fn CacheQuery.items<K, T: std.Clone>(q: CacheQuery<K, T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity<T>(q.key_values.len())
+    for entry in q.key_values {
+        out.push(entry.value.clone())
+    }
+    out
+}
+
+pub fn CacheQuery.contains_key<K: std.Eq, T>(q: CacheQuery<K, T>, key: K) -> bool {
+    for entry in q.key_values {
+        if entry.key == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CacheQuery.lookup<K: std.Eq, T>(q: CacheQuery<K, T>, key: K) -> Option<view T> from { q } {
+    let n: u64 = q.key_values.len()
+    for i in 0..n {
+        if q.key_values[i].key == key {
+            return .Some(q.key_values[i].value)
+        }
+    }
+    .None
+}
+
+// ---------- Layer A: Affine incremental state machines (Trap 2 reusable buffers) ----------
+
+@derive(Copy, Eq)
+pub struct ListCountState {
+    priv count: u64
+}
+
+pub fn ListCountState.new() -> ListCountState {
+    ListCountState { count: 0 }
+}
+
+pub fn ListCountState.current(s: ListCountState) -> u64 {
+    s.count
+}
+
+pub fn ListCountState.apply_changes<T>(mut s: ListCountState, changes: [ListChange<T>]) -> Option<u64> {
+    let before: u64 = s.count
+    for change in changes {
+        match change {
+            .Add { .. } => s.count = std.u64.saturating_add(s.count, 1)
+            .AddRange { items, .. } => s.count = std.u64.saturating_add(s.count, items.len())
+            .Remove { .. } => s.count = std.u64.saturating_sub(s.count, 1)
+            .RemoveRange { old, .. } => s.count = std.u64.saturating_sub(s.count, old.len())
+            .Clear { .. } => s.count = 0
+            .Replace { .. } | .Move { .. } | .Refresh { .. } => {}
+        }
+    }
+    if s.count != before { .Some(s.count) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub struct CacheCountState {
+    priv count: u64
+}
+
+pub fn CacheCountState.new() -> CacheCountState {
+    CacheCountState { count: 0 }
+}
+
+pub fn CacheCountState.current(s: CacheCountState) -> u64 {
+    s.count
+}
+
+pub fn CacheCountState.apply_changes<K, T>(mut s: CacheCountState, changes: [CacheChange<K, T>]) -> Option<u64> {
+    let before: u64 = s.count
+    for change in changes {
+        match change {
+            .Add { .. } => s.count = std.u64.saturating_add(s.count, 1)
+            .Remove { .. } => s.count = std.u64.saturating_sub(s.count, 1)
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.count = 0
+                } else {
+                    s.count = std.u64.saturating_sub(s.count, previous.len())
+                }
+            }
+            .Update { .. } | .Refresh { .. } | .Move { .. } => {}
+        }
+    }
+    if s.count != before { .Some(s.count) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub struct EmptinessState {
+    priv last: Option<bool>
+    priv want_empty: bool
+}
+
+pub fn EmptinessState.new(want_empty: bool) -> EmptinessState {
+    EmptinessState { last: .None, want_empty }
+}
+
+pub fn EmptinessState.apply_count(mut s: EmptinessState, count: u64) -> Option<bool> {
+    let value: bool = if s.want_empty { count == 0 } else { count > 0 }
+    if s.last == .Some(value) {
+        .None
+    } else {
+        s.last = .Some(value)
+        .Some(value)
+    }
+}
+
+pub fn EmptinessState.ensure_initial(mut s: EmptinessState) -> Option<bool> {
+    if s.last is .None {
+        let value: bool = s.want_empty
+        s.last = .Some(value)
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+priv fn agg_insert_clamped<T>(mut v: Vec<T>, index: u64, move item: T) {
+    let n: u64 = v.len()
+    let at: u64 = if index < n { index } else { n }
+    v.push(move item)
+    loop (i: u64 = n) {
+        if i <= at {
+            break
+        }
+        v.swap(i, i - 1)
+        continue(i - 1)
+    }
+}
+
+priv fn apply_list_float_changes<T>(
+    mut values: Vec<f64>,
+    mut scratch: Vec<f64>,
+    changes: [ListChange<T>],
+    selector: T -> f64,
+    mut sum: FloatSum,
+) -> bool {
+    let recompute: bool = false
+    for change in changes {
+        match change {
+            .Add { index, item } => {
+                let v: f64 = selector(item)
+                let at: u64 = if index < values.len() { index } else { values.len() }
+                agg_insert_clamped(mut values, at, move v)
+                sum.add(v)
+            }
+            .AddRange { index, items } => {
+                let at: u64 = if index < values.len() { index } else { values.len() }
+                scratch.clear()
+                for item in items {
+                    let v: f64 = selector(item)
+                    sum.add(v)
+                    scratch.push(v)
+                }
+                let n: u64 = scratch.len()
+                for i in 0..n {
+                    agg_insert_clamped(mut values, at + i, move scratch[i])
+                }
+            }
+            .Replace { index, new, .. } | .Refresh { index, item: new } => {
+                if index < values.len() {
+                    if sum.remove(values[index]) {
+                        recompute = true
+                    }
+                    let v: f64 = selector(new)
+                    values[index] = v
+                    sum.add(v)
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = values.len()
+                if from < n && to < n && from != to {
+                    if values.try_remove(from) is .Some(v) {
+                        agg_insert_clamped(mut values, to, move v)
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if values.try_remove(index) is .Some(v) {
+                    if sum.remove(v) {
+                        recompute = true
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = values.len()
+                if index < n {
+                    let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                    let clamped: u64 = if end_idx < n { end_idx } else { n }
+                    let rem: u64 = clamped - index
+                    for i in index..clamped {
+                        if sum.remove(values[i]) {
+                            recompute = true
+                        }
+                    }
+                    let shift: u64 = n - clamped
+                    for i in 0..shift {
+                        values.swap(index + i, clamped + i)
+                    }
+                    values.truncate(n - rem)
+                }
+            }
+            .Clear { .. } => {
+                values.clear()
+                sum.reset()
+                recompute = false
+            }
+        }
+    }
+    if recompute {
+        sum.reset()
+        for v in values {
+            sum.add(v)
+        }
+    }
+    recompute
+}
+
+priv fn apply_list_stddev_changes<T>(
+    mut values: Vec<f64>,
+    mut scratch: Vec<f64>,
+    changes: [ListChange<T>],
+    selector: T -> f64,
+    mut totals: StdDevTotals,
+) {
+    let recompute: bool = false
+    for change in changes {
+        match change {
+            .Add { index, item } => {
+                let v: f64 = selector(item)
+                let at: u64 = if index < values.len() { index } else { values.len() }
+                agg_insert_clamped(mut values, at, move v)
+                totals.add(v)
+            }
+            .AddRange { index, items } => {
+                let at: u64 = if index < values.len() { index } else { values.len() }
+                scratch.clear()
+                for item in items {
+                    let v: f64 = selector(item)
+                    totals.add(v)
+                    scratch.push(v)
+                }
+                let n: u64 = scratch.len()
+                for i in 0..n {
+                    agg_insert_clamped(mut values, at + i, move scratch[i])
+                }
+            }
+            .Replace { index, new, .. } | .Refresh { index, item: new } => {
+                if index < values.len() {
+                    if totals.remove(values[index]) {
+                        recompute = true
+                    }
+                    let v: f64 = selector(new)
+                    values[index] = v
+                    totals.add(v)
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = values.len()
+                if from < n && to < n && from != to {
+                    if values.try_remove(from) is .Some(v) {
+                        agg_insert_clamped(mut values, to, move v)
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if values.try_remove(index) is .Some(v) {
+                    if totals.remove(v) {
+                        recompute = true
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = values.len()
+                if index < n {
+                    let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                    let clamped: u64 = if end_idx < n { end_idx } else { n }
+                    let rem: u64 = clamped - index
+                    for i in index..clamped {
+                        if totals.remove(values[i]) {
+                            recompute = true
+                        }
+                    }
+                    let shift: u64 = n - clamped
+                    for i in 0..shift {
+                        values.swap(index + i, clamped + i)
+                    }
+                    values.truncate(n - rem)
+                }
+            }
+            .Clear { .. } => {
+                values.clear()
+                totals.reset()
+                recompute = false
+            }
+        }
+    }
+    if recompute {
+        totals.reset()
+        for v in values {
+            totals.add(v)
+        }
+    }
+}
+
+/// Layer A running sum state machine over ListChange<T>.
+pub struct ListSumState<N> {
+    priv values: Vec<N>
+    priv scratch: Vec<N>
+    priv total: RunningTotal
+    priv dummy: N
+}
+
+pub fn ListSumState.new<N: Numeric + std.Copy>(dummy: N) -> ListSumState<N> {
+    ListSumState {
+        values: [],
+        scratch: [],
+        total: RunningTotal.new(dummy),
+        dummy,
+    }
+}
+
+pub fn ListSumState.current<N: Numeric + std.Copy + std.Storable>(s: ListSumState<N>) -> N from {} {
+    clone_detached(s.total.value(s.dummy))
+}
+
+pub fn ListSumState.apply_changes_with<T, N: Numeric + std.Copy + std.Storable>(
+    mut s: ListSumState<N>,
+    changes: [ListChange<T>],
+    selector: T -> N,
+) -> Option<N> from {} {
+    if changes.is_empty() {
+        return .None
+    }
+    let recompute: bool = false
+    for change in changes {
+        match change {
+            .Add { index, item } => {
+                let v: N = clone_detached(selector(item))
+                let at: u64 = if index < s.values.len() { index } else { s.values.len() }
+                agg_insert_clamped(mut s.values, at, move v)
+                s.total.add(v)
+            }
+            .AddRange { index, items } => {
+                let at: u64 = if index < s.values.len() { index } else { s.values.len() }
+                s.scratch.clear()
+                for item in items {
+                    let v: N = clone_detached(selector(item))
+                    s.total.add(v)
+                    s.scratch.push(v)
+                }
+                let n: u64 = s.scratch.len()
+                for i in 0..n {
+                    let elem: N = s.scratch.get_cloned(i) ?? s.dummy
+                    agg_insert_clamped(mut s.values, at + i, move elem)
+                }
+            }
+            .Replace { index, new, .. } | .Refresh { index, item: new } => {
+                if index < s.values.len() {
+                    if s.total.remove(s.values[index]) {
+                        recompute = true
+                    }
+                    let v: N = clone_detached(selector(new))
+                    s.values[index] = v
+                    s.total.add(v)
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = s.values.len()
+                if from < n && to < n && from != to {
+                    if s.values.try_remove(from) is .Some(v) {
+                        agg_insert_clamped(mut s.values, to, move v)
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if s.values.try_remove(index) is .Some(v) {
+                    if s.total.remove(v) {
+                        recompute = true
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = s.values.len()
+                if index < n {
+                    let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                    let clamped: u64 = if end_idx < n { end_idx } else { n }
+                    let rem: u64 = clamped - index
+                    for i in index..clamped {
+                        if s.total.remove(s.values[i]) {
+                            recompute = true
+                        }
+                    }
+                    let shift: u64 = n - clamped
+                    for i in 0..shift {
+                        s.values.swap(index + i, clamped + i)
+                    }
+                    s.values.truncate(n - rem)
+                }
+            }
+            .Clear { .. } => {
+                s.values.clear()
+                s.total.reset(s.dummy)
+                recompute = false
+            }
+        }
+    }
+    if recompute {
+        s.total.reset(s.dummy)
+        for v in s.values {
+            s.total.add(v)
+        }
+    }
+    .Some(s.total.value(s.dummy))
+}
+
+/// Layer A running sum state machine over CacheChange<K, T>.
+pub struct CacheSumState<K, N> {
+    priv values: Map<K, N>
+    priv total: RunningTotal
+    priv dummy: N
+}
+
+pub fn CacheSumState.new<K, N: Numeric + std.Copy>(dummy: N) -> CacheSumState<K, N> {
+    CacheSumState {
+        values: Map.new<K, N>(),
+        total: RunningTotal.new(dummy),
+        dummy,
+    }
+}
+
+pub fn CacheSumState.current<K, N: Numeric + std.Copy + std.Storable>(s: CacheSumState<K, N>) -> N from {} {
+    clone_detached(s.total.value(s.dummy))
+}
+
+pub fn CacheSumState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable>(
+    mut s: CacheSumState<K, N>,
+    changes: [CacheChange<K, T>],
+    selector: T -> N,
+) -> Option<N> from {} {
+    if changes.is_empty() {
+        return .None
+    }
+    let recompute: bool = false
+    for change in changes {
+        match change {
+            .Add { key, current, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.total.remove(prev) {
+                        recompute = true
+                    }
+                }
+                let v: N = clone_detached(selector(current))
+                s.values.insert(key.clone(), v)
+                s.total.add(v)
+            }
+            .Update { key, current, .. } | .Refresh { key, current, .. } | .Move { key, current, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.total.remove(prev) {
+                        recompute = true
+                    }
+                    let v: N = clone_detached(selector(current))
+                    s.values.insert(key.clone(), v)
+                    s.total.add(v)
+                }
+            }
+            .Remove { key, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.total.remove(prev) {
+                        recompute = true
+                    }
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.values.clear()
+                    s.total.reset(s.dummy)
+                    recompute = false
+                } else {
+                    for entry in previous {
+                        if s.values.remove(entry.key) is .Some(prev) {
+                            if s.total.remove(prev) {
+                                recompute = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if recompute {
+        s.total.reset(s.dummy)
+        s.values.for_each { _k, v => s.total.add(v) }
+    }
+    .Some(s.total.value(s.dummy))
+}
+
+/// Layer A running average state machine over ListChange<T>.
+pub struct ListAvgState {
+    priv values: Vec<f64>
+    priv scratch: Vec<f64>
+    priv sum: FloatSum
+    priv empty_value: f64
+}
+
+pub fn ListAvgState.new(empty_value: f64) -> ListAvgState {
+    ListAvgState {
+        values: [],
+        scratch: [],
+        sum: FloatSum.new(),
+        empty_value,
+    }
+}
+
+pub fn ListAvgState.current(s: ListAvgState) -> f64 {
+    if s.values.is_empty() {
+        s.empty_value
+    } else {
+        s.sum.value() / s.values.len().to_f64()
+    }
+}
+
+pub fn ListAvgState.apply_changes_with<T>(
+    mut s: ListAvgState,
+    changes: [ListChange<T>],
+    selector: T -> f64,
+) -> Option<f64> {
+    if changes.is_empty() {
+        return .None
+    }
+    let _r: bool = apply_list_float_changes(mut s.values, mut s.scratch, changes, selector, mut s.sum)
+    .Some(s.current())
+}
+
+/// Layer A running average state machine over CacheChange<K, T>.
+pub struct CacheAvgState<K> {
+    priv values: Map<K, f64>
+    priv sum: FloatSum
+    priv empty_value: f64
+}
+
+pub fn CacheAvgState.new<K>(empty_value: f64) -> CacheAvgState<K> {
+    CacheAvgState {
+        values: Map.new<K, f64>(),
+        sum: FloatSum.new(),
+        empty_value,
+    }
+}
+
+pub fn CacheAvgState.current<K>(s: CacheAvgState<K>) -> f64 {
+    if s.values.is_empty() {
+        s.empty_value
+    } else {
+        s.sum.value() / s.values.len().to_f64()
+    }
+}
+
+pub fn CacheAvgState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T>(
+    mut s: CacheAvgState<K>,
+    changes: [CacheChange<K, T>],
+    selector: T -> f64,
+) -> Option<f64> {
+    if changes.is_empty() {
+        return .None
+    }
+    let recompute: bool = false
+    for change in changes {
+        match change {
+            .Add { key, current, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.sum.remove(prev) {
+                        recompute = true
+                    }
+                }
+                let v: f64 = selector(current)
+                s.values.insert(key.clone(), v)
+                s.sum.add(v)
+            }
+            .Update { key, current, .. } | .Refresh { key, current, .. } | .Move { key, current, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.sum.remove(prev) {
+                        recompute = true
+                    }
+                    let v: f64 = selector(current)
+                    s.values.insert(key.clone(), v)
+                    s.sum.add(v)
+                }
+            }
+            .Remove { key, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.sum.remove(prev) {
+                        recompute = true
+                    }
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.values.clear()
+                    s.sum.reset()
+                    recompute = false
+                } else {
+                    for entry in previous {
+                        if s.values.remove(entry.key) is .Some(prev) {
+                            if s.sum.remove(prev) {
+                                recompute = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if recompute {
+        s.sum.reset()
+        s.values.for_each { _k, v => s.sum.add(v) }
+    }
+    .Some(s.current())
+}
+
+/// Layer A running standard deviation state machine over ListChange<T>.
+pub struct ListStdDevState {
+    priv values: Vec<f64>
+    priv scratch: Vec<f64>
+    priv totals: StdDevTotals
+    priv fallback_value: f64
+}
+
+pub fn ListStdDevState.new(fallback_value: f64) -> ListStdDevState {
+    ListStdDevState {
+        values: [],
+        scratch: [],
+        totals: StdDevTotals.new(),
+        fallback_value,
+    }
+}
+
+pub fn ListStdDevState.current(s: ListStdDevState) -> f64 {
+    s.totals.std_dev(s.values.len(), s.fallback_value)
+}
+
+pub fn ListStdDevState.apply_changes_with<T>(
+    mut s: ListStdDevState,
+    changes: [ListChange<T>],
+    selector: T -> f64,
+) -> Option<f64> {
+    if changes.is_empty() {
+        return .None
+    }
+    apply_list_stddev_changes(mut s.values, mut s.scratch, changes, selector, mut s.totals)
+    .Some(s.current())
+}
+
+/// Layer A running standard deviation state machine over CacheChange<K, T>.
+pub struct CacheStdDevState<K> {
+    priv values: Map<K, f64>
+    priv totals: StdDevTotals
+    priv fallback_value: f64
+}
+
+pub fn CacheStdDevState.new<K>(fallback_value: f64) -> CacheStdDevState<K> {
+    CacheStdDevState {
+        values: Map.new<K, f64>(),
+        totals: StdDevTotals.new(),
+        fallback_value,
+    }
+}
+
+pub fn CacheStdDevState.current<K>(s: CacheStdDevState<K>) -> f64 {
+    s.totals.std_dev(s.values.len(), s.fallback_value)
+}
+
+pub fn CacheStdDevState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T>(
+    mut s: CacheStdDevState<K>,
+    changes: [CacheChange<K, T>],
+    selector: T -> f64,
+) -> Option<f64> {
+    if changes.is_empty() {
+        return .None
+    }
+    let recompute: bool = false
+    for change in changes {
+        match change {
+            .Add { key, current, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.totals.remove(prev) {
+                        recompute = true
+                    }
+                }
+                let v: f64 = selector(current)
+                s.values.insert(key.clone(), v)
+                s.totals.add(v)
+            }
+            .Update { key, current, .. } | .Refresh { key, current, .. } | .Move { key, current, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.totals.remove(prev) {
+                        recompute = true
+                    }
+                    let v: f64 = selector(current)
+                    s.values.insert(key.clone(), v)
+                    s.totals.add(v)
+                }
+            }
+            .Remove { key, .. } => {
+                if s.values.remove(key) is .Some(prev) {
+                    if s.totals.remove(prev) {
+                        recompute = true
+                    }
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.values.clear()
+                    s.totals.reset()
+                    recompute = false
+                } else {
+                    for entry in previous {
+                        if s.values.remove(entry.key) is .Some(prev) {
+                            if s.totals.remove(prev) {
+                                recompute = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if recompute {
+        s.totals.reset()
+        s.values.for_each { _k, v => s.totals.add(v) }
+    }
+    .Some(s.current())
+}
+
+priv fn compute_extreme<S: std.Clone + TotalComparable>(
+    values: [S],
+    empty_value: S,
+    prefer_greater: bool,
+) -> S {
+    if values.is_empty() {
+        return empty_value.clone()
+    }
+    let best: S = values[0].clone()
+    let n: u64 = values.len()
+    for i in 1..n {
+        let ord: Ordering = TotalComparable.total_cmp(values[i], best)
+        let replace: bool = match ord {
+            .Greater => prefer_greater
+            .Less => !prefer_greater
+            .Equal => false
+        }
+        if replace {
+            best = values[i].clone()
+        }
+    }
+    best
+}
+
+/// Layer A min_by/max_by state machine over ListChange<T>.
+/// Recomputes from remaining values whenever an extremum leaves so stale values never persist.
+pub struct ListExtremeState<S> {
+    priv values: Vec<S>
+    priv last: Option<S>
+    priv empty_value: S
+    priv prefer_greater: bool
+}
+
+pub fn ListExtremeState.new<S>(move empty_value: S, prefer_greater: bool) -> ListExtremeState<S> {
+    ListExtremeState {
+        values: [],
+        last: .None,
+        empty_value,
+        prefer_greater,
+    }
+}
+
+pub fn ListExtremeState.apply_changes_with<T, S: std.Clone + std.Storable + TotalComparable>(
+    mut s: ListExtremeState<S>,
+    changes: [ListChange<T>],
+    selector: T -> S,
+) -> Option<S> from {} {
+    if changes.is_empty() {
+        return .None
+    }
+    for change in changes {
+        match change {
+            .Add { index, item } => {
+                let at: u64 = if index < s.values.len() { index } else { s.values.len() }
+                let picked: S = clone_detached(selector(item))
+                agg_insert_clamped(mut s.values, at, move picked)
+            }
+            .AddRange { index, items } => {
+                let at: u64 = if index < s.values.len() { index } else { s.values.len() }
+                let offset: u64 = 0
+                for item in items {
+                    let picked: S = clone_detached(selector(item))
+                    agg_insert_clamped(mut s.values, at + offset, move picked)
+                    offset += 1
+                }
+            }
+            .Replace { index, new, .. } | .Refresh { index, item: new } => {
+                if index < s.values.len() {
+                    s.values[index] = clone_detached(selector(new))
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = s.values.len()
+                if from < n && to < n && from != to {
+                    if s.values.try_remove(from) is .Some(v) {
+                        agg_insert_clamped(mut s.values, to, move v)
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                let _r: Option<S> = s.values.try_remove(index)
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = s.values.len()
+                if index < n {
+                    let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                    let clamped: u64 = if end_idx < n { end_idx } else { n }
+                    let rem: u64 = clamped - index
+                    let shift: u64 = n - clamped
+                    for i in 0..shift {
+                        s.values.swap(index + i, clamped + i)
+                    }
+                    s.values.truncate(n - rem)
+                }
+            }
+            .Clear { .. } => {
+                s.values.clear()
+            }
+        }
+    }
+    let next: S = compute_extreme(s.values.view_of(), s.empty_value, s.prefer_greater)
+    let same: bool = match s.last {
+        .Some(prev) => total_eq(prev, next)
+        .None => false
+    }
+    if same {
+        .None
+    } else {
+        s.last = .Some(clone_detached(next))
+        .Some(clone_detached(next))
+    }
+}
+
+/// Layer A min_by/max_by state machine over CacheChange<K, T>.
+pub struct CacheExtremeState<K, S> {
+    priv values: Map<K, S>
+    priv scratch: Vec<S>
+    priv last: Option<S>
+    priv empty_value: S
+    priv prefer_greater: bool
+}
+
+pub fn CacheExtremeState.new<K, S>(move empty_value: S, prefer_greater: bool) -> CacheExtremeState<K, S> {
+    CacheExtremeState {
+        values: Map.new<K, S>(),
+        scratch: [],
+        last: .None,
+        empty_value,
+        prefer_greater,
+    }
+}
+
+pub fn CacheExtremeState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable>(
+    mut s: CacheExtremeState<K, S>,
+    changes: [CacheChange<K, T>],
+    selector: T -> S,
+) -> Option<S> from {} {
+    if changes.is_empty() {
+        return .None
+    }
+    for change in changes {
+        match change {
+            .Add { key, current, .. } => {
+                s.values.insert(key.clone(), clone_detached(selector(current)))
+            }
+            .Update { key, current, .. } | .Refresh { key, current, .. } | .Move { key, current, .. } => {
+                if s.values.contains(key) {
+                    s.values.insert(key.clone(), clone_detached(selector(current)))
+                }
+            }
+            .Remove { key, .. } => {
+                let _r: Option<S> = s.values.remove(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.values.clear()
+                } else {
+                    for entry in previous {
+                        let _r: Option<S> = s.values.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+    s.scratch.clear()
+    s.values.for_each { _k, v => s.scratch.push(v.clone()) }
+    let next: S = compute_extreme(s.scratch.view_of(), s.empty_value, s.prefer_greater)
+    let same: bool = match s.last {
+        .Some(prev) => total_eq(prev, next)
+        .None => false
+    }
+    if same {
+        .None
+    } else {
+        s.last = .Some(clone_detached(next))
+        .Some(clone_detached(next))
+    }
+}
+
+/// Layer A list snapshot query state machine.
+pub struct ListQueryState<T> {
+    priv items: Vec<T>
+}
+
+pub fn ListExtremeState.current<S: std.Clone + std.Storable>(s: ListExtremeState<S>) -> Option<S> from {} {
+    match s.last {
+        .Some(v) => .Some(clone_detached(v))
+        .None => .None
+    }
+}
+
+pub fn CacheExtremeState.current<K, S: std.Clone + std.Storable>(s: CacheExtremeState<K, S>) -> Option<S> from {} {
+    match s.last {
+        .Some(v) => .Some(clone_detached(v))
+        .None => .None
+    }
+}
+
+pub fn ListQueryState.new<T>() -> ListQueryState<T> {
+    ListQueryState { items: [] }
+}
+
+pub fn ListQueryState.apply_batch<T: std.Clone>(mut s: ListQueryState<T>, batch: ChangeSet<ListChange<T>>) -> bool {
+    if batch.is_empty() {
+        return false
+    }
+    apply_list_changes(mut s.items, batch.changes.view_of())
+    true
+}
+
+pub fn ListQueryState.snapshot<T: std.Clone + std.Storable>(s: ListQueryState<T>) -> Vec<T> {
+    let n: u64 = s.items.len()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    for i in 0..n {
+        out.push(clone_detached(s.items[i]))
+    }
+    out
+}
+
+pub fn ListQueryState.sorted_snapshot<T: std.Clone>(s: ListQueryState<T>, cmp: (T, T) -> Ordering) -> Vec<T> {
+    let out: Vec<T> = s.items.clone()
+    out.sort_by(cmp)
+    out
+}
+
+/// Layer A cache snapshot query state machine powering query_when_changed.
+pub struct CacheQueryState<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+}
+
+pub fn CacheQueryState.new<K, T>() -> CacheQueryState<K, T> {
+    CacheQueryState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+    }
+}
+
+pub fn CacheQueryState.apply_batch<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut s: CacheQueryState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> bool {
+    if batch.is_empty() {
+        return false
+    }
+    apply_cache_changes(mut s.items, mut s.order, batch.changes.view_of())
+    true
+}
+
+pub fn CacheQueryState.snapshot<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    s: CacheQueryState<K, T>,
+) -> CacheQuery<K, T> {
+    let n: u64 = s.order.len()
+    let entries: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(n)
+    for i in 0..n {
+        if s.order.get_view(i) is .Some(kv) {
+            if s.items.get_view(kv) is .Some(val) {
+                entries.push(CacheEntry.new(clone_detached(kv), clone_detached(val)))
+            }
+        }
+    }
+    CacheQuery.new(move entries)
+}
+
+pub fn CacheQueryState.sorted_snapshot<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    s: CacheQueryState<K, T>,
+    cmp: (T, T) -> Ordering,
+) -> Vec<T> {
+    let out: Vec<T> = s.snapshot().items()
+    out.sort_by(cmp)
+    out
+}
+
+// ---------- Layer B: Thin generic ValuePipe wrappers (+ *_fn shorthands) ----------
+
+priv fn map_coll_err(err: CollectionError) -> ReactiveError {
+    match err {
+        .Poisoned => .Poisoned
+        .Disposed => .Disposed
+        .MissingKey => .External("missing key")
+        .IndexOutOfRange => .External("index out of range")
+        .NestedUpdate => .External("nested update")
+        .Contended => .External("contended")
+    }
+}
+
+pub linear struct ListCountPipe<P> {
+    priv pipe: P
+    priv state: ListCountState
+}
+
+pub fn ListCountPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListCountPipe<P> {
+    ListCountPipe { pipe, state: ListCountState.new() }
+}
+
+pub fn ListCountPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListCountPipe<P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListCountPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: ListCountPipe<P>) -> Vec<u64> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<u64> = []
+    for batch in move batches {
+        if p.state.apply_changes(batch.changes.view_of()) is .Some(n) {
+            out.push(n)
+        }
+    }
+    out
+}
+
+pub fn ListCountPipe.into_pipe<P: ?Discard>(move p: ListCountPipe<P>) -> P {
+    let ListCountPipe { pipe, state: _s } = p
+    move pipe
+}
+
+pub linear struct CacheCountPipe<P> {
+    priv pipe: P
+    priv state: CacheCountState
+}
+
+pub fn CacheCountPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheCountPipe<P> {
+    CacheCountPipe { pipe, state: CacheCountState.new() }
+}
+
+pub fn CacheCountPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheCountPipe<P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheCountPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mut p: CacheCountPipe<P>) -> Vec<u64> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<u64> = []
+    for batch in move batches {
+        if p.state.apply_changes(batch.changes.view_of()) is .Some(n) {
+            out.push(n)
+        }
+    }
+    out
+}
+
+pub fn CacheCountPipe.into_pipe<P: ?Discard>(move p: CacheCountPipe<P>) -> P {
+    let CacheCountPipe { pipe, state: _s } = p
+    move pipe
+}
+
+pub linear struct ListIsEmptyPipe<P> {
+    priv pipe: P
+    priv count: ListCountState
+    priv emptiness: EmptinessState
+}
+
+pub fn ListIsEmptyPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P, want_empty: bool) -> ListIsEmptyPipe<P> {
+    ListIsEmptyPipe {
+        pipe,
+        count: ListCountState.new(),
+        emptiness: EmptinessState.new(want_empty),
+    }
+}
+
+pub fn ListIsEmptyPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListIsEmptyPipe<P>) -> bool {
+    p.emptiness.last is .None || ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListIsEmptyPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: ListIsEmptyPipe<P>) -> Vec<bool> fails { CollectionError } {
+    let out: Vec<bool> = []
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            if p.count.apply_changes(batch.changes.view_of()) is .Some(n) {
+                if p.emptiness.apply_count(n) is .Some(b) {
+                    out.push(b)
+                }
+            }
+        }
+    }
+    if p.emptiness.ensure_initial() is .Some(b) {
+        out.push(b)
+    }
+    out
+}
+
+pub fn ListIsEmptyPipe.into_pipe<P: ?Discard>(move p: ListIsEmptyPipe<P>) -> P {
+    let ListIsEmptyPipe { pipe, count: _c, emptiness: _e } = p
+    move pipe
+}
+
+pub linear struct CacheIsEmptyPipe<P> {
+    priv pipe: P
+    priv count: CacheCountState
+    priv emptiness: EmptinessState
+}
+
+pub fn CacheIsEmptyPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P, want_empty: bool) -> CacheIsEmptyPipe<P> {
+    CacheIsEmptyPipe {
+        pipe,
+        count: CacheCountState.new(),
+        emptiness: EmptinessState.new(want_empty),
+    }
+}
+
+pub fn CacheIsEmptyPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheIsEmptyPipe<P>) -> bool {
+    p.emptiness.last is .None || ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheIsEmptyPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mut p: CacheIsEmptyPipe<P>) -> Vec<bool> fails { CollectionError } {
+    let out: Vec<bool> = []
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            if p.count.apply_changes(batch.changes.view_of()) is .Some(n) {
+                if p.emptiness.apply_count(n) is .Some(b) {
+                    out.push(b)
+                }
+            }
+        }
+    }
+    if p.emptiness.ensure_initial() is .Some(b) {
+        out.push(b)
+    }
+    out
+}
+
+pub fn CacheIsEmptyPipe.into_pipe<P: ?Discard>(move p: CacheIsEmptyPipe<P>) -> P {
+    let CacheIsEmptyPipe { pipe, count: _c, emptiness: _e } = p
+    move pipe
+}
+
+pub linear struct ListSumPipe<N, P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: ListSumState<N>
+}
+
+/// Owned-output selector trait for generic Layer B aggregate pipes (mirrors OwnedMapper from value_stream.blood).
+pub trait ValueSelector<T, U> {
+    fn select_value(s: Self, item: T) -> U from {}
+}
+
+impl<T> ValueSelector<T, i32> for FnMapper<T, i32> {
+    fn select_value(s: FnMapper<T, i32>, item: T) -> i32 {
+        let f: fn(T) -> i32 = s.func
+        f(item)
+    }
+}
+
+impl<T> ValueSelector<T, i64> for FnMapper<T, i64> {
+    fn select_value(s: FnMapper<T, i64>, item: T) -> i64 {
+        let f: fn(T) -> i64 = s.func
+        f(item)
+    }
+}
+
+impl<T> ValueSelector<T, u32> for FnMapper<T, u32> {
+    fn select_value(s: FnMapper<T, u32>, item: T) -> u32 {
+        let f: fn(T) -> u32 = s.func
+        f(item)
+    }
+}
+
+impl<T> ValueSelector<T, u64> for FnMapper<T, u64> {
+    fn select_value(s: FnMapper<T, u64>, item: T) -> u64 {
+        let f: fn(T) -> u64 = s.func
+        f(item)
+    }
+}
+
+impl<T> ValueSelector<T, f32> for FnMapper<T, f32> {
+    fn select_value(s: FnMapper<T, f32>, item: T) -> f32 {
+        let f: fn(T) -> f32 = s.func
+        f(item)
+    }
+}
+
+impl<T> ValueSelector<T, f64> for FnMapper<T, f64> {
+    fn select_value(s: FnMapper<T, f64>, item: T) -> f64 {
+        let f: fn(T) -> f64 = s.func
+        f(item)
+    }
+}
+
+impl<T> ValueSelector<T, str> for FnMapper<T, str> {
+    fn select_value(s: FnMapper<T, str>, item: T) -> str {
+        let f: fn(T) -> str = s.func
+        let res: str = f(item)
+        res.clone()
+    }
+}
+
+pub fn ListSumPipe.new<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>>(
+    move pipe: P,
+    move selector: M,
+    dummy: N,
+) -> ListSumPipe<N, P, M> {
+    ListSumPipe {
+        pipe,
+        selector,
+        state: ListSumState.new(dummy),
+    }
+}
+
+pub fn ListSumPipe.has_pending<T, N, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListSumPipe<N, P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_list_sum_sel<T, N: Numeric + std.Copy + std.Storable, M: ValueSelector<T, N>>(
+    mut st: ListSumState<N>,
+    changes: [ListChange<T>],
+    sel: M,
+) -> bool {
+    st.apply_changes_with(changes, { item => ValueSelector.select_value(sel, item) }) is .Some(_)
+}
+
+priv fn poll_list_sum_inner<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>>(
+    mut pipe: P,
+    mut st: ListSumState<N>,
+    sel: M,
+) -> Vec<N> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut pipe)?
+    let out: Vec<N> = []
+    for batch in move batches {
+        if apply_list_sum_sel(mut st, batch.changes.view_of(), sel) {
+            out.push(clone_detached(st.current()))
+        }
+    }
+    out
+}
+
+pub fn ListSumPipe.poll<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>>(
+    mut p: ListSumPipe<N, P, M>,
+) -> Vec<N> from {} fails { CollectionError } {
+    poll_list_sum_inner(mut p.pipe, mut p.state, p.selector)?
+}
+
+pub fn ListSumPipe.into_pipe<N, P: ?Discard, M>(move p: ListSumPipe<N, P, M>) -> P {
+    let ListSumPipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn list_sum_by_fn<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> N,
+    dummy: N,
+) -> ListSumFnPipe<T, N, P> {
+    ListSumFnPipe { pipe, func, state: ListSumState.new(dummy) }
+}
+
+pub linear struct ListSumFnPipe<T, N, P> {
+    priv pipe: P
+    priv func: fn(T) -> N
+    priv state: ListSumState<N>
+}
+
+pub fn ListSumFnPipe.has_pending<T, N, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListSumFnPipe<T, N, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListSumFnPipe.poll<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListSumFnPipe<T, N, P>,
+) -> Vec<N> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let f: fn(T) -> N = p.func
+    let out: Vec<N> = []
+    for batch in move batches {
+        if p.state.apply_changes_with(batch.changes.view_of(), { item => clone_detached(f(item)) }) is .Some(_) {
+            out.push(clone_detached(p.state.current()))
+        }
+    }
+    out
+}
+
+pub fn ListSumFnPipe.into_pipe<T, N, P: ?Discard>(move p: ListSumFnPipe<T, N, P>) -> P {
+    let ListSumFnPipe { pipe, func: _f, state: _s } = p
+    move pipe
+}
+
+pub linear struct CacheSumPipe<K, N, P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: CacheSumState<K, N>
+}
+
+pub fn CacheSumPipe.new<K, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>>(
+    move pipe: P,
+    move selector: M,
+    dummy: N,
+) -> CacheSumPipe<K, N, P, M> {
+    CacheSumPipe {
+        pipe,
+        selector,
+        state: CacheSumState.new(dummy),
+    }
+}
+
+pub fn CacheSumPipe.has_pending<K, T, N, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheSumPipe<K, N, P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_cache_sum_sel<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, M: ValueSelector<T, N>>(
+    mut st: CacheSumState<K, N>,
+    changes: [CacheChange<K, T>],
+    sel: M,
+) -> bool {
+    st.apply_changes_with(changes, { item => ValueSelector.select_value(sel, item) }) is .Some(_)
+}
+
+pub fn CacheSumPipe.poll<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>>(
+    mut p: CacheSumPipe<K, N, P, M>,
+) -> Vec<N> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<N> = []
+    for batch in move batches {
+        if apply_cache_sum_sel(mut p.state, batch.changes.view_of(), p.selector) {
+            out.push(clone_detached(p.state.current()))
+        }
+    }
+    out
+}
+
+pub fn CacheSumPipe.into_pipe<K, N, P: ?Discard, M>(move p: CacheSumPipe<K, N, P, M>) -> P {
+    let CacheSumPipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn cache_sum_by_fn<K, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> N,
+    dummy: N,
+) -> CacheSumFnPipe<K, T, N, P> {
+    CacheSumFnPipe { pipe, func, state: CacheSumState.new(dummy) }
+}
+
+pub linear struct CacheSumFnPipe<K, T, N, P> {
+    priv pipe: P
+    priv func: fn(T) -> N
+    priv state: CacheSumState<K, N>
+}
+
+pub fn CacheSumFnPipe.has_pending<K, T, N, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheSumFnPipe<K, T, N, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheSumFnPipe.poll<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheSumFnPipe<K, T, N, P>,
+) -> Vec<N> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let f: fn(T) -> N = p.func
+    let out: Vec<N> = []
+    for batch in move batches {
+        if p.state.apply_changes_with(batch.changes.view_of(), { item => clone_detached(f(item)) }) is .Some(_) {
+            out.push(clone_detached(p.state.current()))
+        }
+    }
+    out
+}
+
+pub fn CacheSumFnPipe.into_pipe<K, T, N, P: ?Discard>(move p: CacheSumFnPipe<K, T, N, P>) -> P {
+    let CacheSumFnPipe { pipe, func: _f, state: _s } = p
+    move pipe
+}
+
+pub linear struct ListAvgPipe<P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: ListAvgState
+}
+
+pub fn ListAvgPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
+    move pipe: P,
+    move selector: M,
+    empty_value: f64,
+) -> ListAvgPipe<P, M> {
+    ListAvgPipe {
+        pipe,
+        selector,
+        state: ListAvgState.new(empty_value),
+    }
+}
+
+pub fn ListAvgPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListAvgPipe<P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_list_avg_sel<T, M: Mapper<T, f64>>(
+    mut st: ListAvgState,
+    changes: [ListChange<T>],
+    sel: M,
+) -> Option<f64> {
+    st.apply_changes_with(changes, { item => Mapper.map(sel, item) })
+}
+
+pub fn ListAvgPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
+    mut p: ListAvgPipe<P, M>,
+) -> Vec<f64> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<f64> = []
+    for batch in move batches {
+        if apply_list_avg_sel(mut p.state, batch.changes.view_of(), p.selector) is .Some(avg) {
+            out.push(avg)
+        }
+    }
+    out
+}
+
+pub fn ListAvgPipe.into_pipe<P: ?Discard, M>(move p: ListAvgPipe<P, M>) -> P {
+    let ListAvgPipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn list_avg_by_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> f64,
+    empty_value: f64,
+) -> ListAvgPipe<P, FnMapper<T, f64>> {
+    ListAvgPipe.new(move pipe, FnMapper.new(func), empty_value)
+}
+
+pub linear struct CacheAvgPipe<K, P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: CacheAvgState<K>
+}
+
+pub fn CacheAvgPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
+    move pipe: P,
+    move selector: M,
+    empty_value: f64,
+) -> CacheAvgPipe<K, P, M> {
+    CacheAvgPipe {
+        pipe,
+        selector,
+        state: CacheAvgState.new(empty_value),
+    }
+}
+
+pub fn CacheAvgPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheAvgPipe<K, P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_cache_avg_sel<K: std.Clone + std.Eq + std.Hash, T, M: Mapper<T, f64>>(
+    mut st: CacheAvgState<K>,
+    changes: [CacheChange<K, T>],
+    sel: M,
+) -> Option<f64> {
+    st.apply_changes_with(changes, { item => Mapper.map(sel, item) })
+}
+
+pub fn CacheAvgPipe.poll<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
+    mut p: CacheAvgPipe<K, P, M>,
+) -> Vec<f64> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<f64> = []
+    for batch in move batches {
+        if apply_cache_avg_sel(mut p.state, batch.changes.view_of(), p.selector) is .Some(avg) {
+            out.push(avg)
+        }
+    }
+    out
+}
+
+pub fn CacheAvgPipe.into_pipe<K, P: ?Discard, M>(move p: CacheAvgPipe<K, P, M>) -> P {
+    let CacheAvgPipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn cache_avg_by_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> f64,
+    empty_value: f64,
+) -> CacheAvgPipe<K, P, FnMapper<T, f64>> {
+    CacheAvgPipe.new(move pipe, FnMapper.new(func), empty_value)
+}
+
+pub linear struct ListStdDevPipe<P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: ListStdDevState
+}
+
+pub fn ListStdDevPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
+    move pipe: P,
+    move selector: M,
+    fallback_value: f64,
+) -> ListStdDevPipe<P, M> {
+    ListStdDevPipe {
+        pipe,
+        selector,
+        state: ListStdDevState.new(fallback_value),
+    }
+}
+
+pub fn ListStdDevPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListStdDevPipe<P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_list_stddev_sel<T, M: Mapper<T, f64>>(
+    mut st: ListStdDevState,
+    changes: [ListChange<T>],
+    sel: M,
+) -> Option<f64> {
+    st.apply_changes_with(changes, { item => Mapper.map(sel, item) })
+}
+
+pub fn ListStdDevPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
+    mut p: ListStdDevPipe<P, M>,
+) -> Vec<f64> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<f64> = []
+    for batch in move batches {
+        if apply_list_stddev_sel(mut p.state, batch.changes.view_of(), p.selector) is .Some(sd) {
+            out.push(sd)
+        }
+    }
+    out
+}
+
+pub fn ListStdDevPipe.into_pipe<P: ?Discard, M>(move p: ListStdDevPipe<P, M>) -> P {
+    let ListStdDevPipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn list_std_dev_by_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> f64,
+    fallback_value: f64,
+) -> ListStdDevPipe<P, FnMapper<T, f64>> {
+    ListStdDevPipe.new(move pipe, FnMapper.new(func), fallback_value)
+}
+
+pub linear struct CacheStdDevPipe<K, P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: CacheStdDevState<K>
+}
+
+pub fn CacheStdDevPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
+    move pipe: P,
+    move selector: M,
+    fallback_value: f64,
+) -> CacheStdDevPipe<K, P, M> {
+    CacheStdDevPipe {
+        pipe,
+        selector,
+        state: CacheStdDevState.new(fallback_value),
+    }
+}
+
+pub fn CacheStdDevPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheStdDevPipe<K, P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_cache_stddev_sel<K: std.Clone + std.Eq + std.Hash, T, M: Mapper<T, f64>>(
+    mut st: CacheStdDevState<K>,
+    changes: [CacheChange<K, T>],
+    sel: M,
+) -> Option<f64> {
+    st.apply_changes_with(changes, { item => Mapper.map(sel, item) })
+}
+
+pub fn CacheStdDevPipe.poll<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
+    mut p: CacheStdDevPipe<K, P, M>,
+) -> Vec<f64> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<f64> = []
+    for batch in move batches {
+        if apply_cache_stddev_sel(mut p.state, batch.changes.view_of(), p.selector) is .Some(sd) {
+            out.push(sd)
+        }
+    }
+    out
+}
+
+pub fn CacheStdDevPipe.into_pipe<K, P: ?Discard, M>(move p: CacheStdDevPipe<K, P, M>) -> P {
+    let CacheStdDevPipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn cache_std_dev_by_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> f64,
+    fallback_value: f64,
+) -> CacheStdDevPipe<K, P, FnMapper<T, f64>> {
+    CacheStdDevPipe.new(move pipe, FnMapper.new(func), fallback_value)
+}
+
+pub linear struct ListExtremePipe<S, P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: ListExtremeState<S>
+}
+
+pub fn ListExtremePipe.min_by<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>>(
+    move pipe: P,
+    move selector: M,
+    move empty_value: S,
+) -> ListExtremePipe<S, P, M> {
+    ListExtremePipe { pipe, selector, state: ListExtremeState.new(move empty_value, false) }
+}
+
+pub fn ListExtremePipe.max_by<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>>(
+    move pipe: P,
+    move selector: M,
+    move empty_value: S,
+) -> ListExtremePipe<S, P, M> {
+    ListExtremePipe { pipe, selector, state: ListExtremeState.new(move empty_value, true) }
+}
+
+pub fn ListExtremePipe.has_pending<T, S, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListExtremePipe<S, P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_list_extreme_sel<T, S: std.Clone + std.Storable + TotalComparable, M: ValueSelector<T, S>>(
+    mut st: ListExtremeState<S>,
+    changes: [ListChange<T>],
+    sel: M,
+) -> bool {
+    st.apply_changes_with(changes, { item => ValueSelector.select_value(sel, item) }) is .Some(_)
+}
+
+pub fn ListExtremePipe.poll<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>>(
+    mut p: ListExtremePipe<S, P, M>,
+) -> Vec<S> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<S> = []
+    for batch in move batches {
+        if apply_list_extreme_sel(mut p.state, batch.changes.view_of(), p.selector) {
+            if p.state.current() is .Some(val) {
+                out.push(clone_detached(val))
+            }
+        }
+    }
+    out
+}
+
+pub fn ListExtremePipe.into_pipe<S, P: ?Discard, M>(move p: ListExtremePipe<S, P, M>) -> P {
+    let ListExtremePipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn list_min_by_fn<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> S,
+    move empty_value: S,
+) -> ListExtremeFnPipe<T, S, P> {
+    ListExtremeFnPipe { pipe, func, state: ListExtremeState.new(move empty_value, false) }
+}
+
+pub fn list_max_by_fn<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> S,
+    move empty_value: S,
+) -> ListExtremeFnPipe<T, S, P> {
+    ListExtremeFnPipe { pipe, func, state: ListExtremeState.new(move empty_value, true) }
+}
+
+pub linear struct ListExtremeFnPipe<T, S, P> {
+    priv pipe: P
+    priv func: fn(T) -> S
+    priv state: ListExtremeState<S>
+}
+
+pub fn ListExtremeFnPipe.has_pending<T, S, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListExtremeFnPipe<T, S, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListExtremeFnPipe.poll<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListExtremeFnPipe<T, S, P>,
+) -> Vec<S> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let f: fn(T) -> S = p.func
+    let out: Vec<S> = []
+    for batch in move batches {
+        if p.state.apply_changes_with(batch.changes.view_of(), { item => clone_detached(f(item)) }) is .Some(_) {
+            if p.state.current() is .Some(val) {
+                out.push(clone_detached(val))
+            }
+        }
+    }
+    out
+}
+
+pub fn ListExtremeFnPipe.into_pipe<T, S, P: ?Discard>(move p: ListExtremeFnPipe<T, S, P>) -> P {
+    let ListExtremeFnPipe { pipe, func: _f, state: _s } = p
+    move pipe
+}
+
+pub linear struct CacheExtremePipe<K, S, P, M> {
+    priv pipe: P
+    priv selector: M
+    priv state: CacheExtremeState<K, S>
+}
+
+pub fn CacheExtremePipe.min_by<K, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
+    move pipe: P,
+    move selector: M,
+    move empty_value: S,
+) -> CacheExtremePipe<K, S, P, M> {
+    CacheExtremePipe { pipe, selector, state: CacheExtremeState.new(move empty_value, false) }
+}
+
+pub fn CacheExtremePipe.max_by<K, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
+    move pipe: P,
+    move selector: M,
+    move empty_value: S,
+) -> CacheExtremePipe<K, S, P, M> {
+    CacheExtremePipe { pipe, selector, state: CacheExtremeState.new(move empty_value, true) }
+}
+
+pub fn CacheExtremePipe.has_pending<K, T, S, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheExtremePipe<K, S, P, M>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn apply_cache_extreme_sel<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, M: ValueSelector<T, S>>(
+    mut st: CacheExtremeState<K, S>,
+    changes: [CacheChange<K, T>],
+    sel: M,
+) -> bool {
+    st.apply_changes_with(changes, { item => ValueSelector.select_value(sel, item) }) is .Some(_)
+}
+
+pub fn CacheExtremePipe.poll<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
+    mut p: CacheExtremePipe<K, S, P, M>,
+) -> Vec<S> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<S> = []
+    for batch in move batches {
+        if apply_cache_extreme_sel(mut p.state, batch.changes.view_of(), p.selector) {
+            if p.state.current() is .Some(val) {
+                out.push(clone_detached(val))
+            }
+        }
+    }
+    out
+}
+
+pub fn CacheExtremePipe.into_pipe<K, S, P: ?Discard, M>(move p: CacheExtremePipe<K, S, P, M>) -> P {
+    let CacheExtremePipe { pipe, selector: _m, state: _s } = p
+    move pipe
+}
+
+pub fn cache_min_by_fn<K, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> S,
+    move empty_value: S,
+) -> CacheExtremeFnPipe<K, T, S, P> {
+    CacheExtremeFnPipe { pipe, func, state: CacheExtremeState.new(move empty_value, false) }
+}
+
+pub fn cache_max_by_fn<K, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> S,
+    move empty_value: S,
+) -> CacheExtremeFnPipe<K, T, S, P> {
+    CacheExtremeFnPipe { pipe, func, state: CacheExtremeState.new(move empty_value, true) }
+}
+
+pub linear struct CacheExtremeFnPipe<K, T, S, P> {
+    priv pipe: P
+    priv func: fn(T) -> S
+    priv state: CacheExtremeState<K, S>
+}
+
+pub fn CacheExtremeFnPipe.has_pending<K, T, S, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheExtremeFnPipe<K, T, S, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheExtremeFnPipe.poll<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheExtremeFnPipe<K, T, S, P>,
+) -> Vec<S> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let f: fn(T) -> S = p.func
+    let out: Vec<S> = []
+    for batch in move batches {
+        if p.state.apply_changes_with(batch.changes.view_of(), { item => clone_detached(f(item)) }) is .Some(_) {
+            if p.state.current() is .Some(val) {
+                out.push(clone_detached(val))
+            }
+        }
+    }
+    out
+}
+
+pub fn CacheExtremeFnPipe.into_pipe<K, T, S, P: ?Discard>(move p: CacheExtremeFnPipe<K, T, S, P>) -> P {
+    let CacheExtremeFnPipe { pipe, func: _f, state: _s } = p
+    move pipe
+}
+
+pub linear struct ListQueryPipe<T, P> {
+    priv pipe: P
+    priv state: ListQueryState<T>
+}
+
+pub fn ListQueryPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListQueryPipe<T, P> {
+    ListQueryPipe { pipe, state: ListQueryState.new<T>() }
+}
+
+pub fn ListQueryPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListQueryPipe<T, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListQueryPipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListQueryPipe<T, P>,
+) -> Vec<Vec<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<Vec<T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            out.push(p.state.snapshot())
+        }
+    }
+    out
+}
+
+pub fn ListQueryPipe.into_pipe<T, P: ?Discard>(move p: ListQueryPipe<T, P>) -> P {
+    let ListQueryPipe { pipe, state: _s } = p
+    move pipe
+}
+
+pub linear struct CacheQueryPipe<K, T, P> {
+    priv pipe: P
+    priv state: CacheQueryState<K, T>
+}
+
+pub fn CacheQueryPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheQueryPipe<K, T, P> {
+    CacheQueryPipe { pipe, state: CacheQueryState.new<K, T>() }
+}
+
+pub fn CacheQueryPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheQueryPipe<K, T, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheQueryPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheQueryPipe<K, T, P>,
+) -> Vec<CacheQuery<K, T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<CacheQuery<K, T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            out.push(p.state.snapshot())
+        }
+    }
+    out
+}
+
+pub fn CacheQueryPipe.into_pipe<K, T, P: ?Discard>(move p: CacheQueryPipe<K, T, P>) -> P {
+    let CacheQueryPipe { pipe, state: _s } = p
+    move pipe
+}
+
+// ValuePipe trait implementations for Layer B aggregate pipes
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<u64> for ListCountPipe<P> {
+    fn has_pending(s: ListCountPipe<P>) -> bool { ListCountPipe.has_pending(s) }
+    fn poll_values(mut s: ListCountPipe<P>) -> Vec<u64> fails { ReactiveError } {
+        ListCountPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<u64> for CacheCountPipe<P> {
+    fn has_pending(s: CacheCountPipe<P>) -> bool { CacheCountPipe.has_pending(s) }
+    fn poll_values(mut s: CacheCountPipe<P>) -> Vec<u64> fails { ReactiveError } {
+        CacheCountPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<bool> for ListIsEmptyPipe<P> {
+    fn has_pending(s: ListIsEmptyPipe<P>) -> bool { ListIsEmptyPipe.has_pending(s) }
+    fn poll_values(mut s: ListIsEmptyPipe<P>) -> Vec<bool> fails { ReactiveError } {
+        ListIsEmptyPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<bool> for CacheIsEmptyPipe<P> {
+    fn has_pending(s: CacheIsEmptyPipe<P>) -> bool { CacheIsEmptyPipe.has_pending(s) }
+    fn poll_values(mut s: CacheIsEmptyPipe<P>) -> Vec<bool> fails { ReactiveError } {
+        CacheIsEmptyPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>> ValuePipe<N> for ListSumPipe<N, P, M> {
+    fn has_pending(s: ListSumPipe<N, P, M>) -> bool { ListSumPipe.has_pending(s) }
+    fn poll_values(mut s: ListSumPipe<N, P, M>) -> Vec<N> fails { ReactiveError } {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
+        let out: Vec<N> = []
+        for batch in move batches {
+            if apply_list_sum_sel(mut s.state, batch.changes.view_of(), s.selector) {
+                out.push(clone_detached(s.state.current()))
+            }
+        }
+        out
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>> ValuePipe<N> for CacheSumPipe<K, N, P, M> {
+    fn has_pending(s: CacheSumPipe<K, N, P, M>) -> bool { CacheSumPipe.has_pending(s) }
+    fn poll_values(mut s: CacheSumPipe<K, N, P, M>) -> Vec<N> fails { ReactiveError } {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
+        let out: Vec<N> = []
+        for batch in move batches {
+            if apply_cache_sum_sel(mut s.state, batch.changes.view_of(), s.selector) {
+                out.push(clone_detached(s.state.current()))
+            }
+        }
+        out
+    }
+}
+
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for ListAvgPipe<P, M> {
+    fn has_pending(s: ListAvgPipe<P, M>) -> bool { ListAvgPipe.has_pending(s) }
+    fn poll_values(mut s: ListAvgPipe<P, M>) -> Vec<f64> fails { ReactiveError } {
+        ListAvgPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for CacheAvgPipe<K, P, M> {
+    fn has_pending(s: CacheAvgPipe<K, P, M>) -> bool { CacheAvgPipe.has_pending(s) }
+    fn poll_values(mut s: CacheAvgPipe<K, P, M>) -> Vec<f64> fails { ReactiveError } {
+        CacheAvgPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for ListStdDevPipe<P, M> {
+    fn has_pending(s: ListStdDevPipe<P, M>) -> bool { ListStdDevPipe.has_pending(s) }
+    fn poll_values(mut s: ListStdDevPipe<P, M>) -> Vec<f64> fails { ReactiveError } {
+        ListStdDevPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for CacheStdDevPipe<K, P, M> {
+    fn has_pending(s: CacheStdDevPipe<K, P, M>) -> bool { CacheStdDevPipe.has_pending(s) }
+    fn poll_values(mut s: CacheStdDevPipe<K, P, M>) -> Vec<f64> fails { ReactiveError } {
+        CacheStdDevPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>> ValuePipe<S> for ListExtremePipe<S, P, M> {
+    fn has_pending(s: ListExtremePipe<S, P, M>) -> bool { ListExtremePipe.has_pending(s) }
+    fn poll_values(mut s: ListExtremePipe<S, P, M>) -> Vec<S> fails { ReactiveError } {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
+        let out: Vec<S> = []
+        for batch in move batches {
+            if apply_list_extreme_sel(mut s.state, batch.changes.view_of(), s.selector) {
+                if s.state.current() is .Some(val) {
+                    out.push(clone_detached(val))
+                }
+            }
+        }
+        out
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>> ValuePipe<S> for CacheExtremePipe<K, S, P, M> {
+    fn has_pending(s: CacheExtremePipe<K, S, P, M>) -> bool { CacheExtremePipe.has_pending(s) }
+    fn poll_values(mut s: CacheExtremePipe<K, S, P, M>) -> Vec<S> fails { ReactiveError } {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
+        let out: Vec<S> = []
+        for batch in move batches {
+            if apply_cache_extreme_sel(mut s.state, batch.changes.view_of(), s.selector) {
+                if s.state.current() is .Some(val) {
+                    out.push(clone_detached(val))
+                }
+            }
+        }
+        out
+    }
+}
+
+impl<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<Vec<T>> for ListQueryPipe<T, P> {
+    fn has_pending(s: ListQueryPipe<T, P>) -> bool { ListQueryPipe.has_pending(s) }
+    fn poll_values(mut s: ListQueryPipe<T, P>) -> Vec<Vec<T>> fails { ReactiveError } {
+        ListQueryPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<CacheQuery<K, T>> for CacheQueryPipe<K, T, P> {
+    fn has_pending(s: CacheQueryPipe<K, T, P>) -> bool { CacheQueryPipe.has_pending(s) }
+    fn poll_values(mut s: CacheQueryPipe<K, T, P>) -> Vec<CacheQuery<K, T>> fails { ReactiveError } {
+        CacheQueryPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}

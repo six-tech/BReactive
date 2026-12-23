@@ -1,0 +1,440 @@
+namespace breactive
+
+// ============================================================================
+// ItemWithIndex & Option value helpers (exact parity with collections/option/)
+// ============================================================================
+
+/// An item paired with its zero-based position in a collection.
+@derive(Copy, Eq, Show)
+pub struct ItemWithIndex<T> {
+    pub item: T
+    pub index: u64
+}
+
+pub fn ItemWithIndex.new<T>(move item: T, index: u64) -> ItemWithIndex<T> {
+    ItemWithIndex { item, index }
+}
+
+pub fn option_convert_some<T, U>(move opt: Option<T>, converter: (move T) -> U) -> Option<U> {
+    match move opt {
+        .Some(v) => .Some(converter(move v))
+        .None => .None
+    }
+}
+
+pub fn option_convert_some_optional<T, U>(
+    move opt: Option<T>,
+    converter: (move T) -> Option<U>,
+) -> Option<U> {
+    match move opt {
+        .Some(v) => converter(move v)
+        .None => .None
+    }
+}
+
+pub fn option_convert_or<T, U>(
+    move opt: Option<T>,
+    converter: (move T) -> U,
+    fallback: () -> U,
+) -> U {
+    match move opt {
+        .Some(v) => converter(move v)
+        .None => fallback()
+    }
+}
+
+pub fn option_or_else<T>(move opt: Option<T>, fallback: () -> Option<T>) -> Option<T> {
+    match move opt {
+        .Some(v) => .Some(move v)
+        .None => fallback()
+    }
+}
+
+pub fn option_on_some<T>(move opt: Option<T>, action: T -> ()) -> Option<T> {
+    if opt is .Some(v) {
+        action(v)
+    }
+    move opt
+}
+
+pub fn option_on_none<T>(move opt: Option<T>, action: () -> ()) -> Option<T> {
+    if opt is .None {
+        action()
+    }
+    move opt
+}
+
+pub fn option_value_or_result<T, E>(move opt: Option<T>, error: () -> E) -> Result<T, E> {
+    match move opt {
+        .Some(v) => .Ok(move v)
+        .None => .Err(error())
+    }
+}
+
+// ============================================================================
+// Collection lookup helpers (IterableCollectionExt parity)
+// ============================================================================
+
+/// Returns every item whose selected value occurs more than once, in input order.
+pub fn duplicates_by<T: std.Clone, K: std.Clone + std.Eq + std.Hash>(
+    items: [T],
+    value_selector: T -> K,
+) -> Vec<T> {
+    let counts: Map<K, u64> = Map.with_capacity<K, u64>(items.len())
+    let keys: Vec<K> = Vec.with_capacity<K>(items.len())
+    for item in items {
+        let k: K = value_selector(item)
+        let next: u64 = (counts.get_cloned(k) ?? 0) + 1
+        counts.insert(k.clone(), next)
+        keys.push(move k)
+    }
+    let out: Vec<T> = []
+    for i in 0..items.len() {
+        if (counts.get_cloned(keys[i]) ?? 0) > 1 {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns the first item matching predicate, or None.
+pub fn first_or_optional<T: std.Clone>(items: [T], pred: T -> bool) -> Option<T> {
+    for item in items {
+        if pred(item) {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the first item matching target via equality callback, paired with its index.
+pub fn index_of_optional_by<T: std.Clone>(
+    items: [T],
+    target: T,
+    eq_fn: (T, T) -> bool,
+) -> Option<ItemWithIndex<T>> {
+    for i in 0..items.len() {
+        if eq_fn(target, items[i]) {
+            return .Some(ItemWithIndex.new(items[i].clone(), i))
+        }
+    }
+    .None
+}
+
+/// Returns the first item equal to target, paired with its index.
+pub fn index_of_optional<T: std.Clone + std.Eq>(items: [T], target: T) -> Option<ItemWithIndex<T>> {
+    index_of_optional_by(items, target) { a, b => a == b }
+}
+
+/// Returns every occurrence of each item in targets, mapping (item, index) -> R.
+pub fn index_of_many_with<T: std.Clone + std.Eq + std.Hash, R>(
+    items: [T],
+    targets: [T],
+    result_selector: (T, u64) -> R,
+) -> Vec<R> {
+    let positions: Map<T, Vec<u64>> = Map.with_capacity<T, Vec<u64>>(items.len())
+    for i in 0..items.len() {
+        positions.push_entry(items[i].clone(), i)
+    }
+    let out: Vec<R> = []
+    for target in targets {
+        if positions.get_view(target) is .Some(idxs) {
+            for j in 0..idxs.len() {
+                let pos: u64 = idxs[j]
+                out.push(result_selector(items[pos], pos))
+            }
+        }
+    }
+    out
+}
+
+/// Returns every occurrence of each item in targets paired with its index.
+pub fn index_of_many<T: std.Clone + std.Eq + std.Hash + std.Storable>(
+    items: [T],
+    targets: [T],
+) -> Vec<ItemWithIndex<T>> {
+    index_of_many_with(items, targets) { item, idx => ItemWithIndex.new(clone_detached(item), idx) }
+}
+
+// ============================================================================
+// Layer A: Option stream helpers (apply inline to Vec<Option<T>>)
+// ============================================================================
+
+pub fn filter_some_batch<T>(move batch: Vec<Option<T>>) -> Vec<T> {
+    let out: Vec<T> = []
+    for opt in move batch {
+        if opt is .Some(v) {
+            out.push(move v)
+        }
+    }
+    out
+}
+
+pub fn map_some_batch<T, U>(move batch: Vec<Option<T>>, converter: (move T) -> U) -> Vec<Option<U>> {
+    let out: Vec<Option<U>> = Vec.with_capacity<Option<U>>(batch.len())
+    for opt in move batch {
+        out.push(option_convert_some(move opt, converter))
+    }
+    out
+}
+
+pub fn map_some_optional_batch<T, U>(
+    move batch: Vec<Option<T>>,
+    converter: (move T) -> Option<U>,
+) -> Vec<Option<U>> {
+    let out: Vec<Option<U>> = Vec.with_capacity<Option<U>>(batch.len())
+    for opt in move batch {
+        out.push(option_convert_some_optional(move opt, converter))
+    }
+    out
+}
+
+pub fn unwrap_or_batch<T: std.Clone>(move batch: Vec<Option<T>>, fallback: () -> T) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity<T>(batch.len())
+    for opt in move batch {
+        match move opt {
+            .Some(v) => out.push(move v)
+            .None => out.push(fallback())
+        }
+    }
+    out
+}
+
+pub fn unwrap_or_default_batch<T: std.Default>(move batch: Vec<Option<T>>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity<T>(batch.len())
+    for opt in move batch {
+        match move opt {
+            .Some(v) => out.push(move v)
+            .None => out.push(T.default())
+        }
+    }
+    out
+}
+
+pub fn value_or_result_batch<T, E>(move batch: Vec<Option<T>>, error: () -> E) -> Vec<Result<T, E>> {
+    let out: Vec<Result<T, E>> = Vec.with_capacity<Result<T, E>>(batch.len())
+    for opt in move batch {
+        out.push(option_value_or_result(move opt, error))
+    }
+    out
+}
+
+// ============================================================================
+// Layer B: ValuePipe<Option<T>> adapters
+// ============================================================================
+
+/// Forwards only Some values from a ValuePipe<Option<T>>, dropping Nones.
+pub linear struct FilterSomePipe<P, T> {
+    priv upstream: P
+}
+
+pub fn FilterSomePipe.new<P: ?Discard + ValuePipe<Option<T>>, T>(move upstream: P) -> FilterSomePipe<P, T> {
+    FilterSomePipe { upstream }
+}
+
+pub fn FilterSomePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T>(s: FilterSomePipe<P, T>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn FilterSomePipe.poll<P: ?Discard + ValuePipe<Option<T>>, T>(
+    mut s: FilterSomePipe<P, T>,
+) -> Vec<T> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    filter_some_batch(move raw)
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, T> ValuePipe<T> for FilterSomePipe<P, T> {
+    fn has_pending(s: FilterSomePipe<P, T>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: FilterSomePipe<P, T>) -> Vec<T> fails { ReactiveError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+        filter_some_batch(move raw)
+    }
+}
+
+/// Maps Some values through OwnedMapper<T, U>, forwarding Nones.
+pub linear struct MapSomePipe<P, T, U, M> {
+    priv upstream: P
+    priv mapper: M
+}
+
+pub fn MapSomePipe.new<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<T, U>>(
+    move upstream: P,
+    move mapper: M,
+) -> MapSomePipe<P, T, U, M> {
+    MapSomePipe { upstream, mapper }
+}
+
+pub fn MapSomePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, U, M>(
+    s: MapSomePipe<P, T, U, M>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn MapSomePipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<T, U>>(
+    mut s: MapSomePipe<P, T, U, M>,
+) -> Vec<Option<U>> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Option<U>> = Vec.with_capacity<Option<U>>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(.Some(s.mapper.map_owned(v)))
+            .None => out.push(.None)
+        }
+    }
+    out
+}
+
+/// Maps Some values to Option<U> through OwnedMapper<T, Option<U>>, flattening Nones.
+pub linear struct MapSomeOptionalPipe<P, T, U, M> {
+    priv upstream: P
+    priv mapper: M
+}
+
+pub fn MapSomeOptionalPipe.new<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<T, Option<U>>>(
+    move upstream: P,
+    move mapper: M,
+) -> MapSomeOptionalPipe<P, T, U, M> {
+    MapSomeOptionalPipe { upstream, mapper }
+}
+
+pub fn MapSomeOptionalPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, U, M>(
+    s: MapSomeOptionalPipe<P, T, U, M>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn MapSomeOptionalPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<T, Option<U>>>(
+    mut s: MapSomeOptionalPipe<P, T, U, M>,
+) -> Vec<Option<U>> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Option<U>> = Vec.with_capacity<Option<U>>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(s.mapper.map_owned(v))
+            .None => out.push(.None)
+        }
+    }
+    out
+}
+
+/// Replaces Nones with a cloned fallback value.
+pub linear struct UnwrapOrPipe<P, T> {
+    priv upstream: P
+    priv fallback: T
+}
+
+pub fn UnwrapOrPipe.new<P: ?Discard + ValuePipe<Option<T>>, T>(
+    move upstream: P,
+    move fallback: T,
+) -> UnwrapOrPipe<P, T> {
+    UnwrapOrPipe { upstream, fallback }
+}
+
+pub fn UnwrapOrPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T>(s: UnwrapOrPipe<P, T>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn UnwrapOrPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T: std.Clone>(
+    mut s: UnwrapOrPipe<P, T>,
+) -> Vec<T> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<T> = Vec.with_capacity<T>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(move v)
+            .None => out.push(s.fallback.clone())
+        }
+    }
+    out
+}
+
+/// Replaces Nones with T.default().
+pub linear struct UnwrapOrDefaultPipe<P, T> {
+    priv upstream: P
+}
+
+pub fn UnwrapOrDefaultPipe.new<P: ?Discard + ValuePipe<Option<T>>, T>(move upstream: P) -> UnwrapOrDefaultPipe<P, T> {
+    UnwrapOrDefaultPipe { upstream }
+}
+
+pub fn UnwrapOrDefaultPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T>(s: UnwrapOrDefaultPipe<P, T>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn UnwrapOrDefaultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T: std.Default>(
+    mut s: UnwrapOrDefaultPipe<P, T>,
+) -> Vec<T> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    unwrap_or_default_batch(move raw)
+}
+
+/// Converts Some(v) -> Ok(v) and None -> Err(err.clone()).
+pub linear struct ValueOrResultPipe<P, T, E> {
+    priv upstream: P
+    priv error: E
+}
+
+pub fn ValueOrResultPipe.new<P: ?Discard + ValuePipe<Option<T>>, T, E>(
+    move upstream: P,
+    move error: E,
+) -> ValueOrResultPipe<P, T, E> {
+    ValueOrResultPipe { upstream, error }
+}
+
+pub fn ValueOrResultPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, E>(s: ValueOrResultPipe<P, T, E>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ValueOrResultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, E: std.Clone>(
+    mut s: ValueOrResultPipe<P, T, E>,
+) -> Vec<Result<T, E>> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Result<T, E>> = Vec.with_capacity<Result<T, E>>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(.Ok(move v))
+            .None => out.push(.Err(s.error.clone()))
+        }
+    }
+    out
+}
+
+/// Converts ChangeSet<CacheChange<K, Option<T>>> into ChangeSet<CacheChange<K, T>> keeping only Some entries.
+pub fn filter_some_cache_pipe_step<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut fm: CacheFilterMap<K, Option<T>, T>,
+    batch: ChangeSet<CacheChange<K, Option<T>>>,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    fm.apply(batch) { opt => match opt { .Some(v) => .Some(clone_detached(v)), .None => .None } }
+}
+
+/// Converts ChangeSet<ListChange<Option<T>>> into ChangeSet<ListChange<T>> keeping only Some entries.
+pub fn filter_some_list_pipe_step<T: std.Clone + std.Storable>(
+    mut fm: ListFilterMap<Option<T>, T>,
+    batch: ChangeSet<ListChange<Option<T>>>,
+) -> Option<ChangeSet<ListChange<T>>> {
+    fm.apply(batch) { opt => match opt { .Some(v) => .Some(clone_detached(v)), .None => .None } }
+}

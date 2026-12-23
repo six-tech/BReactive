@@ -1,0 +1,1328 @@
+namespace breactive
+
+/// Functor trait returning an item's time-to-live in nanoseconds (None = never expires).
+pub trait TtlSelector<T> {
+    fn ttl_ns(s: Self, item: T) -> Option<u64>
+}
+
+/// Stateless fn-pointer wrapper implementing TtlSelector<T>.
+@derive(Copy)
+pub struct FnTtlSelector<T> {
+    pub func: fn(T) -> Option<u64>
+}
+
+pub fn FnTtlSelector.new<T>(func: fn(T) -> Option<u64>) -> FnTtlSelector<T> {
+    FnTtlSelector { func }
+}
+
+impl<T> TtlSelector<T> for FnTtlSelector<T> {
+    fn ttl_ns(s: FnTtlSelector<T>, item: T) -> Option<u64> {
+        let f: fn(T) -> Option<u64> = s.func
+        f(item)
+    }
+}
+
+@derive(Copy)
+priv struct ExpirySlot<I> {
+    due_ns: u64
+    seq: u64
+    id: I
+}
+
+priv fn expire_insert_clamped<T>(mut v: Vec<T>, index: u64, move item: T) {
+    let n: u64 = v.len()
+    let at: u64 = if index < n { index } else { n }
+    v.push(move item)
+    loop (i: u64 = n) {
+        if i <= at {
+            break
+        }
+        v.swap(i, i - 1)
+        continue(i - 1)
+    }
+}
+
+priv fn slot_before<I>(a: ExpirySlot<I>, b: ExpirySlot<I>) -> bool {
+    if a.due_ns != b.due_ns {
+        a.due_ns < b.due_ns
+    } else {
+        a.seq < b.seq
+    }
+}
+
+/// Due-time min-heap holding at most one slot per live entry (exact O(log n) updates & removals).
+pub struct ExpiryQueue<I> {
+    priv entries: Vec<ExpirySlot<I>>
+    priv positions: Map<I, u64>
+    priv next_seq: u64
+    priv peak_len: u64
+}
+
+pub fn ExpiryQueue.new<I>() -> ExpiryQueue<I> {
+    ExpiryQueue {
+        entries: [],
+        positions: Map.new<I, u64>(),
+        next_seq: 0,
+        peak_len: 0,
+    }
+}
+
+pub fn ExpiryQueue.len<I>(q: ExpiryQueue<I>) -> u64 {
+    q.entries.len()
+}
+
+pub fn ExpiryQueue.peak_len<I>(q: ExpiryQueue<I>) -> u64 {
+    q.peak_len
+}
+
+pub fn ExpiryQueue.next_due_ns<I>(q: ExpiryQueue<I>) -> Option<u64> {
+    if q.entries.is_empty() {
+        .None
+    } else {
+        .Some(q.entries[0].due_ns)
+    }
+}
+
+priv fn swap_expiry_slots<I: std.Clone + std.Eq + std.Hash>(
+    mut q: ExpiryQueue<I>,
+    a: u64,
+    b: u64,
+) {
+    if a == b {
+        return
+    }
+    q.entries.swap(a, b)
+    q.positions.insert(q.entries[a].id.clone(), a)
+    q.positions.insert(q.entries[b].id.clone(), b)
+}
+
+priv fn sift_up_expiry<I: std.Clone + std.Eq + std.Hash>(mut q: ExpiryQueue<I>, start_idx: u64) {
+    loop (idx: u64 = start_idx) {
+        if idx == 0 {
+            break
+        }
+        let parent: u64 = (idx - 1) / 2
+        if slot_before(q.entries[idx], q.entries[parent]) {
+            swap_expiry_slots(mut q, idx, parent)
+            continue(parent)
+        }
+        break
+    }
+}
+
+priv fn sift_down_expiry<I: std.Clone + std.Eq + std.Hash>(mut q: ExpiryQueue<I>, start_idx: u64) {
+    let n: u64 = q.entries.len()
+    loop (idx: u64 = start_idx) {
+        let left: u64 = idx * 2 + 1
+        if left >= n {
+            break
+        }
+        let right: u64 = left + 1
+        let smallest: u64 = if right < n && slot_before(q.entries[right], q.entries[left]) {
+            right
+        } else {
+            left
+        }
+        if slot_before(q.entries[smallest], q.entries[idx]) {
+            swap_expiry_slots(mut q, idx, smallest)
+            continue(smallest)
+        }
+        break
+    }
+}
+
+pub fn ExpiryQueue.remove<I: std.Clone + std.Eq + std.Hash>(mut q: ExpiryQueue<I>, id: I) {
+    let .Some(idx) = q.positions.remove(id) else {
+        return
+    }
+    let last_idx: u64 = q.entries.len() - 1
+    if idx == last_idx {
+        q.entries.truncate(last_idx)
+        return
+    }
+    q.entries.swap(idx, last_idx)
+    q.entries.truncate(last_idx)
+    q.positions.insert(q.entries[idx].id.clone(), idx)
+    if idx > 0 && slot_before(q.entries[idx], q.entries[(idx - 1) / 2]) {
+        sift_up_expiry(mut q, idx)
+    } else {
+        sift_down_expiry(mut q, idx)
+    }
+}
+
+@overflow(wrap)
+pub fn ExpiryQueue.set<I: std.Clone + std.Eq + std.Hash>(
+    mut q: ExpiryQueue<I>,
+    move id: I,
+    due_ns: Option<u64>,
+) {
+    q.remove(id)
+    let .Some(due) = due_ns else {
+        return
+    }
+    q.next_seq = q.next_seq + 1
+    let seq: u64 = q.next_seq
+    let idx: u64 = q.entries.len()
+    q.positions.insert(id.clone(), idx)
+    q.entries.push(ExpirySlot { due_ns: due, seq, id })
+    if q.entries.len() > q.peak_len {
+        q.peak_len = q.entries.len()
+    }
+    sift_up_expiry(mut q, idx)
+}
+
+pub fn ExpiryQueue.clear<I>(mut q: ExpiryQueue<I>) {
+    q.entries.clear()
+    q.positions.clear()
+}
+
+/// Pops all entries due at or before now_ns, earliest first.
+pub fn ExpiryQueue.pop_due<I: std.Clone + std.Eq + std.Hash>(mut q: ExpiryQueue<I>, now_ns: u64) -> Vec<I> {
+    let due: Vec<I> = []
+    loop {
+        if q.entries.is_empty() || q.entries[0].due_ns > now_ns {
+            break
+        }
+        let id: I = q.entries[0].id.clone()
+        q.remove(id)
+        due.push(move id)
+    }
+    due
+}
+
+priv fn compute_due_ns<T>(item: T, now_ns: u64, selector: T -> Option<u64>) -> Option<u64> {
+    match selector(item) {
+        .Some(ttl) => .Some(std.u64.saturating_add(now_ns, ttl))
+        .None => .None
+    }
+}
+
+/// Timer state for expiration operators driven by service Scheduler.
+@derive(Copy, Eq, Show)
+pub struct ExpiryTimer {
+    priv timer: OperatorTimer
+    priv due_ns: u64
+    priv polling_ns: Option<u64>
+    priv active_generation: u64
+}
+
+pub fn ExpiryTimer.new(polling_ns: Option<u64>) -> ExpiryTimer {
+    let clean_poll: Option<u64> = match polling_ns {
+        .Some(p) if p > 0 => .Some(p)
+        _ => .None
+    }
+    ExpiryTimer {
+        timer: OperatorTimer.new(),
+        due_ns: 0,
+        polling_ns: clean_poll,
+        active_generation: 0,
+    }
+}
+
+pub fn ExpiryTimer.is_armed(t: ExpiryTimer) -> bool {
+    t.timer.is_armed()
+}
+
+pub fn ExpiryTimer.is_closed(t: ExpiryTimer) -> bool {
+    t.timer.is_closed()
+}
+
+pub fn ExpiryTimer.active_generation(t: ExpiryTimer) -> u64 {
+    t.active_generation
+}
+
+pub fn ExpiryTimer.fire(mut t: ExpiryTimer, generation: u64) -> bool {
+    t.timer.fire(generation)
+}
+
+/// Plans or reschedules the timer on service Scheduler for the earliest due time next_due.
+pub fn ExpiryTimer.plan(mut t: ExpiryTimer, next_due: Option<u64>, now_ns: u64) needs { Scheduler } {
+    if t.timer.is_closed() {
+        return
+    }
+    let .Some(next) = next_due else {
+        if t.timer.disarm() is .Some(prev) {
+            let _c: bool = Scheduler.cancel(prev)
+        }
+        return
+    }
+    if t.polling_ns is .Some(interval) {
+        if t.timer.is_armed() {
+            return
+        }
+        if t.timer.arm() is .Some(generation) {
+            t.active_generation = generation
+            let handle: ScheduledHandle = Scheduler.schedule_after(interval, generation)
+            if t.timer.store(generation, handle) is .Some(stale) {
+                let _c: bool = Scheduler.cancel(stale)
+            }
+        }
+        return
+    }
+    if t.timer.is_armed() && t.due_ns <= next {
+        return
+    }
+    if t.timer.disarm() is .Some(prev) {
+        let _c: bool = Scheduler.cancel(prev)
+    }
+    t.due_ns = next
+    if t.timer.arm() is .Some(generation) {
+        t.active_generation = generation
+        let delay: u64 = std.u64.saturating_sub(next, now_ns)
+        let handle: ScheduledHandle = Scheduler.schedule_after(delay, generation)
+        if t.timer.store(generation, handle) is .Some(stale) {
+            let _c: bool = Scheduler.cancel(stale)
+        }
+    }
+}
+
+pub fn ExpiryTimer.close(mut t: ExpiryTimer) needs { Scheduler } {
+    if t.timer.close() is .Some(prev) {
+        let _c: bool = Scheduler.cancel(prev)
+    }
+}
+
+// ---------- Layer A: Cache stream expiration state machine ----------
+
+pub struct CacheExpireState<K, T> {
+    priv order: KeyOrder<K>
+    priv live: u64
+    priv expired: Set<K>
+    priv items: Map<K, T>
+    priv queue: ExpiryQueue<K>
+    priv timer: ExpiryTimer
+    priv indexed: bool
+    priv version: u64
+}
+
+pub fn CacheExpireState.new<K, T>(polling_ns: Option<u64>) -> CacheExpireState<K, T> {
+    CacheExpireState {
+        order: KeyOrder.new<K>(),
+        live: 0,
+        expired: Set.new<K>(),
+        items: Map.new<K, T>(),
+        queue: ExpiryQueue.new<K>(),
+        timer: ExpiryTimer.new(polling_ns),
+        indexed: false,
+        version: 0,
+    }
+}
+
+pub fn CacheExpireState.next_due_ns<K, T>(s: CacheExpireState<K, T>) -> Option<u64> {
+    s.queue.next_due_ns()
+}
+
+pub fn CacheExpireState.queue_len<K, T>(s: CacheExpireState<K, T>) -> u64 {
+    s.queue.len()
+}
+
+pub fn CacheExpireState.queue_peak<K, T>(s: CacheExpireState<K, T>) -> u64 {
+    s.queue.peak_len()
+}
+
+priv fn cache_exp_known<K: std.Eq + std.Hash, T>(s: CacheExpireState<K, T>, key: K) -> bool {
+    s.items.contains(key) || s.expired.contains(key)
+}
+
+priv fn cache_exp_index_of<K: std.Eq + std.Hash, T>(s: CacheExpireState<K, T>, key: K) -> Option<u64> {
+    if !cache_exp_known(s, key) {
+        return .None
+    }
+    s.order.index_of(key)
+}
+
+priv fn cache_exp_live_before<K: std.Eq + std.Hash, T>(s: CacheExpireState<K, T>, index: u64) -> u64 {
+    if index >= s.order.len() {
+        return s.live
+    }
+    if s.expired.is_empty() {
+        return index
+    }
+    let count: u64 = 0
+    for i in 0..index {
+        if s.order.get_view(i) is .Some(kv) {
+            if !s.expired.contains(kv) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn cache_exp_output_at<K: std.Eq + std.Hash, T>(s: CacheExpireState<K, T>, index: u64) -> Option<u64> {
+    if !s.indexed {
+        return .None
+    }
+    let is_last: bool = if index + 1 == s.order.len() {
+        match s.order.get_view(index) {
+            .Some(kv) => !s.expired.contains(kv)
+            .None => false
+        }
+    } else {
+        false
+    }
+    if is_last {
+        .Some(s.live - 1)
+    } else {
+        .Some(cache_exp_live_before(s, index))
+    }
+}
+
+priv fn cache_exp_place<K: std.Clone + std.Eq + std.Hash, T>(
+    mut s: CacheExpireState<K, T>,
+    key: K,
+    index: Option<u64>,
+) -> u64 {
+    let existing: Option<u64> = cache_exp_index_of(s, key)
+    match (index, existing) {
+        (.None, .Some(at)) => at
+        (.None, .None) => {
+            s.live += 1
+            s.order.push(key.clone())
+        }
+        (.Some(target), .Some(at)) => s.order.move_to(at, target)
+        (.Some(target), .None) => {
+            s.live += 1
+            s.order.insert(target, key.clone())
+        }
+    }
+}
+
+priv fn cache_exp_revive<K: std.Eq + std.Hash, T>(mut s: CacheExpireState<K, T>, key: K) {
+    if s.expired.remove(key) {
+        s.live += 1
+    }
+}
+
+priv fn cache_exp_forget<K: std.Clone + std.Eq + std.Hash, T>(mut s: CacheExpireState<K, T>, key: K) -> Option<u64> {
+    let .Some(idx) = s.order.remove(key) else {
+        return .None
+    }
+    if !s.expired.contains(key) {
+        s.live = std.u64.saturating_sub(s.live, 1)
+    }
+    s.queue.remove(key)
+    .Some(idx)
+}
+
+pub fn CacheExpireState.apply_source_with<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheExpireState<K, T>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    selector: T -> Option<u64>,
+    now_ns: u64,
+) -> ChangeSet<CacheChange<K, T>> from {} {
+    let ver: u64 = batch.version
+    if ver > s.version {
+        s.version = ver
+    }
+    let output: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len())
+    for change in move batch.changes {
+        match move change {
+            .Add { key, current, current_index } => {
+                if current_index is .Some(_) {
+                    s.indexed = true
+                }
+                let idx: u64 = cache_exp_place(mut s, key, current_index)
+                cache_exp_revive(mut s, key)
+                s.items.insert(key.clone(), current.clone())
+                s.queue.set(key.clone(), compute_due_ns(current, now_ns, selector))
+                let out_pos: Option<u64> = if current_index is .Some(_) {
+                    cache_exp_output_at(s, idx)
+                } else {
+                    .None
+                }
+                output.push(.Add {
+                    key: move key,
+                    current: move current,
+                    current_index: out_pos,
+                })
+            }
+            .Update { key, current, current_index, previous_index, .. } => {
+                if current_index is .Some(_) {
+                    s.indexed = true
+                }
+                let was_expired: bool = s.expired.contains(key)
+                let before: Option<u64> = if previous_index is .Some(_) && !was_expired {
+                    match cache_exp_index_of(s, key) {
+                        .Some(at) => cache_exp_output_at(s, at)
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                let idx: u64 = cache_exp_place(mut s, key, current_index)
+                cache_exp_revive(mut s, key)
+                s.queue.set(key.clone(), compute_due_ns(current, now_ns, selector))
+                let shown: Option<T> = s.items.replace(key.clone(), current.clone())
+                let cur_pos: Option<u64> = if current_index is .Some(_) {
+                    cache_exp_output_at(s, idx)
+                } else {
+                    .None
+                }
+                if !was_expired {
+                    if shown is .Some(prev) {
+                        output.push(.Update {
+                            key: move key,
+                            current: move current,
+                            previous: move prev,
+                            current_index: cur_pos,
+                            previous_index: before,
+                        })
+                    } else {
+                        output.push(.Add {
+                            key: move key,
+                            current: move current,
+                            current_index: cur_pos,
+                        })
+                    }
+                } else {
+                    output.push(.Add {
+                        key: move key,
+                        current: move current,
+                        current_index: cur_pos,
+                    })
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                if s.expired.contains(key) {
+                    continue
+                }
+                if s.items.contains(key) {
+                    let pos: Option<u64> = if current_index is .Some(_) {
+                        match cache_exp_index_of(s, key) {
+                            .Some(at) => cache_exp_output_at(s, at)
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    s.items.insert(key.clone(), current.clone())
+                    output.push(.Refresh {
+                        key: move key,
+                        current: move current,
+                        current_index: pos,
+                    })
+                }
+            }
+            .Move { key, current, current_index, .. } => {
+                if !cache_exp_known(s, key) {
+                    continue
+                }
+                s.indexed = true
+                let was_expired: bool = s.expired.contains(key)
+                let before: Option<u64> = match cache_exp_index_of(s, key) {
+                    .Some(at) => cache_exp_output_at(s, at)
+                    .None => .None
+                }
+                let idx: u64 = cache_exp_place(mut s, key, .Some(current_index))
+                if was_expired {
+                    continue
+                }
+                if s.items.contains(key) {
+                    s.items.insert(key.clone(), current.clone())
+                }
+                if before is .Some(b) {
+                    if cache_exp_output_at(s, idx) is .Some(a) {
+                        if b != a {
+                            output.push(.Move {
+                                key: move key,
+                                current: move current,
+                                current_index: a,
+                                previous_index: b,
+                            })
+                        }
+                    }
+                }
+            }
+            .Remove { key, previous_index, .. } => {
+                let was_expired: bool = s.expired.contains(key)
+                let idx_opt: Option<u64> = cache_exp_forget(mut s, key)
+                if was_expired {
+                    let _r: bool = s.expired.remove(key)
+                    continue
+                }
+                let pos: Option<u64> = if previous_index is .Some(_) && s.indexed {
+                    match idx_opt {
+                        .Some(idx) => .Some(cache_exp_live_before(s, idx))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                if s.items.remove(key) is .Some(prev) {
+                    output.push(.Remove {
+                        key: move key,
+                        previous: move prev,
+                        previous_index: pos,
+                    })
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let shown: Vec<CacheEntry<K, T>> = []
+                    let n: u64 = s.order.len()
+                    for i in 0..n {
+                        if s.order.get_view(i) is .Some(kv) {
+                            if s.items.remove(kv) is .Some(val) {
+                                shown.push(CacheEntry.new(clone_detached(kv), move val))
+                            }
+                        }
+                    }
+                    s.items.clear()
+                    s.order.clear()
+                    s.live = 0
+                    s.expired.clear()
+                    s.queue.clear()
+                    if !shown.is_empty() {
+                        output.push(.Clear { previous: move shown })
+                    }
+                } else {
+                    let shown: Vec<CacheEntry<K, T>> = []
+                    for entry in move previous {
+                        let was_expired: bool = s.expired.contains(entry.key)
+                        let _idx: Option<u64> = cache_exp_forget(mut s, entry.key)
+                        if was_expired {
+                            let _r: bool = s.expired.remove(entry.key)
+                            continue
+                        }
+                        if s.items.remove(entry.key) is .Some(val) {
+                            shown.push(CacheEntry.new(move entry.key, move val))
+                        }
+                    }
+                    if !shown.is_empty() {
+                        output.push(.Clear { previous: move shown })
+                    }
+                }
+            }
+        }
+    }
+    clone_detached(ChangeSet.new(move output, ver))
+}
+
+pub fn CacheExpireState.expire_due<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut s: CacheExpireState<K, T>,
+    now_ns: u64,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let due_keys: Vec<K> = s.queue.pop_due(now_ns)
+    if due_keys.is_empty() {
+        return .None
+    }
+    let changes: Vec<CacheChange<K, T>> = []
+    for key in move due_keys {
+        let .Some(idx) = cache_exp_index_of(s, key) else {
+            continue
+        }
+        let pos: Option<u64> = cache_exp_output_at(s, idx)
+        if s.items.remove(key) is .Some(prev) {
+            s.live = std.u64.saturating_sub(s.live, 1)
+            let _ins: bool = s.expired.insert(key.clone())
+            changes.push(.Remove {
+                key: move key,
+                previous: move prev,
+                previous_index: pos,
+            })
+        }
+    }
+    if changes.is_empty() {
+        return .None
+    }
+    s.version = std.u64.saturating_add(s.version, 1)
+    .Some(ChangeSet.new(move changes, s.version))
+}
+
+// ---------- Layer A: List stream expiration state machine ----------
+
+@derive(Copy)
+priv struct ListExpiryEntry<T> {
+    id: u64
+    item: T
+    expired: bool
+}
+
+pub struct ListExpireState<T> {
+    priv entries: Vec<ListExpiryEntry<T>>
+    priv expired_count: u64
+    priv queue: ExpiryQueue<u64>
+    priv timer: ExpiryTimer
+    priv next_id: u64
+    priv version: u64
+}
+
+pub fn ListExpireState.new<T>(polling_ns: Option<u64>) -> ListExpireState<T> {
+    ListExpireState {
+        entries: [],
+        expired_count: 0,
+        queue: ExpiryQueue.new<u64>(),
+        timer: ExpiryTimer.new(polling_ns),
+        next_id: 0,
+        version: 0,
+    }
+}
+
+pub fn ListExpireState.next_due_ns<T>(s: ListExpireState<T>) -> Option<u64> {
+    s.queue.next_due_ns()
+}
+
+pub fn ListExpireState.queue_len<T>(s: ListExpireState<T>) -> u64 {
+    s.queue.len()
+}
+
+pub fn ListExpireState.queue_peak<T>(s: ListExpireState<T>) -> u64 {
+    s.queue.peak_len()
+}
+
+priv fn list_exp_output_index<T>(s: ListExpireState<T>, index: u64) -> u64 {
+    if s.expired_count == 0 {
+        return index
+    }
+    let n: u64 = s.entries.len()
+    if index >= n {
+        return n - s.expired_count
+    }
+    let count: u64 = 0
+    for i in 0..index {
+        if !s.entries[i].expired {
+            count += 1
+        }
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn list_exp_make_entry<T: std.Clone>(
+    mut s: ListExpireState<T>,
+    item: T,
+    now_ns: u64,
+    selector: T -> Option<u64>,
+) -> ListExpiryEntry<T> {
+    let id: u64 = s.next_id
+    s.next_id = s.next_id + 1
+    s.queue.set(id, compute_due_ns(item, now_ns, selector))
+    ListExpiryEntry {
+        id,
+        item: item.clone(),
+        expired: false,
+    }
+}
+
+pub fn ListExpireState.apply_source_with<T: std.Clone + std.Storable>(
+    mut s: ListExpireState<T>,
+    move batch: ChangeSet<ListChange<T>>,
+    selector: T -> Option<u64>,
+    now_ns: u64,
+) -> ChangeSet<ListChange<T>> {
+    if batch.version > s.version {
+        s.version = batch.version
+    }
+    let output: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(batch.changes.len())
+    for change in move batch.changes {
+        match move change {
+            .Add { index, item } => {
+                let n: u64 = s.entries.len()
+                let idx: u64 = if index < n { index } else { n }
+                let out_idx: u64 = list_exp_output_index(s, idx)
+                let entry: ListExpiryEntry<T> = list_exp_make_entry(mut s, item, now_ns, selector)
+                expire_insert_clamped(mut s.entries, idx, move entry)
+                output.push(.Add { index: out_idx, item: move item })
+            }
+            .AddRange { index, items } => {
+                let n: u64 = s.entries.len()
+                let idx: u64 = if index < n { index } else { n }
+                let out_idx: u64 = list_exp_output_index(s, idx)
+                let n_items: u64 = items.len()
+                for ii in 0..n_items {
+                    let entry: ListExpiryEntry<T> = list_exp_make_entry(mut s, items[ii], now_ns, selector)
+                    expire_insert_clamped(mut s.entries, idx + ii, move entry)
+                }
+                output.push(.AddRange { index: out_idx, items: move items })
+            }
+            .Replace { index, new, .. } => {
+                if index >= s.entries.len() {
+                    continue
+                }
+                let out_idx: u64 = list_exp_output_index(s, index)
+                let id: u64 = s.entries[index].id
+                s.queue.set(id, compute_due_ns(new, now_ns, selector))
+                let old: T = std.mem.replace(mut s.entries[index].item, new.clone())
+                if s.entries[index].expired {
+                    s.entries[index].expired = false
+                    s.expired_count = std.u64.saturating_sub(s.expired_count, 1)
+                    output.push(.Add { index: out_idx, item: move new })
+                } else {
+                    output.push(.Replace { index: out_idx, old: move old, new: move new })
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = s.entries.len()
+                if from >= n || to >= n || from == to {
+                    continue
+                }
+                let out_from: u64 = list_exp_output_index(s, from)
+                let .Some(entry) = s.entries.try_remove(from) else {
+                    continue
+                }
+                let was_expired: bool = entry.expired
+                s.entries.insert(to, move entry) catch { NotFound { .. } => continue }
+                let out_to: u64 = list_exp_output_index(s, to)
+                if !was_expired && out_from != out_to {
+                    output.push(.Move {
+                        from: out_from,
+                        to: out_to,
+                        item: clone_detached(s.entries[to].item),
+                    })
+                }
+            }
+            .Remove { index, .. } => {
+                if index >= s.entries.len() {
+                    continue
+                }
+                let out_idx: u64 = list_exp_output_index(s, index)
+                let .Some(entry) = s.entries.try_remove(index) else {
+                    continue
+                }
+                s.queue.remove(entry.id)
+                if entry.expired {
+                    s.expired_count = std.u64.saturating_sub(s.expired_count, 1)
+                } else {
+                    output.push(.Remove { index: out_idx, old: move entry.item })
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = s.entries.len()
+                if index >= n {
+                    continue
+                }
+                let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                let clamped: u64 = if end_idx < n { end_idx } else { n }
+                let rem: u64 = clamped - index
+                let out_idx: u64 = list_exp_output_index(s, index)
+                let live_old: Vec<T> = []
+                for i in index..clamped {
+                    s.queue.remove(s.entries[i].id)
+                    if s.entries[i].expired {
+                        s.expired_count = std.u64.saturating_sub(s.expired_count, 1)
+                    } else {
+                        live_old.push(clone_detached(s.entries[i].item))
+                    }
+                }
+                let shift: u64 = n - clamped
+                for i in 0..shift {
+                    s.entries.swap(index + i, clamped + i)
+                }
+                s.entries.truncate(n - rem)
+                if !live_old.is_empty() {
+                    output.push(.RemoveRange { index: out_idx, old: move live_old })
+                }
+            }
+            .Refresh { index, item } => {
+                if index >= s.entries.len() {
+                    continue
+                }
+                let out_idx: u64 = list_exp_output_index(s, index)
+                s.entries[index].item = item.clone()
+                if !s.entries[index].expired {
+                    output.push(.Refresh { index: out_idx, item: move item })
+                }
+            }
+            .Clear { .. } => {
+                let removed: Vec<ListExpiryEntry<T>> = std.mem.take(mut s.entries)
+                let live_old: Vec<T> = []
+                for entry in move removed {
+                    s.queue.remove(entry.id)
+                    if entry.expired {
+                        s.expired_count = std.u64.saturating_sub(s.expired_count, 1)
+                    } else {
+                        live_old.push(move entry.item)
+                    }
+                }
+                s.queue.clear()
+                if !live_old.is_empty() {
+                    output.push(.Clear { old: move live_old })
+                }
+            }
+        }
+    }
+    ChangeSet.new(move output, batch.version)
+}
+
+pub fn ListExpireState.expire_due<T: std.Clone>(
+    mut s: ListExpireState<T>,
+    now_ns: u64,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let due_vec: Vec<u64> = s.queue.pop_due(now_ns)
+    if due_vec.is_empty() {
+        return .None
+    }
+    let due: Set<u64> = Set.new<u64>()
+    for id in due_vec {
+        let _ins: bool = due.insert(id)
+    }
+    let expiring_idx: Vec<u64> = []
+    let expiring_out: Vec<u64> = []
+    let out_idx: u64 = 0
+    let n: u64 = s.entries.len()
+    for i in 0..n {
+        if s.entries[i].expired {
+            continue
+        }
+        if due.contains(s.entries[i].id) {
+            expiring_idx.push(i)
+            expiring_out.push(out_idx)
+        }
+        out_idx += 1
+    }
+    let count: u64 = expiring_idx.len()
+    if count == 0 {
+        return .None
+    }
+    let changes: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(count)
+    for k in 0..count {
+        let rev: u64 = count - 1 - k
+        let idx: u64 = expiring_idx[rev]
+        let o_idx: u64 = expiring_out[rev]
+        s.entries[idx].expired = true
+        changes.push(.Remove { index: o_idx, old: s.entries[idx].item.clone() })
+    }
+    s.expired_count += count
+    s.version = std.u64.saturating_add(s.version, 1)
+    .Some(ChangeSet.new(move changes, s.version))
+}
+
+// ---------- Layer A: Source expiration state machines (remove from SourceList/SourceCache) ----------
+
+pub struct SourceCacheExpireState<K, T> {
+    priv queue: ExpiryQueue<K>
+    priv timer: ExpiryTimer
+    priv mirror_version: u64
+    priv catch_up: bool
+    priv _phantom: Option<T>
+}
+
+pub fn SourceCacheExpireState.new<K, T>(polling_ns: Option<u64>) -> SourceCacheExpireState<K, T> {
+    SourceCacheExpireState {
+        queue: ExpiryQueue.new<K>(),
+        timer: ExpiryTimer.new(polling_ns),
+        mirror_version: 0,
+        catch_up: false,
+        _phantom: .None,
+    }
+}
+
+pub fn SourceCacheExpireState.apply_source_with<K: std.Clone + std.Eq + std.Hash, T>(
+    mut s: SourceCacheExpireState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    selector: T -> Option<u64>,
+    now_ns: u64,
+) {
+    for change in batch.changes {
+        match change {
+            .Add { key, current, .. } | .Update { key, current, .. } => {
+                s.queue.set(key.clone(), compute_due_ns(current, now_ns, selector))
+            }
+            .Remove { key, .. } => s.queue.remove(key)
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.queue.clear()
+                } else {
+                    for entry in previous {
+                        s.queue.remove(entry.key)
+                    }
+                }
+            }
+            .Refresh { .. } | .Move { .. } => {}
+        }
+    }
+    s.mirror_version = batch.version
+}
+
+pub fn SourceCacheExpireState.next_due_ns<K, T>(s: SourceCacheExpireState<K, T>) -> Option<u64> {
+    s.queue.next_due_ns()
+}
+
+pub fn SourceCacheExpireState.queue_len<K, T>(s: SourceCacheExpireState<K, T>) -> u64 {
+    s.queue.len()
+}
+
+pub fn SourceCacheExpireState.needs_catch_up<K, T>(s: SourceCacheExpireState<K, T>) -> bool {
+    s.catch_up
+}
+
+pub fn SourceCacheExpireState.take_catch_up<K, T>(mut s: SourceCacheExpireState<K, T>) -> bool {
+    let was: bool = s.catch_up
+    s.catch_up = false
+    was
+}
+
+pub fn expire_source_cache<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    mut st: SourceCacheExpireState<K, T>,
+    source: SourceCache<K, T>,
+    now_ns: u64,
+) -> Vec<CacheEntry<K, T>> fails { CollectionError } {
+    let batch: ChangeSet<CacheChange<K, T>> = source.edit_at_version { mut updater, version =>
+        if st.mirror_version != version {
+            st.catch_up = true
+            return
+        }
+        let due_keys: Vec<K> = st.queue.pop_due(now_ns)
+        for key in move due_keys {
+            let _old: Option<T> = updater.remove_key(key)
+        }
+    }?
+    let removed: Vec<CacheEntry<K, T>> = []
+    for change in move batch.changes {
+        match change {
+            .Remove { key, previous, .. } => removed.push(CacheEntry.new(move key, move previous))
+            .Clear { previous } => Vec.append_move(mut removed, move previous)
+            _ => {}
+        }
+    }
+    removed
+}
+
+pub struct SourceListExpireState<T> {
+    priv ids: Vec<u64>
+    priv queue: ExpiryQueue<u64>
+    priv next_id: u64
+    priv timer: ExpiryTimer
+    priv mirror_version: u64
+    priv catch_up: bool
+    priv _phantom: Option<T>
+}
+
+pub fn SourceListExpireState.new<T>(polling_ns: Option<u64>) -> SourceListExpireState<T> {
+    SourceListExpireState {
+        ids: [],
+        queue: ExpiryQueue.new<u64>(),
+        next_id: 0,
+        timer: ExpiryTimer.new(polling_ns),
+        mirror_version: 0,
+        catch_up: false,
+        _phantom: .None,
+    }
+}
+
+@overflow(wrap)
+priv fn source_list_track<T>(
+    mut s: SourceListExpireState<T>,
+    item: T,
+    now_ns: u64,
+    selector: T -> Option<u64>,
+) -> u64 {
+    let id: u64 = s.next_id
+    s.next_id = s.next_id + 1
+    s.queue.set(id, compute_due_ns(item, now_ns, selector))
+    id
+}
+
+pub fn SourceListExpireState.apply_source_with<T>(
+    mut s: SourceListExpireState<T>,
+    batch: ChangeSet<ListChange<T>>,
+    selector: T -> Option<u64>,
+    now_ns: u64,
+) {
+    for change in batch.changes {
+        match change {
+            .Add { index, item } => {
+                let id: u64 = source_list_track(mut s, item, now_ns, selector)
+                let n: u64 = s.ids.len()
+                let idx: u64 = if index < n { index } else { n }
+                expire_insert_clamped(mut s.ids, idx, move id)
+            }
+            .AddRange { index, items } => {
+                let n: u64 = s.ids.len()
+                let idx: u64 = if index < n { index } else { n }
+                let offset: u64 = 0
+                for item in items {
+                    let id: u64 = source_list_track(mut s, item, now_ns, selector)
+                    expire_insert_clamped(mut s.ids, idx + offset, move id)
+                    offset += 1
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < s.ids.len() {
+                    s.queue.set(s.ids[index], compute_due_ns(new, now_ns, selector))
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = s.ids.len()
+                if from < n && to < n && from != to {
+                    if s.ids.try_remove(from) is .Some(id) {
+                        expire_insert_clamped(mut s.ids, to, move id)
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if s.ids.try_remove(index) is .Some(id) {
+                    s.queue.remove(id)
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = s.ids.len()
+                if index < n {
+                    let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                    let clamped: u64 = if end_idx < n { end_idx } else { n }
+                    let rem: u64 = clamped - index
+                    for i in index..clamped {
+                        s.queue.remove(s.ids[i])
+                    }
+                    let shift: u64 = n - clamped
+                    for i in 0..shift {
+                        s.ids.swap(index + i, clamped + i)
+                    }
+                    s.ids.truncate(n - rem)
+                }
+            }
+            .Refresh { .. } => {}
+            .Clear { .. } => {
+                s.ids.clear()
+                s.queue.clear()
+            }
+        }
+    }
+    s.mirror_version = batch.version
+}
+
+pub fn SourceListExpireState.next_due_ns<T>(s: SourceListExpireState<T>) -> Option<u64> {
+    s.queue.next_due_ns()
+}
+
+pub fn SourceListExpireState.queue_len<T>(s: SourceListExpireState<T>) -> u64 {
+    s.queue.len()
+}
+
+pub fn SourceListExpireState.take_catch_up<T>(mut s: SourceListExpireState<T>) -> bool {
+    let was: bool = s.catch_up
+    s.catch_up = false
+    was
+}
+
+pub fn expire_source_list<T: std.Clone + std.Portable + std.Storable>(
+    mut st: SourceListExpireState<T>,
+    source: SourceList<T>,
+    now_ns: u64,
+) -> Vec<T> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = source.edit_at_version { mut updater, version =>
+        if st.mirror_version != version {
+            st.catch_up = true
+            return
+        }
+        let due_vec: Vec<u64> = st.queue.pop_due(now_ns)
+        if due_vec.is_empty() {
+            return
+        }
+        let due: Set<u64> = Set.new<u64>()
+        for id in due_vec {
+            let _ins: bool = due.insert(id)
+        }
+        let n: u64 = st.ids.len()
+        for k in 0..n {
+            let idx: u64 = n - 1 - k
+            if due.contains(st.ids[idx]) {
+                let _old: Option<T> = updater.remove(idx)
+            }
+        }
+    }?
+    let removed: Vec<T> = []
+    for change in move batch.changes {
+        match change {
+            .Remove { old, .. } => removed.push(move old)
+            .RemoveRange { old, .. } | .Clear { old } => Vec.append_move(mut removed, move old)
+            _ => {}
+        }
+    }
+    removed
+}
+
+// ---------- Layer B: Scheduler-driven ChangePipe wrappers (+ *_fn shorthands) ----------
+
+pub linear struct CacheExpirePipe<K, T, P, S> {
+    priv pipe: P
+    priv selector: S
+    priv state: CacheExpireState<K, T>
+    priv queued: Vec<ChangeSet<CacheChange<K, T>>>
+}
+
+pub fn CacheExpirePipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, S: TtlSelector<T>>(
+    move pipe: P,
+    move selector: S,
+    polling_ns: Option<u64>,
+) -> CacheExpirePipe<K, T, P, S> {
+    CacheExpirePipe {
+        pipe,
+        selector,
+        state: CacheExpireState.new<K, T>(polling_ns),
+        queued: [],
+    }
+}
+
+pub fn CacheExpirePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, S>(
+    p: CacheExpirePipe<K, T, P, S>,
+) -> bool {
+    !p.queued.is_empty() || ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheExpirePipe.active_timer_generation<K, T, P: ?Discard, S>(p: CacheExpirePipe<K, T, P, S>) -> u64 {
+    p.state.timer.active_generation()
+}
+
+pub fn CacheExpirePipe.is_timer_armed<K, T, P: ?Discard, S>(p: CacheExpirePipe<K, T, P, S>) -> bool {
+    p.state.timer.is_armed()
+}
+
+priv fn apply_cache_expire_sel<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, S: TtlSelector<T>>(
+    mut st: CacheExpireState<K, T>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    sel: S,
+    now_ns: u64,
+) -> ChangeSet<CacheChange<K, T>> from {} {
+    st.apply_source_with(move batch, { item => TtlSelector.ttl_ns(sel, item) }, now_ns)
+}
+
+pub fn CacheExpirePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, S: TtlSelector<T>>(
+    mut p: CacheExpirePipe<K, T, P, S>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = std.mem.take(mut p.queued)
+    let now_ns: u64 = Scheduler.now_ns()
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            let translated: ChangeSet<CacheChange<K, T>> = apply_cache_expire_sel(
+                mut p.state,
+                move batch,
+                p.selector,
+                now_ns,
+            )
+            if !translated.is_empty() {
+                out.push(move translated)
+            }
+        }
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    if p.state.expire_due(now_ns) is .Some(exp) {
+        out.push(move exp)
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    out
+}
+
+pub fn CacheExpirePipe.on_timer_fired<K: std.Clone + std.Eq + std.Hash, T: std.Clone, P: ?Discard, S>(
+    mut p: CacheExpirePipe<K, T, P, S>,
+    generation: u64,
+) -> Option<ChangeSet<CacheChange<K, T>>> needs { Scheduler } {
+    if !p.state.timer.fire(generation) {
+        return .None
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    let expired: Option<ChangeSet<CacheChange<K, T>>> = p.state.expire_due(now_ns)
+    p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    move expired
+}
+
+pub fn CacheExpirePipe.close<K, T, P: ?Discard, S>(move p: CacheExpirePipe<K, T, P, S>) -> P needs { Scheduler } {
+    p.state.timer.close()
+    let CacheExpirePipe { pipe, selector: _s, state: _st, queued: _q } = p
+    move pipe
+}
+
+pub fn cache_expire_after_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> Option<u64>,
+) -> CacheExpirePipe<K, T, P, FnTtlSelector<T>> {
+    CacheExpirePipe.new(move pipe, FnTtlSelector.new(func), .None)
+}
+
+pub linear struct ListExpirePipe<T, P, S> {
+    priv pipe: P
+    priv selector: S
+    priv state: ListExpireState<T>
+    priv queued: Vec<ChangeSet<ListChange<T>>>
+}
+
+pub fn ListExpirePipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, S: TtlSelector<T>>(
+    move pipe: P,
+    move selector: S,
+    polling_ns: Option<u64>,
+) -> ListExpirePipe<T, P, S> {
+    ListExpirePipe {
+        pipe,
+        selector,
+        state: ListExpireState.new<T>(polling_ns),
+        queued: [],
+    }
+}
+
+pub fn ListExpirePipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, S>(
+    p: ListExpirePipe<T, P, S>,
+) -> bool {
+    !p.queued.is_empty() || ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListExpirePipe.active_timer_generation<T, P: ?Discard, S>(p: ListExpirePipe<T, P, S>) -> u64 {
+    p.state.timer.active_generation()
+}
+
+pub fn ListExpirePipe.is_timer_armed<T, P: ?Discard, S>(p: ListExpirePipe<T, P, S>) -> bool {
+    p.state.timer.is_armed()
+}
+
+priv fn apply_list_expire_sel<T: std.Clone + std.Storable, S: TtlSelector<T>>(
+    mut st: ListExpireState<T>,
+    move batch: ChangeSet<ListChange<T>>,
+    sel: S,
+    now_ns: u64,
+) -> ChangeSet<ListChange<T>> {
+    st.apply_source_with(move batch, { item => TtlSelector.ttl_ns(sel, item) }, now_ns)
+}
+
+pub fn ListExpirePipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, S: TtlSelector<T>>(
+    mut p: ListExpirePipe<T, P, S>,
+) -> Vec<ChangeSet<ListChange<T>>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = std.mem.take(mut p.queued)
+    let now_ns: u64 = Scheduler.now_ns()
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            let translated: ChangeSet<ListChange<T>> = apply_list_expire_sel(
+                mut p.state,
+                move batch,
+                p.selector,
+                now_ns,
+            )
+            if !translated.is_empty() {
+                out.push(move translated)
+            }
+        }
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    if p.state.expire_due(now_ns) is .Some(exp) {
+        out.push(move exp)
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    out
+}
+
+pub fn ListExpirePipe.on_timer_fired<T: std.Clone, P: ?Discard, S>(
+    mut p: ListExpirePipe<T, P, S>,
+    generation: u64,
+) -> Option<ChangeSet<ListChange<T>>> needs { Scheduler } {
+    if !p.state.timer.fire(generation) {
+        return .None
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    let expired: Option<ChangeSet<ListChange<T>>> = p.state.expire_due(now_ns)
+    p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    move expired
+}
+
+pub fn ListExpirePipe.close<T, P: ?Discard, S>(move p: ListExpirePipe<T, P, S>) -> P needs { Scheduler } {
+    p.state.timer.close()
+    let ListExpirePipe { pipe, selector: _s, state: _st, queued: _q } = p
+    move pipe
+}
+
+pub fn list_expire_after_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> Option<u64>,
+) -> ListExpirePipe<T, P, FnTtlSelector<T>> {
+    ListExpirePipe.new(move pipe, FnTtlSelector.new(func), .None)
+}

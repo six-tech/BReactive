@@ -1,0 +1,1153 @@
+namespace breactive
+
+/// Flat subtree entry stored inside TreeNode's uniquely-owned arena (zero recursion, zero Arc/Weak).
+@derive(Eq, Show)
+pub struct TreeSubNode<K, T> {
+    pub node_id: u64
+    pub key: K
+    pub item: T
+    pub parent: Option<K>
+    pub depth: u64
+    pub child_indices: Vec<u64>
+}
+
+pub fn TreeSubNode.key<K, T>(node: TreeSubNode<K, T>) -> view K from { node } {
+    node.key
+}
+
+pub fn TreeSubNode.item<K, T>(node: TreeSubNode<K, T>) -> view T from { node } {
+    node.item
+}
+
+pub fn TreeSubNode.parent_key<K: std.Clone, T>(node: TreeSubNode<K, T>) -> Option<K> {
+    node.parent.clone()
+}
+
+pub fn TreeSubNode.depth<K, T>(node: TreeSubNode<K, T>) -> u64 {
+    node.depth
+}
+
+pub fn TreeSubNode.child_count<K, T>(node: TreeSubNode<K, T>) -> u64 {
+    node.child_indices.len()
+}
+
+/// Pure uniquely-owned tree projection node (zero Arc, zero Weak, zero pointer-equality hacks).
+/// node_id tracks identity across moves/refreshes; Update assigns a fresh node_id.
+/// Descendants live in a flat contiguous arena so clone/eq/drop stay non-recursive and stack-safe.
+@derive(Eq, Show)
+pub struct TreeNode<K, T> {
+    pub node_id: u64
+    pub key: K
+    pub item: T
+    pub parent: Option<K>
+    pub depth: u64
+    pub child_keys: Vec<K>
+    priv subtree: Vec<TreeSubNode<K, T>>
+}
+
+pub fn TreeNode.new<K, T>(move key: K, move item: T) -> TreeNode<K, T> {
+    TreeNode {
+        node_id: 0,
+        key,
+        item,
+        parent: .None,
+        depth: 0,
+        child_keys: [],
+        subtree: [],
+    }
+}
+
+pub fn TreeNode.with_id<K, T>(
+    node_id: u64,
+    move key: K,
+    move item: T,
+    move parent: Option<K>,
+    depth: u64,
+    move child_keys: Vec<K>,
+    move subtree: Vec<TreeSubNode<K, T>>,
+) -> TreeNode<K, T> {
+    TreeNode { node_id, key, item, parent, depth, child_keys, subtree }
+}
+
+pub fn TreeNode.key<K, T>(node: TreeNode<K, T>) -> view K from { node } {
+    node.key
+}
+
+pub fn TreeNode.item<K, T>(node: TreeNode<K, T>) -> view T from { node } {
+    node.item
+}
+
+pub fn TreeNode.parent_key<K: std.Clone, T>(node: TreeNode<K, T>) -> Option<K> {
+    node.parent.clone()
+}
+
+pub fn TreeNode.is_root<K, T>(node: TreeNode<K, T>) -> bool {
+    node.parent is .None
+}
+
+pub fn TreeNode.depth<K, T>(node: TreeNode<K, T>) -> u64 {
+    node.depth
+}
+
+pub fn TreeNode.child_count<K, T>(node: TreeNode<K, T>) -> u64 {
+    node.child_keys.len()
+}
+
+pub fn TreeNode.descendant_count<K, T>(node: TreeNode<K, T>) -> u64 {
+    node.subtree.len()
+}
+
+pub fn TreeNode.children_keys<K, T>(node: TreeNode<K, T>) -> [K] from { node } {
+    node.child_keys.view_of()
+}
+
+pub fn TreeNode.subtree_view<K, T>(node: TreeNode<K, T>) -> [TreeSubNode<K, T>] from { node } {
+    node.subtree.view_of()
+}
+
+pub fn TreeNode.same_identity<K: std.Eq, T>(a: TreeNode<K, T>, b: TreeNode<K, T>) -> bool {
+    a.node_id == b.node_id && a.key == b.key
+}
+
+pub fn TreeNode.find_child_view<K: std.Eq, T>(
+    node: TreeNode<K, T>,
+    child_key: K,
+) -> Option<view TreeSubNode<K, T>> from { node } {
+    let want_depth: u64 = node.depth + 1
+    for i in 0..node.subtree.len() {
+        if node.subtree[i].depth == want_depth && node.subtree[i].key == child_key {
+            return .Some(node.subtree[i])
+        }
+    }
+    .None
+}
+
+pub fn TreeNode.find_descendant_view<K: std.Eq, T>(
+    node: TreeNode<K, T>,
+    key: K,
+) -> Option<view TreeSubNode<K, T>> from { node } {
+    for i in 0..node.subtree.len() {
+        if node.subtree[i].key == key {
+            return .Some(node.subtree[i])
+        }
+    }
+    .None
+}
+
+/// Functor trait deciding which TreeNodes are emitted by FilteredTreePipe.
+pub trait TreePredicate<K, T> {
+    fn matches_node(s: Self, node: TreeNode<K, T>) -> bool
+}
+
+/// Stateless single-thread fn wrapper implementing TreePredicate.
+@derive(Copy)
+pub struct FnTreePredicate<K, T> {
+    pub func: fn(TreeNode<K, T>) -> bool
+}
+
+pub fn FnTreePredicate.new<K, T>(func: fn(TreeNode<K, T>) -> bool) -> FnTreePredicate<K, T> {
+    FnTreePredicate { func }
+}
+
+impl<K, T> TreePredicate<K, T> for FnTreePredicate<K, T> {
+    fn matches_node(s: FnTreePredicate<K, T>, node: TreeNode<K, T>) -> bool {
+        let f: fn(TreeNode<K, T>) -> bool = s.func
+        f(node)
+    }
+}
+
+@derive(Copy)
+priv struct TreeEntry<T> {
+    node_id: u64
+    item: T
+}
+
+/// Affine incremental flat-to-tree projection with orphan buffering and cycle-safe attachment.
+pub struct CacheTree<K, T> {
+    priv entries: Map<K, TreeEntry<T>>
+    priv order: KeyOrder<K>
+    priv desired_parents: Map<K, K>
+    priv pivot_groups: Map<K, KeyOrder<K>>
+    priv actual_parents: Map<K, K>
+    priv actual_children: Map<K, KeyOrder<K>>
+    priv visible: Map<K, TreeNode<K, T>>
+    priv visible_order: KeyOrder<K>
+    priv next_node_id: u64
+    priv roots_only: bool
+    priv cycle_edge_count: u64
+    priv version: u64
+}
+
+pub fn CacheTree.new<K, T>() -> CacheTree<K, T> {
+    CacheTree {
+        entries: Map.new<K, TreeEntry<T>>(),
+        order: KeyOrder.new<K>(),
+        desired_parents: Map.new<K, K>(),
+        pivot_groups: Map.new<K, KeyOrder<K>>(),
+        actual_parents: Map.new<K, K>(),
+        actual_children: Map.new<K, KeyOrder<K>>(),
+        visible: Map.new<K, TreeNode<K, T>>(),
+        visible_order: KeyOrder.new<K>(),
+        next_node_id: 1,
+        roots_only: true,
+        cycle_edge_count: 0,
+        version: 0,
+    }
+}
+
+pub fn CacheTree.new_filtered<K, T>() -> CacheTree<K, T> {
+    let tree: CacheTree<K, T> = CacheTree.new<K, T>()
+    tree.roots_only = false
+    tree
+}
+
+pub fn CacheTree.len<K, T>(tree: CacheTree<K, T>) -> u64 {
+    tree.entries.len()
+}
+
+pub fn CacheTree.is_empty<K, T>(tree: CacheTree<K, T>) -> bool {
+    tree.entries.is_empty()
+}
+
+pub fn CacheTree.version<K, T>(tree: CacheTree<K, T>) -> u64 {
+    tree.version
+}
+
+pub fn CacheTree.cycle_edge_count<K, T>(tree: CacheTree<K, T>) -> u64 {
+    tree.cycle_edge_count
+}
+
+pub fn CacheTree.has_cycle_edge<K, T>(tree: CacheTree<K, T>) -> bool {
+    tree.cycle_edge_count > 0
+}
+
+pub fn CacheTree.all_keys<K: std.Clone, T>(tree: CacheTree<K, T>) -> Vec<K> {
+    tree.order.to_vec()
+}
+
+pub fn CacheTree.parent_of<K: std.Clone + std.Eq + std.Hash, T>(
+    tree: CacheTree<K, T>,
+    key: K,
+) -> Option<K> {
+    tree.actual_parents.get_cloned(key)
+}
+
+pub fn CacheTree.is_root<K: std.Eq + std.Hash, T>(tree: CacheTree<K, T>, key: K) -> bool {
+    tree.entries.contains(key) && !tree.actual_parents.contains(key)
+}
+
+pub fn CacheTree.depth_of<K: std.Clone + std.Eq + std.Hash, T>(
+    tree: CacheTree<K, T>,
+    key: K,
+) -> u64 {
+    let seen: Set<K> = Set.new<K>()
+    seen.insert(key.clone())
+    loop (cur: K = key.clone(), depth: u64 = 0) {
+        let .Some(parent_key) = tree.actual_parents.get_cloned(cur) else {
+            break depth
+        }
+        if !seen.insert(parent_key.clone()) {
+            break depth
+        }
+        continue(parent_key, depth + 1)
+    }
+}
+
+pub fn CacheTree.children_keys<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    tree: CacheTree<K, T>,
+    parent_key: K,
+) -> Vec<K> {
+    match tree.actual_children.get_view(parent_key) {
+        .Some(children) => clone_detached(children.to_vec())
+        .None => []
+    }
+}
+
+pub fn CacheTree.root_keys<K: std.Clone + std.Eq + std.Hash, T>(tree: CacheTree<K, T>) -> Vec<K> {
+    let ks: Vec<K> = tree.order.to_vec()
+    let out: Vec<K> = Vec.with_capacity<K>(ks.len())
+    for k in move ks {
+        if !tree.actual_parents.contains(k) {
+            out.push(move k)
+        }
+    }
+    out
+}
+
+priv fn ops_tree_would_create_cycle<K: std.Clone + std.Eq + std.Hash, T>(
+    tree: CacheTree<K, T>,
+    child_key: K,
+    candidate_parent: K,
+) -> bool {
+    if child_key == candidate_parent {
+        return true
+    }
+    let seen: Set<K> = Set.new<K>()
+    loop (cur: K = candidate_parent.clone()) {
+        if cur == child_key {
+            break true
+        }
+        if !seen.insert(cur.clone()) {
+            break true
+        }
+        match tree.actual_parents.get_cloned(cur) {
+            .Some(next_parent) => continue(next_parent)
+            .None => break false
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TreeBuildFrame<K> {
+    key: K
+    depth: u64
+    parent_sub_idx: Option<u64>
+}
+
+priv fn ops_tree_build_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone>(
+    tree: CacheTree<K, T>,
+    root_key: K,
+    root_depth: u64,
+) -> Option<TreeNode<K, T>> {
+    let .Some(root_entry) = tree.entries.get_cloned(root_key) else {
+        return .None
+    }
+    let root_id: u64 = root_entry.node_id
+    let root_item: T = root_entry.item
+    let root_parent: Option<K> = tree.actual_parents.get_cloned(root_key)
+    let root_child_keys: Vec<K> = tree.children_keys(root_key)
+    let subtree: Vec<TreeSubNode<K, T>> = []
+    let seen: Set<K> = Set.new<K>()
+    seen.insert(root_key.clone())
+
+    let stack: Vec<TreeBuildFrame<K>> = []
+    let rc_len: u64 = root_child_keys.len()
+    loop (i: u64 = rc_len) {
+        if i == 0 {
+            break
+        }
+        let idx: u64 = i - 1
+        stack.push(TreeBuildFrame {
+            key: root_child_keys[idx].clone(),
+            depth: root_depth + 1,
+            parent_sub_idx: .None,
+        })
+        continue(idx)
+    }
+
+    loop {
+        let .Some(frame) = (try stack.pop()).ok() else {
+            break
+        }
+        if !seen.insert(frame.key.clone()) {
+            continue
+        }
+        let .Some(entry) = tree.entries.get_cloned(frame.key) else {
+            continue
+        }
+        let sub_idx: u64 = subtree.len()
+        if frame.parent_sub_idx is .Some(p_idx) {
+            if p_idx < subtree.len() {
+                subtree[p_idx].child_indices.push(sub_idx)
+            }
+        }
+        let p_key: Option<K> = tree.actual_parents.get_cloned(frame.key)
+        subtree.push(TreeSubNode {
+            node_id: entry.node_id,
+            key: frame.key.clone(),
+            item: entry.item,
+            parent: move p_key,
+            depth: frame.depth,
+            child_indices: [],
+        })
+        let cks: Vec<K> = tree.children_keys(frame.key)
+        let c_len: u64 = cks.len()
+        loop (j: u64 = c_len) {
+            if j == 0 {
+                break
+            }
+            let cidx: u64 = j - 1
+            stack.push(TreeBuildFrame {
+                key: cks[cidx].clone(),
+                depth: frame.depth + 1,
+                parent_sub_idx: .Some(sub_idx),
+            })
+            continue(cidx)
+        }
+    }
+
+    .Some(TreeNode.with_id(
+        root_id,
+        root_key.clone(),
+        move root_item,
+        move root_parent,
+        root_depth,
+        move root_child_keys,
+        move subtree,
+    ))
+}
+
+/// Projects a single key as a pure uniquely-owned TreeNode snapshot (cycle-safe, iterative).
+pub fn CacheTree.node_snapshot<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone>(
+    tree: CacheTree<K, T>,
+    key: K,
+) -> Option<TreeNode<K, T>> {
+    let depth: u64 = tree.depth_of(key.clone())
+    ops_tree_build_node(tree, key, depth)
+}
+
+priv fn ops_tree_remove_desired_parent<K: std.Clone + std.Eq + std.Hash, T>(
+    mut tree: CacheTree<K, T>,
+    key: K,
+) {
+    let .Some(parent_key) = tree.desired_parents.remove(key) else {
+        return
+    }
+    let emptied: bool = match tree.pivot_groups.remove(parent_key) {
+        .Some(group) => {
+            let _rm: Option<u64> = group.remove(key)
+            if group.is_empty() {
+                true
+            } else {
+                tree.pivot_groups.insert(parent_key.clone(), move group)
+                false
+            }
+        }
+        .None => false
+    }
+    let _e: bool = emptied
+}
+
+priv fn ops_tree_set_desired_parent<K: std.Clone + std.Eq + std.Hash, T>(
+    mut tree: CacheTree<K, T>,
+    key: K,
+    parent_key: K,
+) {
+    ops_tree_remove_desired_parent(mut tree, key.clone())
+    tree.desired_parents.insert(key.clone(), parent_key.clone())
+    let group: KeyOrder<K> = match tree.pivot_groups.remove(parent_key) {
+        .Some(existing) => move existing
+        .None => KeyOrder.new<K>()
+    }
+    if !group.contains_key(key) {
+        let _p: u64 = group.push(key.clone())
+    }
+    tree.pivot_groups.insert(parent_key.clone(), move group)
+}
+
+priv fn ops_tree_detach_actual_parent<K: std.Clone + std.Eq + std.Hash, T>(
+    mut tree: CacheTree<K, T>,
+    child_key: K,
+) {
+    let .Some(prev_parent) = tree.actual_parents.remove(child_key) else {
+        return
+    }
+    if tree.actual_children.remove(prev_parent) is .Some(children) {
+        let _rm: Option<u64> = children.remove(child_key)
+        if !children.is_empty() {
+            tree.actual_children.insert(move prev_parent, move children)
+        }
+    }
+}
+
+priv fn ops_tree_attach_actual_parent<K: std.Clone + std.Eq + std.Hash, T>(
+    mut tree: CacheTree<K, T>,
+    child_key: K,
+    parent_key: K,
+) {
+    let children: KeyOrder<K> = match tree.actual_children.remove(parent_key) {
+        .Some(existing) => move existing
+        .None => KeyOrder.new<K>()
+    }
+    let target_rank: u64 = tree.order.index_of(child_key) ?? std.u64.MAX
+    let ks: [K] = children.as_slice()
+    let pos: u64 = loop (lo: u64 = 0, hi: u64 = ks.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        if ks[mid] == child_key {
+            continue(mid + 1, hi)
+        }
+        let mid_rank: u64 = tree.order.index_of(ks[mid]) ?? std.u64.MAX
+        if mid_rank < target_rank {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+    let _p: u64 = children.insert(pos, child_key.clone())
+    tree.actual_children.insert(parent_key.clone(), move children)
+    tree.actual_parents.insert(child_key.clone(), parent_key.clone())
+}
+
+priv fn ops_tree_recompute_cycle_count<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    mut tree: CacheTree<K, T>,
+) {
+    let count: u64 = 0
+    let ks: Vec<K> = clone_detached(tree.order.to_vec())
+    for k in move ks {
+        if tree.desired_parents.get_cloned(k) is .Some(dp) {
+            if tree.entries.contains(dp) && !tree.actual_parents.contains(k) {
+                count += 1
+            }
+        }
+    }
+    tree.cycle_edge_count = count
+}
+
+priv fn ops_tree_sync_parent_for_child<K: std.Clone + std.Eq + std.Hash, T>(
+    mut tree: CacheTree<K, T>,
+    child_key: K,
+) {
+    if !tree.entries.contains(child_key) {
+        ops_tree_detach_actual_parent(mut tree, child_key)
+        return
+    }
+    let prev_parent: Option<K> = tree.actual_parents.get_cloned(child_key)
+    let desired: Option<K> = tree.desired_parents.get_cloned(child_key)
+    let valid_parent: Option<K> = match desired {
+        .Some(dp) => {
+            if dp == child_key || !tree.entries.contains(dp) {
+                .None
+            } else {
+                // Temporarily detach before cycle check so re-evaluating an existing edge is accurate.
+                ops_tree_detach_actual_parent(mut tree, child_key.clone())
+                if ops_tree_would_create_cycle(tree, child_key.clone(), dp.clone()) {
+                    .None
+                } else {
+                    .Some(move dp)
+                }
+            }
+        }
+        .None => .None
+    }
+    match valid_parent {
+        .Some(parent_key) => {
+            let _prev: Option<K> = prev_parent
+            ops_tree_attach_actual_parent(mut tree, child_key, parent_key)
+        }
+        .None => {
+            if prev_parent is .Some(_) {
+                ops_tree_detach_actual_parent(mut tree, child_key)
+            }
+        }
+    }
+}
+
+priv fn ops_tree_sync_children_for_parent<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    mut tree: CacheTree<K, T>,
+    parent_key: K,
+) {
+    let children: Vec<K> = match tree.pivot_groups.get_view(parent_key) {
+        .Some(group) => clone_detached(group.to_vec())
+        .None => return
+    }
+    for ck in move children {
+        if ck != parent_key {
+            ops_tree_sync_parent_for_child(mut tree, ck)
+        }
+    }
+}
+
+priv fn ops_tree_add_or_replace<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone>(
+    mut tree: CacheTree<K, T>,
+    key: K,
+    item: T,
+    current_index: Option<u64>,
+    pivot_on: T -> K,
+) {
+    let nid: u64 = tree.next_node_id
+    tree.next_node_id += 1
+    tree.entries.insert(key.clone(), TreeEntry { node_id: nid, item: item.clone() })
+    match (tree.order.index_of(key), current_index) {
+        (.Some(_), .None) => {}
+        (.Some(prev), .Some(idx)) => {
+            let _m: u64 = tree.order.move_to(prev, idx)
+        }
+        (.None, .Some(idx)) => {
+            let _i: u64 = tree.order.insert(idx, key.clone())
+        }
+        (.None, .None) => {
+            let _p: u64 = tree.order.push(key.clone())
+        }
+    }
+    let parent_key: K = pivot_on(item)
+    ops_tree_set_desired_parent(mut tree, key.clone(), parent_key)
+    ops_tree_sync_parent_for_child(mut tree, key.clone())
+    ops_tree_sync_children_for_parent(mut tree, key)
+}
+
+priv fn ops_tree_refresh_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone>(
+    mut tree: CacheTree<K, T>,
+    key: K,
+    item: T,
+    pivot_on: T -> K,
+) {
+    let .Some(existing) = tree.entries.get_view(key) else {
+        return
+    }
+    let nid: u64 = existing.node_id
+    tree.entries.insert(key.clone(), TreeEntry { node_id: nid, item: item.clone() })
+    let parent_key: K = pivot_on(item)
+    ops_tree_set_desired_parent(mut tree, key.clone(), parent_key)
+    ops_tree_sync_parent_for_child(mut tree, key.clone())
+    ops_tree_sync_children_for_parent(mut tree, key)
+}
+
+priv fn ops_tree_remove_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    mut tree: CacheTree<K, T>,
+    key: K,
+) {
+    if tree.entries.remove(key) is .None {
+        return
+    }
+    let _ro: Option<u64> = tree.order.remove(key)
+    ops_tree_remove_desired_parent(mut tree, key.clone())
+    ops_tree_detach_actual_parent(mut tree, key.clone())
+    let direct_children: Vec<K> = match tree.pivot_groups.get_view(key) {
+        .Some(group) => clone_detached(group.to_vec())
+        .None => []
+    }
+    let _ac: Option<KeyOrder<K>> = tree.actual_children.remove(key)
+    for ck in move direct_children {
+        if ck != key {
+            ops_tree_sync_parent_for_child(mut tree, ck)
+        }
+    }
+}
+
+priv fn ops_tree_clear<K, T>(mut tree: CacheTree<K, T>) {
+    tree.entries.clear()
+    tree.order.clear()
+    tree.desired_parents.clear()
+    tree.pivot_groups.clear()
+    tree.actual_parents.clear()
+    tree.actual_children.clear()
+    tree.cycle_edge_count = 0
+}
+
+priv fn ops_tree_diff_snapshots<K: std.Clone + std.Eq + std.Hash, T: std.Clone + std.Eq>(
+    mut tree: CacheTree<K, T>,
+    move next_visible: Map<K, TreeNode<K, T>>,
+    move next_order: KeyOrder<K>,
+) -> Vec<CacheChange<K, TreeNode<K, T>>> {
+    let changes: Vec<CacheChange<K, TreeNode<K, T>>> = []
+    let old_keys: Vec<K> = tree.visible_order.to_vec()
+    let working_order: KeyOrder<K> = KeyOrder.with_capacity<K>(old_keys.len())
+    for k in old_keys {
+        let _p: u64 = working_order.push(k.clone())
+    }
+    let rev: u64 = old_keys.len()
+    loop (i: u64 = rev) {
+        if i == 0 {
+            break
+        }
+        let idx: u64 = i - 1
+        let k: K = old_keys[idx].clone()
+        if !next_visible.contains(k) {
+            let prev_idx: Option<u64> = working_order.remove(k)
+            if tree.visible.remove(k) is .Some(prev_node) {
+                changes.push(.Remove { key: move k, previous: move prev_node, previous_index: prev_idx })
+            }
+        }
+        continue(idx)
+    }
+    let next_ks: Vec<K> = next_order.to_vec()
+    for target_idx in 0..next_ks.len() {
+        let k: K = next_ks[target_idx].clone()
+        if tree.visible.get_cloned(k) is .Some(prev_node) {
+            if working_order.index_of(k) is .Some(prev_idx) {
+                if prev_idx != target_idx {
+                    let final_idx: u64 = working_order.move_to(prev_idx, target_idx)
+                    if final_idx != prev_idx {
+                        changes.push(.Move {
+                            key: k.clone(),
+                            current: move prev_node,
+                            current_index: final_idx,
+                            previous_index: prev_idx,
+                        })
+                    }
+                }
+            }
+        } else if next_visible.get_cloned(k) is .Some(cur_node) {
+            let _pos: u64 = working_order.insert(target_idx, k.clone())
+            changes.push(.Add {
+                key: k.clone(),
+                current: move cur_node,
+                current_index: .Some(target_idx),
+            })
+        }
+    }
+    for target_idx in 0..next_ks.len() {
+        let k: K = next_ks[target_idx].clone()
+        let differs: bool = match (tree.visible.get_view(k), next_visible.get_view(k)) {
+            (.Some(prev_node), .Some(cur_node)) => {
+                !TreeNode.same_identity(prev_node, cur_node) || prev_node != cur_node
+            }
+            _ => false
+        }
+        if differs {
+            let pos: Option<u64> = working_order.index_of(k)
+            match (tree.visible.get_cloned(k), next_visible.get_cloned(k)) {
+                (.Some(prev_node), .Some(cur_node)) => {
+                    changes.push(.Update {
+                        key: move k,
+                        current: move cur_node,
+                        previous: move prev_node,
+                        current_index: pos,
+                        previous_index: pos,
+                    })
+                }
+                _ => {}
+            }
+        }
+    }
+    tree.visible = move next_visible
+    tree.visible_order = move next_order
+    changes
+}
+
+/// Re-projects visible nodes using predicate and emits exact minimal CacheChange deltas.
+pub fn CacheTree.refilter<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq>(
+    mut tree: CacheTree<K, T>,
+    version: u64,
+    predicate: TreeNode<K, T> -> bool,
+) -> ChangeSet<CacheChange<K, TreeNode<K, T>>> {
+    let next_visible: Map<K, TreeNode<K, T>> = Map.new<K, TreeNode<K, T>>()
+    let next_order: KeyOrder<K> = KeyOrder.new<K>()
+    let ks: Vec<K> = clone_detached(tree.order.to_vec())
+    for k in move ks {
+        if tree.roots_only && tree.actual_parents.contains(k) {
+            continue
+        }
+        if tree.node_snapshot(k.clone()) is .Some(node) {
+            if tree.roots_only || predicate(node) {
+                let _p: u64 = next_order.push(k.clone())
+                next_visible.insert(k.clone(), move node)
+            }
+        }
+    }
+    let changes: Vec<CacheChange<K, TreeNode<K, T>>> = ops_tree_diff_snapshots(mut tree, move next_visible, move next_order)
+    if changes.is_empty() {
+        ChangeSet.empty(version)
+    } else {
+        if version > tree.version {
+            tree.version = version
+        }
+        ChangeSet.new(move changes, tree.version)
+    }
+}
+
+/// Applies a source cache batch and emits updated TreeNode changes matching predicate.
+pub fn CacheTree.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq>(
+    mut tree: CacheTree<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    pivot_on: T -> K,
+    predicate: TreeNode<K, T> -> bool,
+) -> ChangeSet<CacheChange<K, TreeNode<K, T>>> {
+    if batch.version > tree.version {
+        tree.version = batch.version
+    }
+    for change in batch.changes {
+        match change {
+            .Add { key, current, current_index } => {
+                ops_tree_add_or_replace(mut tree, key.clone(), current.clone(), current_index, pivot_on)
+            }
+            .Update { key, current, current_index, .. } => {
+                ops_tree_add_or_replace(mut tree, key.clone(), current.clone(), current_index, pivot_on)
+            }
+            .Remove { key, .. } => {
+                ops_tree_remove_node(mut tree, key.clone())
+            }
+            .Refresh { key, current, .. } => {
+                ops_tree_refresh_node(mut tree, key.clone(), current.clone(), pivot_on)
+            }
+            .Move { key, current, current_index, .. } => {
+                if tree.order.index_of(key) is .Some(prev) {
+                    let _m: u64 = tree.order.move_to(prev, current_index)
+                }
+                ops_tree_refresh_node(mut tree, key.clone(), current.clone(), pivot_on)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    ops_tree_clear(mut tree)
+                } else {
+                    for entry in previous {
+                        ops_tree_remove_node(mut tree, entry.key.clone())
+                    }
+                }
+            }
+        }
+    }
+    ops_tree_recompute_cycle_count(mut tree)
+    tree.refilter(batch.version, predicate)
+}
+
+/// Applies a source cache batch in roots-only mode.
+pub fn CacheTree.apply_roots<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq>(
+    mut tree: CacheTree<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    pivot_on: T -> K,
+) -> ChangeSet<CacheChange<K, TreeNode<K, T>>> {
+    tree.roots_only = true
+    tree.apply(batch, pivot_on, { _node => true })
+}
+
+// =========================================================================
+// Layer B: Thin Generic ChangePipe Wrappers & *_fn Shorthands
+// =========================================================================
+
+pub linear struct TreePipe<K, T, P, KS> {
+    priv upstream: P
+    priv pivot: KS
+    priv state: CacheTree<K, T>
+}
+
+pub fn TreePipe.new<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+>(
+    move upstream: P,
+    move pivot: KS,
+) -> TreePipe<K, T, P, KS> {
+    TreePipe { upstream, pivot, state: CacheTree.new<K, T>() }
+}
+
+pub fn TreePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, KS>(
+    s: TreePipe<K, T, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+priv fn ops_tree_apply_batch_with_selector<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq,
+    KS: KeySelector<T, K>,
+>(
+    mut tree: CacheTree<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    pivot: KS,
+) {
+    if batch.version > tree.version {
+        tree.version = batch.version
+    }
+    for change in batch.changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let parent_key: K = clone_detached(KeySelector.key(pivot, current))
+                let nid: u64 = tree.next_node_id
+                tree.next_node_id += 1
+                tree.entries.insert(key.clone(), TreeEntry { node_id: nid, item: current.clone() })
+                match (tree.order.index_of(key), current_index) {
+                    (.Some(_), .None) => {}
+                    (.Some(prev), .Some(idx)) => {
+                        let _m: u64 = tree.order.move_to(prev, idx)
+                    }
+                    (.None, .Some(idx)) => {
+                        let _i: u64 = tree.order.insert(idx, key.clone())
+                    }
+                    (.None, .None) => {
+                        let _p: u64 = tree.order.push(key.clone())
+                    }
+                }
+                ops_tree_set_desired_parent(mut tree, key.clone(), parent_key)
+                ops_tree_sync_parent_for_child(mut tree, key.clone())
+                ops_tree_sync_children_for_parent(mut tree, key)
+            }
+            .Update { key, current, current_index, .. } => {
+                let parent_key: K = clone_detached(KeySelector.key(pivot, current))
+                let nid: u64 = tree.next_node_id
+                tree.next_node_id += 1
+                tree.entries.insert(key.clone(), TreeEntry { node_id: nid, item: current.clone() })
+                match (tree.order.index_of(key), current_index) {
+                    (.Some(_), .None) => {}
+                    (.Some(prev), .Some(idx)) => {
+                        let _m: u64 = tree.order.move_to(prev, idx)
+                    }
+                    (.None, .Some(idx)) => {
+                        let _i: u64 = tree.order.insert(idx, key.clone())
+                    }
+                    (.None, .None) => {
+                        let _p: u64 = tree.order.push(key.clone())
+                    }
+                }
+                ops_tree_set_desired_parent(mut tree, key.clone(), parent_key)
+                ops_tree_sync_parent_for_child(mut tree, key.clone())
+                ops_tree_sync_children_for_parent(mut tree, key)
+            }
+            .Remove { key, .. } => ops_tree_remove_node(mut tree, key.clone())
+            .Refresh { key, current, .. } => {
+                if tree.entries.get_view(key) is .Some(existing) {
+                    let nid: u64 = existing.node_id
+                    tree.entries.insert(key.clone(), TreeEntry { node_id: nid, item: current.clone() })
+                    let parent_key: K = clone_detached(KeySelector.key(pivot, current))
+                    ops_tree_set_desired_parent(mut tree, key.clone(), parent_key)
+                    ops_tree_sync_parent_for_child(mut tree, key.clone())
+                    ops_tree_sync_children_for_parent(mut tree, key)
+                }
+            }
+            .Move { key, current, current_index, .. } => {
+                if tree.order.index_of(key) is .Some(prev) {
+                    let _m: u64 = tree.order.move_to(prev, current_index)
+                }
+                if tree.entries.get_view(key) is .Some(existing) {
+                    let nid: u64 = existing.node_id
+                    tree.entries.insert(key.clone(), TreeEntry { node_id: nid, item: current.clone() })
+                    let parent_key: K = clone_detached(KeySelector.key(pivot, current))
+                    ops_tree_set_desired_parent(mut tree, key.clone(), parent_key)
+                    ops_tree_sync_parent_for_child(mut tree, key.clone())
+                    ops_tree_sync_children_for_parent(mut tree, key)
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    ops_tree_clear(mut tree)
+                } else {
+                    for entry in previous {
+                        ops_tree_remove_node(mut tree, entry.key.clone())
+                    }
+                }
+            }
+        }
+    }
+    ops_tree_recompute_cycle_count(mut tree)
+}
+
+priv fn ops_tree_refilter_pred<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq,
+    Pred: TreePredicate<K, T>,
+>(
+    mut tree: CacheTree<K, T>,
+    version: u64,
+    predicate: Pred,
+) -> ChangeSet<CacheChange<K, TreeNode<K, T>>> {
+    let next_visible: Map<K, TreeNode<K, T>> = Map.new<K, TreeNode<K, T>>()
+    let next_order: KeyOrder<K> = KeyOrder.new<K>()
+    let ks: Vec<K> = clone_detached(tree.order.to_vec())
+    for k in move ks {
+        if tree.roots_only && tree.actual_parents.contains(k) {
+            continue
+        }
+        if tree.node_snapshot(k.clone()) is .Some(node) {
+            if tree.roots_only || TreePredicate.matches_node(predicate, node) {
+                let _p: u64 = next_order.push(k.clone())
+                next_visible.insert(k.clone(), move node)
+            }
+        }
+    }
+    let changes: Vec<CacheChange<K, TreeNode<K, T>>> = ops_tree_diff_snapshots(mut tree, move next_visible, move next_order)
+    if changes.is_empty() {
+        ChangeSet.empty(version)
+    } else {
+        if version > tree.version {
+            tree.version = version
+        }
+        ChangeSet.new(move changes, tree.version)
+    }
+}
+
+pub fn TreePipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+>(
+    mut s: TreePipe<K, T, P, KS>,
+) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> = []
+    for batch in move batches {
+        let ver: u64 = batch.version
+        s.state.roots_only = true
+        ops_tree_apply_batch_with_selector(mut s.state, batch, s.pivot)
+        let cs: ChangeSet<CacheChange<K, TreeNode<K, T>>> = s.state.refilter(ver) { _node => true }
+        if !cs.is_empty() {
+            out.push(ChangeSet.new(clone_detached(cs.changes), cs.version))
+        }
+    }
+    out
+}
+
+pub fn TreePipe.node_snapshot<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, P: ?Discard, KS>(
+    s: TreePipe<K, T, P, KS>,
+    key: K,
+) -> Option<TreeNode<K, T>> {
+    s.state.node_snapshot(key)
+}
+
+pub fn TreePipe.has_cycle_edge<K, T, P: ?Discard, KS>(s: TreePipe<K, T, P, KS>) -> bool {
+    s.state.has_cycle_edge()
+}
+
+pub fn TreePipe.into_inner<K, T, P: ?Discard, KS>(move s: TreePipe<K, T, P, KS>) -> P {
+    let TreePipe { upstream, pivot: _, state: _ } = s
+    upstream
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+> ChangePipe<CacheChange<K, TreeNode<K, T>>> for TreePipe<K, T, P, KS> {
+    fn has_pending(s: TreePipe<K, T, P, KS>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: TreePipe<K, T, P, KS>,
+    ) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn transform_to_tree<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+>(
+    move upstream: P,
+    move pivot: KS,
+) -> TreePipe<K, T, P, KS> {
+    TreePipe.new(move upstream, move pivot)
+}
+
+pub fn transform_to_tree_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+    pivot_fn: fn(T) -> K,
+) -> TreePipe<K, T, P, FnKeySelector<T, K>> {
+    TreePipe.new(move upstream, FnKeySelector.new(pivot_fn))
+}
+
+pub linear struct FilteredTreePipe<K, T, P, KS, Pred> {
+    priv upstream: P
+    priv pivot: KS
+    priv predicate: Pred
+    priv state: CacheTree<K, T>
+}
+
+pub fn FilteredTreePipe.new<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+>(
+    move upstream: P,
+    move pivot: KS,
+    move predicate: Pred,
+) -> FilteredTreePipe<K, T, P, KS, Pred> {
+    FilteredTreePipe {
+        upstream,
+        pivot,
+        predicate,
+        state: CacheTree.new_filtered<K, T>(),
+    }
+}
+
+pub fn FilteredTreePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, KS, Pred>(
+    s: FilteredTreePipe<K, T, P, KS, Pred>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn FilteredTreePipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+>(
+    mut s: FilteredTreePipe<K, T, P, KS, Pred>,
+) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> = []
+    for batch in move batches {
+        let ver: u64 = batch.version
+        ops_tree_apply_batch_with_selector(mut s.state, batch, s.pivot)
+        let cs: ChangeSet<CacheChange<K, TreeNode<K, T>>> = ops_tree_refilter_pred(mut s.state, ver, s.predicate)
+        if !cs.is_empty() {
+            out.push(ChangeSet.new(clone_detached(cs.changes), cs.version))
+        }
+    }
+    out
+}
+
+pub fn FilteredTreePipe.set_predicate<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq,
+    P: ?Discard,
+    KS,
+    Pred: TreePredicate<K, T>,
+>(
+    mut s: FilteredTreePipe<K, T, P, KS, Pred>,
+    move predicate: Pred,
+) -> ChangeSet<CacheChange<K, TreeNode<K, T>>> {
+    s.predicate = move predicate
+    ops_tree_refilter_pred(mut s.state, s.state.version + 1, s.predicate)
+}
+
+pub fn FilteredTreePipe.node_snapshot<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, P: ?Discard, KS, Pred>(
+    s: FilteredTreePipe<K, T, P, KS, Pred>,
+    key: K,
+) -> Option<TreeNode<K, T>> {
+    s.state.node_snapshot(key)
+}
+
+pub fn FilteredTreePipe.into_inner<K, T, P: ?Discard, KS, Pred>(
+    move s: FilteredTreePipe<K, T, P, KS, Pred>,
+) -> P {
+    let FilteredTreePipe { upstream, pivot: _, predicate: _, state: _ } = s
+    upstream
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+> ChangePipe<CacheChange<K, TreeNode<K, T>>> for FilteredTreePipe<K, T, P, KS, Pred> {
+    fn has_pending(s: FilteredTreePipe<K, T, P, KS, Pred>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(
+        mut s: FilteredTreePipe<K, T, P, KS, Pred>,
+    ) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn transform_to_tree_with_predicate<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+>(
+    move upstream: P,
+    move pivot: KS,
+    move predicate: Pred,
+) -> FilteredTreePipe<K, T, P, KS, Pred> {
+    FilteredTreePipe.new(move upstream, move pivot, move predicate)
+}
+
+pub fn transform_to_tree_with_predicate_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+    pivot_fn: fn(T) -> K,
+    pred_fn: fn(TreeNode<K, T>) -> bool,
+) -> FilteredTreePipe<K, T, P, FnKeySelector<T, K>, FnTreePredicate<K, T>> {
+    FilteredTreePipe.new(move upstream, FnKeySelector.new(pivot_fn), FnTreePredicate.new(pred_fn))
+}

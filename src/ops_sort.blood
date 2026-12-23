@@ -1,0 +1,1595 @@
+namespace breactive
+
+/// Maximum work budget spent emitting minimal moves during a dynamic resort
+/// before falling back to a positional list diff.
+pub const RESORT_MOVE_BUDGET: u64 = 16_384
+
+/// Default source-batch size that triggers a bulk sorted reset on CacheKeyedSort.
+pub const DEFAULT_SORT_RESET_THRESHOLD: u64 = 256
+
+/// Default initial add-only batch size that uses bulk sort instead of incremental insertion.
+pub const DEFAULT_SORT_LARGE_ADD_THRESHOLD: u64 = 64
+
+/// Configuration controlling bulk reset and large initial load thresholds for CacheKeyedSort.
+@derive(Copy, Eq, Show)
+pub struct SortOptions {
+    pub reset_threshold: u64
+    pub large_add_threshold: u64
+}
+
+pub fn SortOptions.defaults() -> SortOptions {
+    SortOptions {
+        reset_threshold: DEFAULT_SORT_RESET_THRESHOLD,
+        large_add_threshold: DEFAULT_SORT_LARGE_ADD_THRESHOLD,
+    }
+}
+
+pub fn SortOptions.new(reset_threshold: u64, large_add_threshold: u64) -> SortOptions {
+    SortOptions { reset_threshold, large_add_threshold }
+}
+
+priv fn next_sort_version(current: u64, source_version: Option<u64>) -> u64 {
+    match source_version {
+        .Some(sv) => {
+            if sv > current {
+                sv
+            } else {
+                std.u64.saturating_add(current, 1)
+            }
+        }
+        .None => std.u64.saturating_add(current, 1)
+    }
+}
+
+/// Binary search for the first index where cmp(item, sorted[idx]) == .Less.
+/// Ties are placed after existing equal items (stable insertion order).
+priv fn list_insert_pos<T>(sorted: [T], item: T, cmp: (T, T) -> Ordering) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = sorted.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        if cmp(item, sorted[mid]) == .Less {
+            continue(lo, mid)
+        }
+        continue(mid + 1, hi)
+    }
+}
+
+/// Binary search for the first index where cmp(sorted[idx], item) != .Less.
+priv fn list_lower_bound<T>(sorted: [T], item: T, cmp: (T, T) -> Ordering) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = sorted.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        if cmp(sorted[mid], item) == .Less {
+            continue(mid + 1, hi)
+        }
+        continue(lo, mid)
+    }
+}
+
+/// Removes the first sorted entry equal to item, checking its comparer tie-run first.
+priv fn remove_list_sorted_item<T: std.Eq>(
+    mut sorted: Vec<T>,
+    item: T,
+    cmp: (T, T) -> Ordering,
+) -> Option<(u64, T)> {
+    let n: u64 = sorted.len()
+    let start: u64 = list_lower_bound(sorted.view_of(), item, cmp)
+    let found: Option<u64> = loop (i: u64 = start) {
+        if i >= n {
+            break .None
+        }
+        if cmp(sorted[i], item) != .Equal {
+            break .None
+        }
+        if sorted[i] == item {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+    let idx_opt: Option<u64> = match found {
+        .Some(idx) => .Some(idx)
+        .None => {
+            for j in 0..n {
+                if sorted[j] == item {
+                    break .Some(j)
+                }
+            } else { .None }
+        }
+    }
+    match idx_opt {
+        .Some(idx) => {
+            match sorted.try_remove(idx) {
+                .Some(removed) => .Some((idx, move removed))
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn insert_vec_at<T>(mut vec: Vec<T>, index: u64, move item: T) {
+    let clamped: u64 = if index <= vec.len() { index } else { vec.len() }
+    let _ok: bool = try { vec.insert(clamped, move item)?; true } catch { NotFound { .. } => false }
+}
+
+priv fn cache_insert_pos<K: std.Eq + std.Hash, T>(
+    sorted: [CacheEntry<K, T>],
+    order: KeyOrder<K>,
+    key: K,
+    item: T,
+    cmp: (T, T) -> Ordering,
+) -> u64 {
+    let key_pos: u64 = order.index_of(key) ?? std.u64.MAX
+    loop (lo: u64 = 0, hi: u64 = sorted.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        let ord: Ordering = cmp(item, sorted[mid].value)
+        let before: bool = match ord {
+            .Less => true
+            .Greater => false
+            .Equal => {
+                let mid_pos: u64 = order.index_of(sorted[mid].key) ?? std.u64.MAX
+                key_pos < mid_pos
+            }
+        }
+        if before {
+            continue(lo, mid)
+        }
+        continue(mid + 1, hi)
+    }
+}
+
+priv fn insert_order_key<K: std.Clone + std.Eq + std.Hash>(
+    mut order: KeyOrder<K>,
+    move key: K,
+    index_opt: Option<u64>,
+) {
+    let target: u64 = index_opt ?? std.u64.MAX
+    match order.index_of(key) {
+        .Some(existing) => {
+            let _m: u64 = order.move_to(existing, target)
+        }
+        .None => {
+            let _i: u64 = order.insert(target, move key)
+        }
+    }
+}
+
+priv fn move_order_key<K: std.Eq + std.Hash>(
+    mut order: KeyOrder<K>,
+    key: K,
+    index: u64,
+) {
+    if order.index_of(key) is .Some(prev) {
+        let _m: u64 = order.move_to(prev, index)
+    }
+}
+
+priv fn compare_entries<K: std.Eq + std.Hash, T>(
+    left: CacheEntry<K, T>,
+    right: CacheEntry<K, T>,
+    order: KeyOrder<K>,
+    cmp: (T, T) -> Ordering,
+) -> Ordering {
+    let ord: Ordering = cmp(left.value, right.value)
+    if ord != .Equal {
+        return ord
+    }
+    let lp: u64 = order.index_of(left.key) ?? std.u64.MAX
+    let rp: u64 = order.index_of(right.key) ?? std.u64.MAX
+    if lp < rp {
+        .Less
+    } else if lp > rp {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ============================================================================
+// Layer A: Affine ListSort<T> state machine with reusable scratch buffers
+// ============================================================================
+
+/// Incremental list sorting state machine (Proposition 3 Layer A).
+/// Maintains source order, sorted output, and reusable scratch buffers (Trap 2).
+pub struct ListSort<T> {
+    priv all: Vec<T>
+    priv sorted: Vec<T>
+    priv version: u64
+    priv diff_ws: ListDiffWorkspace
+    priv move_ws: CacheDiffWorkspace<u64>
+    priv next_buf: Vec<T>
+    priv range_buf: Vec<T>
+    priv ranked_buf: Vec<u64>
+    priv target_buf: Vec<u64>
+    priv working_buf: Vec<u64>
+    priv used_buf: Vec<bool>
+}
+
+pub fn ListSort.new<T>() -> ListSort<T> {
+    ListSort {
+        all: [],
+        sorted: [],
+        version: 0,
+        diff_ws: ListDiffWorkspace.new(),
+        move_ws: CacheDiffWorkspace.new<u64>(),
+        next_buf: [],
+        range_buf: [],
+        ranked_buf: [],
+        target_buf: [],
+        working_buf: [],
+        used_buf: [],
+    }
+}
+
+pub fn ListSort.reserve<T>(mut s: ListSort<T>, cap: u64) {
+    s.all.reserve(cap)
+    s.sorted.reserve(cap)
+    s.next_buf.reserve(cap)
+    s.range_buf.reserve(cap)
+    s.ranked_buf.reserve(cap)
+    s.target_buf.reserve(cap)
+    s.working_buf.reserve(cap)
+    s.used_buf.reserve(cap)
+}
+
+pub fn ListSort.len<T>(s: ListSort<T>) -> u64 {
+    s.sorted.len()
+}
+
+pub fn ListSort.is_empty<T>(s: ListSort<T>) -> bool {
+    s.sorted.is_empty()
+}
+
+pub fn ListSort.version<T>(s: ListSort<T>) -> u64 {
+    s.version
+}
+
+pub fn ListSort.items<T>(s: ListSort<T>) -> [T] from { s } {
+    s.sorted.view_of()
+}
+
+pub fn ListSort.to_vec<T: std.Clone>(s: ListSort<T>) -> Vec<T> {
+    s.sorted.clone()
+}
+
+priv fn compute_list_resort_moves<T: std.Clone + std.Eq>(
+    mut s: ListSort<T>,
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<ListChange<T>>,
+) -> bool {
+    let prev_len: u64 = s.sorted.len()
+    let next_len: u64 = s.next_buf.len()
+    if prev_len == 0 || prev_len != next_len {
+        return false
+    }
+    let identical: bool = for i in 0..prev_len {
+        if s.sorted[i] != s.next_buf[i] {
+            break false
+        }
+    } else { true }
+    if identical {
+        return true
+    }
+    let budget: u64 = RESORT_MOVE_BUDGET
+    s.ranked_buf.clear()
+    for i in 0..prev_len {
+        s.ranked_buf.push(i)
+    }
+    let ranked_local: Vec<u64> = std.mem.take(mut s.ranked_buf)
+    ranked_local.sort_by { li, ri =>
+        cmp(s.sorted[li], s.sorted[ri])
+    }
+    s.ranked_buf = move ranked_local
+    s.target_buf.clear()
+    let start: u64 = 0
+    loop {
+        if start >= next_len {
+            break
+        }
+        let end: u64 = loop (e: u64 = start + 1) {
+            if e >= next_len {
+                break e
+            }
+            if cmp(s.next_buf[start], s.next_buf[e]) != .Equal {
+                break e
+            }
+            continue(e + 1)
+        }
+        let run_len: u64 = end - start
+        if cmp(s.sorted[s.ranked_buf[start]], s.next_buf[start]) != .Equal {
+            return false
+        }
+        s.used_buf.clear()
+        for _u in 0..run_len {
+            s.used_buf.push(false)
+        }
+        for offset in 0..run_len {
+            let target_item: view T = s.next_buf[start + offset]
+            let direct_ok: bool = !s.used_buf[offset] && s.sorted[s.ranked_buf[start + offset]] == target_item
+            let slot_opt: Option<u64> = if direct_ok {
+                .Some(offset)
+            } else {
+                if budget < run_len {
+                    return false
+                }
+                budget -= run_len
+                for k in 0..run_len {
+                    if !s.used_buf[k] && s.sorted[s.ranked_buf[start + k]] == target_item {
+                        break .Some(k)
+                    }
+                } else { .None }
+            }
+            match slot_opt {
+                .Some(slot) => {
+                    s.used_buf[slot] = true
+                    s.target_buf.push(s.ranked_buf[start + slot])
+                }
+                .None => {
+                    return false
+                }
+            }
+        }
+        start = end
+    }
+    s.working_buf.clear()
+    for i in 0..prev_len {
+        s.working_buf.push(i)
+    }
+    let working_copy: Vec<u64> = std.mem.take(mut s.working_buf)
+    let moves_opt: Option<Vec<KeyMove<u64>>> = minimal_moves_within(
+        mut working_copy,
+        s.target_buf.view_of(),
+        budget,
+        mut s.move_ws,
+    )
+    match moves_opt {
+        .Some(moves) => {
+            for mv in move moves {
+                out.push(.Move {
+                    from: mv.from,
+                    to: mv.to,
+                    item: s.sorted[mv.key].clone(),
+                })
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Applies a source list batch incrementally into caller-provided out buffer (Trap 2).
+/// Returns true if any output change was appended.
+pub fn ListSort.apply_into<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListSort<T>,
+    batch: ChangeSet<ListChange<T>>,
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<ListChange<T>>,
+) -> bool {
+    let before: u64 = out.len()
+    apply_list_changes(mut s.all, batch.changes.view_of())
+    for change in batch.changes {
+        match change {
+            .Add { item, .. } => {
+                let idx: u64 = list_insert_pos(s.sorted.view_of(), item, cmp)
+                insert_vec_at(mut s.sorted, idx, item.clone())
+                out.push(.Add { index: idx, item: item.clone() })
+            }
+            .AddRange { items, .. } => {
+                s.range_buf.clear()
+                for it in items {
+                    s.range_buf.push(it.clone())
+                }
+                s.range_buf.sort_by { a, b => cmp(a, b) }
+                if s.sorted.is_empty() {
+                    if !s.range_buf.is_empty() {
+                        let copied: Vec<T> = s.range_buf.clone()
+                        for it in s.range_buf {
+                            s.sorted.push(it.clone())
+                        }
+                        out.push(.AddRange { index: 0, items: move copied })
+                    }
+                } else {
+                    for it in s.range_buf {
+                        let idx: u64 = list_insert_pos(s.sorted.view_of(), it, cmp)
+                        insert_vec_at(mut s.sorted, idx, it.clone())
+                        out.push(.Add { index: idx, item: it.clone() })
+                    }
+                }
+            }
+            .Replace { old, new, .. } => {
+                match remove_list_sorted_item(mut s.sorted, old, cmp) {
+                    .Some((prev_idx, prev)) => {
+                        let cur_idx: u64 = list_insert_pos(s.sorted.view_of(), new, cmp)
+                        insert_vec_at(mut s.sorted, cur_idx, new.clone())
+                        if cur_idx == prev_idx {
+                            out.push(.Replace {
+                                index: cur_idx,
+                                old: move prev,
+                                new: new.clone(),
+                            })
+                        } else {
+                            out.push(.Remove { index: prev_idx, old: move prev })
+                            out.push(.Add { index: cur_idx, item: new.clone() })
+                        }
+                    }
+                    .None => {
+                        let idx: u64 = list_insert_pos(s.sorted.view_of(), new, cmp)
+                        insert_vec_at(mut s.sorted, idx, new.clone())
+                        out.push(.Add { index: idx, item: new.clone() })
+                    }
+                }
+            }
+            .Move { .. } => {}
+            .Remove { old, .. } => {
+                if remove_list_sorted_item(mut s.sorted, old, cmp) is .Some((idx, removed)) {
+                    out.push(.Remove { index: idx, old: move removed })
+                }
+            }
+            .RemoveRange { old, .. } => {
+                for it in old {
+                    if remove_list_sorted_item(mut s.sorted, it, cmp) is .Some((idx, removed)) {
+                        out.push(.Remove { index: idx, old: move removed })
+                    }
+                }
+            }
+            .Refresh { item, .. } => {
+                let n: u64 = s.sorted.len()
+                let prev_opt: Option<u64> = for i in 0..n {
+                    if s.sorted[i] == item {
+                        break .Some(i)
+                    }
+                } else { .None }
+                if prev_opt is .Some(prev_idx) {
+                    s.sorted[prev_idx] = item.clone()
+                    out.push(.Refresh { index: prev_idx, item: item.clone() })
+                    if s.sorted.try_remove(prev_idx) is .Some(moved) {
+                        let cur_idx: u64 = list_insert_pos(s.sorted.view_of(), moved, cmp)
+                        insert_vec_at(mut s.sorted, cur_idx, moved.clone())
+                        if cur_idx != prev_idx {
+                            out.push(.Move {
+                                from: prev_idx,
+                                to: cur_idx,
+                                item: move moved,
+                            })
+                        }
+                    }
+                }
+            }
+            .Clear { .. } => {
+                if !s.sorted.is_empty() {
+                    let old_items: Vec<T> = std.mem.take(mut s.sorted)
+                    out.push(.Clear { old: move old_items })
+                }
+            }
+        }
+    }
+    if out.len() > before {
+        s.version = next_sort_version(s.version, .Some(batch.version))
+        true
+    } else {
+        if batch.version > s.version {
+            s.version = batch.version
+        }
+        false
+    }
+}
+
+/// Applies a source list batch incrementally, returning a ChangeSet if anything changed.
+pub fn ListSort.apply<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListSort<T>,
+    batch: ChangeSet<ListChange<T>>,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let out: Vec<ListChange<T>> = []
+    if s.apply_into(batch, cmp, mut out) {
+        .Some(ChangeSet.new(move out, s.version))
+    } else {
+        .None
+    }
+}
+
+/// Applies a source list batch ordered by a key selector closure.
+pub fn ListSort.apply_by_key<T: std.Clone + std.Eq + std.Storable, K: std.Ord>(
+    mut s: ListSort<T>,
+    batch: ChangeSet<ListChange<T>>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.apply(batch) { a, b =>
+        let ka: K = key_fn(a)
+        let kb: K = key_fn(b)
+        ka.cmp(kb)
+    }
+}
+
+/// Re-sorts all currently tracked items under a new comparer into out, emitting minimal Move deltas.
+pub fn ListSort.resort_into<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListSort<T>,
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<ListChange<T>>,
+) -> bool {
+    let before: u64 = out.len()
+    s.next_buf.clear()
+    for it in s.all {
+        s.next_buf.push(it.clone())
+    }
+    s.next_buf.sort_by { a, b => cmp(a, b) }
+    let used_moves: bool = compute_list_resort_moves(mut s, cmp, mut out)
+    if !used_moves {
+        diff_list_by_with(
+            s.sorted.view_of(),
+            s.next_buf.view_of(),
+            mut s.diff_ws,
+            mut out,
+        ) { a, b => a == b }
+    }
+    if out.len() == before {
+        return false
+    }
+    std.mem.swap(mut s.sorted, mut s.next_buf)
+    s.next_buf.clear()
+    s.version = next_sort_version(s.version, .None)
+    true
+}
+
+/// Re-sorts all tracked items under a new comparer, returning a ChangeSet if order changed.
+pub fn ListSort.resort<T: std.Clone + std.Eq + std.Storable>(
+    mut s: ListSort<T>,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let out: Vec<ListChange<T>> = []
+    if s.resort_into(cmp, mut out) {
+        .Some(ChangeSet.new(move out, s.version))
+    } else {
+        .None
+    }
+}
+
+/// Re-sorts all tracked items under a key selector closure.
+pub fn ListSort.resort_by_key<T: std.Clone + std.Eq + std.Storable, K: std.Ord>(
+    mut s: ListSort<T>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.resort { a, b =>
+        let ka: K = key_fn(a)
+        let kb: K = key_fn(b)
+        ka.cmp(kb)
+    }
+}
+
+// ============================================================================
+// Layer A: Affine CacheKeyedSort<K, T> with reusable scratch buffers (Trap 2)
+// ============================================================================
+
+/// Incremental keyed cache sorting state machine (Proposition 3 Layer A).
+/// Maintains source order, sorted entries, Fenwick-tree KeyOrder index, and reusable
+/// scratch buffers so steady-state updates allocate zero heap memory.
+pub struct CacheKeyedSort<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv sorted: Vec<CacheEntry<K, T>>
+    priv sorted_keys: KeyOrder<K>
+    priv config: SortOptions
+    priv version: u64
+    priv scratch_entries: Vec<CacheEntry<K, T>>
+    priv scratch_working: Vec<K>
+    priv scratch_target: Vec<K>
+    priv scratch_work_entries: Vec<CacheEntry<K, T>>
+    priv move_ws: CacheDiffWorkspace<K>
+    priv list_ws: ListDiffWorkspace
+}
+
+pub fn CacheKeyedSort.new<K, T>() -> CacheKeyedSort<K, T> {
+    CacheKeyedSort.with_options<K, T>(SortOptions.defaults())
+}
+
+pub fn CacheKeyedSort.with_options<K, T>(config: SortOptions) -> CacheKeyedSort<K, T> {
+    CacheKeyedSort {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        sorted: [],
+        sorted_keys: KeyOrder.new<K>(),
+        config,
+        version: 0,
+        scratch_entries: [],
+        scratch_working: [],
+        scratch_target: [],
+        scratch_work_entries: [],
+        move_ws: CacheDiffWorkspace.new<K>(),
+        list_ws: ListDiffWorkspace.new(),
+    }
+}
+
+/// Pre-warms internal maps, KeyOrders, and scratch Vecs for zero-alloc steady-state operation.
+pub fn CacheKeyedSort.reserve<K: std.Eq + std.Hash, T>(mut s: CacheKeyedSort<K, T>, cap: u64) {
+    s.items.reserve(cap)
+    s.order.reserve(cap)
+    s.sorted.reserve(cap)
+    s.sorted_keys.reserve(cap)
+    s.scratch_entries.reserve(cap)
+    s.scratch_working.reserve(cap)
+    s.scratch_target.reserve(cap)
+    s.scratch_work_entries.reserve(cap)
+}
+
+pub fn CacheKeyedSort.len<K, T>(s: CacheKeyedSort<K, T>) -> u64 {
+    s.sorted.len()
+}
+
+pub fn CacheKeyedSort.is_empty<K, T>(s: CacheKeyedSort<K, T>) -> bool {
+    s.sorted.is_empty()
+}
+
+pub fn CacheKeyedSort.version<K, T>(s: CacheKeyedSort<K, T>) -> u64 {
+    s.version
+}
+
+pub fn CacheKeyedSort.entries<K, T>(s: CacheKeyedSort<K, T>) -> [CacheEntry<K, T>] from { s } {
+    s.sorted.view_of()
+}
+
+pub fn CacheKeyedSort.index_of<K: std.Eq + std.Hash, T>(s: CacheKeyedSort<K, T>, key: K) -> Option<u64> {
+    s.sorted_keys.index_of(key)
+}
+
+pub fn CacheKeyedSort.options<K, T>(s: CacheKeyedSort<K, T>) -> SortOptions {
+    s.config
+}
+
+pub fn CacheKeyedSort.set_options<K, T>(mut s: CacheKeyedSort<K, T>, config: SortOptions) {
+    s.config = config
+}
+
+/// Invokes callback with each item and its current sorted index.
+pub fn CacheKeyedSort.update_index_with<K, T>(
+    s: CacheKeyedSort<K, T>,
+    callback: (T, u64) -> (),
+) {
+    let n: u64 = s.sorted.len()
+    for i in 0..n {
+        callback(s.sorted[i].value, i)
+    }
+}
+
+priv fn cache_sort_is_large_add_only<K, T>(
+    s: CacheKeyedSort<K, T>,
+    source_changes: [CacheChange<K, T>],
+) -> bool {
+    if !s.sorted.is_empty() || s.config.large_add_threshold == 0 {
+        return false
+    }
+    if source_changes.len() < s.config.large_add_threshold {
+        return false
+    }
+    for change in source_changes {
+        if !(change is .Add { .. }) {
+            break false
+        }
+    } else { true }
+}
+
+priv fn cache_sort_rebuild_into_scratch<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    cmp: (T, T) -> Ordering,
+) {
+    s.scratch_entries.clear()
+    let n: u64 = s.order.len()
+    for i in 0..n {
+        if s.order.get_view(i) is .Some(kv) {
+            if s.items.get_view(kv) is .Some(val) {
+                s.scratch_entries.push(CacheEntry.new(clone_detached(kv), clone_detached(val)))
+            }
+        }
+    }
+    let entries: Vec<CacheEntry<K, T>> = std.mem.take(mut s.scratch_entries)
+    entries.sort_by { a, b =>
+        compare_entries(a, b, s.order, cmp)
+    }
+    s.scratch_entries = move entries
+}
+
+priv fn cache_sort_reset_keys<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(mut s: CacheKeyedSort<K, T>) {
+    s.scratch_working.clear()
+    for entry in s.sorted {
+        s.scratch_working.push(entry.key.clone())
+    }
+    let keys_owned: Vec<K> = std.mem.take(mut s.scratch_working)
+    s.sorted_keys.reset(move keys_owned)
+}
+
+priv fn cache_sort_is_full_clear<K: std.Eq + std.Hash, T>(
+    items: Map<K, T>,
+    previous: [CacheEntry<K, T>],
+) -> bool {
+    if previous.is_empty() {
+        return true
+    }
+    if previous.len() != items.len() {
+        return false
+    }
+    for entry in previous {
+        if !items.contains(entry.key) {
+            break false
+        }
+    } else { true }
+}
+
+priv fn cache_sort_bulk_load_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    source_changes: [CacheChange<K, T>],
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<CacheChange<K, T>>,
+) {
+    for change in source_changes {
+        if change is .Add { key, current, current_index } {
+            s.items.insert(key.clone(), current.clone())
+            insert_order_key(mut s.order, key.clone(), current_index)
+        }
+    }
+    cache_sort_rebuild_into_scratch(mut s, cmp)
+    std.mem.swap(mut s.sorted, mut s.scratch_entries)
+    s.scratch_entries.clear()
+    cache_sort_reset_keys(mut s)
+    let n: u64 = s.sorted.len()
+    for i in 0..n {
+        out.push(.Add {
+            key: s.sorted[i].key.clone(),
+            current: s.sorted[i].value.clone(),
+            current_index: .Some(i),
+        })
+    }
+}
+
+priv fn cache_sort_bulk_reset_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    source_changes: [CacheChange<K, T>],
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<CacheChange<K, T>>,
+) {
+    if !s.sorted.is_empty() {
+        let prev_entries: Vec<CacheEntry<K, T>> = s.sorted.clone()
+        out.push(.Clear { previous: move prev_entries })
+    }
+    apply_cache_changes(mut s.items, mut s.order, source_changes)
+    cache_sort_rebuild_into_scratch(mut s, cmp)
+    std.mem.swap(mut s.sorted, mut s.scratch_entries)
+    s.scratch_entries.clear()
+    cache_sort_reset_keys(mut s)
+    let n: u64 = s.sorted.len()
+    for i in 0..n {
+        out.push(.Add {
+            key: s.sorted[i].key.clone(),
+            current: s.sorted[i].value.clone(),
+            current_index: .Some(i),
+        })
+    }
+}
+
+/// Applies a keyed change batch incrementally into caller-provided out buffer (Trap 2).
+/// Reuses internal scratch buffers and KeyOrder.move_to so steady-state updates perform
+/// zero heap allocations once pre-warmed with reserve().
+pub fn CacheKeyedSort.apply_keyed_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<CacheChange<K, T>>,
+) -> bool {
+    let before: u64 = out.len()
+    let sc: [CacheChange<K, T>] = batch.changes.view_of()
+    if cache_sort_is_large_add_only(s, sc) {
+        cache_sort_bulk_load_keyed(mut s, sc, cmp, mut out)
+    } else if s.config.reset_threshold > 0 && sc.len() >= s.config.reset_threshold {
+        cache_sort_bulk_reset_keyed(mut s, sc, cmp, mut out)
+    } else {
+        for change in sc {
+            match change {
+                .Add { key, current, current_index } => {
+                    s.items.insert(key.clone(), current.clone())
+                    insert_order_key(mut s.order, key.clone(), current_index)
+                    if s.sorted_keys.index_of(key) is .Some(prev_idx) {
+                        if s.sorted.try_remove(prev_idx) is .Some(old_entry) {
+                            let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                            insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                            let _m: u64 = s.sorted_keys.move_to(prev_idx, next_idx)
+                            out.push(.Update {
+                                key: key.clone(),
+                                current: current.clone(),
+                                previous: move old_entry.value,
+                                current_index: .Some(next_idx),
+                                previous_index: .Some(prev_idx),
+                            })
+                        }
+                    } else {
+                        let idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                        insert_vec_at(mut s.sorted, idx, CacheEntry.new(key.clone(), current.clone()))
+                        let _sk: u64 = s.sorted_keys.insert(idx, key.clone())
+                        out.push(.Add {
+                            key: key.clone(),
+                            current: current.clone(),
+                            current_index: .Some(idx),
+                        })
+                    }
+                }
+                .Update { key, current, current_index, .. } => {
+                    let prev_idx_opt: Option<u64> = s.sorted_keys.index_of(key)
+                    s.items.insert(key.clone(), current.clone())
+                    if current_index is .Some(ci) {
+                        insert_order_key(mut s.order, key.clone(), .Some(ci))
+                    } else if !s.order.contains_key(key) {
+                        let _p: u64 = s.order.push(key.clone())
+                    }
+                    match prev_idx_opt {
+                        .Some(prev_idx) => {
+                            if s.sorted.try_remove(prev_idx) is .Some(old_entry) {
+                                let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                                insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                                if next_idx != prev_idx {
+                                    let _m: u64 = s.sorted_keys.move_to(prev_idx, next_idx)
+                                }
+                                out.push(.Update {
+                                    key: key.clone(),
+                                    current: current.clone(),
+                                    previous: move old_entry.value,
+                                    current_index: .Some(next_idx),
+                                    previous_index: .Some(prev_idx),
+                                })
+                            }
+                        }
+                        .None => {
+                            let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                            insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                            let _sk: u64 = s.sorted_keys.insert(next_idx, key.clone())
+                            out.push(.Add {
+                                key: key.clone(),
+                                current: current.clone(),
+                                current_index: .Some(next_idx),
+                            })
+                        }
+                    }
+                }
+                .Remove { key, .. } => {
+                    let _ri: Option<T> = s.items.remove(key)
+                    let _ro: Option<u64> = s.order.remove(key)
+                    if s.sorted_keys.remove(key) is .Some(idx) {
+                        if s.sorted.try_remove(idx) is .Some(removed) {
+                            out.push(.Remove {
+                                key: move removed.key,
+                                previous: move removed.value,
+                                previous_index: .Some(idx),
+                            })
+                        }
+                    }
+                }
+                .Refresh { key, current, current_index } => {
+                    let prev_idx_opt: Option<u64> = s.sorted_keys.index_of(key)
+                    s.items.insert(key.clone(), current.clone())
+                    if current_index is .Some(ci) {
+                        move_order_key(mut s.order, key, ci)
+                    }
+                    match prev_idx_opt {
+                        .Some(prev_idx) => {
+                            if s.sorted.try_remove(prev_idx) is .Some(_old_entry) {
+                                let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                                insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                                if next_idx != prev_idx {
+                                    let _m: u64 = s.sorted_keys.move_to(prev_idx, next_idx)
+                                }
+                                out.push(.Refresh {
+                                    key: key.clone(),
+                                    current: current.clone(),
+                                    current_index: .Some(prev_idx),
+                                })
+                                if prev_idx != next_idx {
+                                    out.push(.Move {
+                                        key: key.clone(),
+                                        current: current.clone(),
+                                        current_index: next_idx,
+                                        previous_index: prev_idx,
+                                    })
+                                }
+                            }
+                        }
+                        .None => {
+                            let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                            insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                            let _sk: u64 = s.sorted_keys.insert(next_idx, key.clone())
+                            out.push(.Add {
+                                key: key.clone(),
+                                current: current.clone(),
+                                current_index: .Some(next_idx),
+                            })
+                        }
+                    }
+                }
+                .Move { key, current, current_index, .. } => {
+                    let prev_idx_opt: Option<u64> = s.sorted_keys.index_of(key)
+                    s.items.insert(key.clone(), current.clone())
+                    move_order_key(mut s.order, key, current_index)
+                    match prev_idx_opt {
+                        .Some(prev_idx) => {
+                            if s.sorted.try_remove(prev_idx) is .Some(_old_entry) {
+                                let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                                insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                                if next_idx != prev_idx {
+                                    let _m: u64 = s.sorted_keys.move_to(prev_idx, next_idx)
+                                    out.push(.Move {
+                                        key: key.clone(),
+                                        current: current.clone(),
+                                        current_index: next_idx,
+                                        previous_index: prev_idx,
+                                    })
+                                }
+                            }
+                        }
+                        .None => {
+                            let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
+                            insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                            let _sk: u64 = s.sorted_keys.insert(next_idx, key.clone())
+                            out.push(.Add {
+                                key: key.clone(),
+                                current: current.clone(),
+                                current_index: .Some(next_idx),
+                            })
+                        }
+                    }
+                }
+                .Clear { previous } => {
+    let is_full: bool = cache_sort_is_full_clear(s.items, previous.view_of())
+    if is_full {
+        let has_sorted: bool = !s.sorted.is_empty()
+        if has_sorted {
+            let old_len: u64 = s.sorted.len()
+            let old_entries: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(old_len)
+            for i in 0..old_len {
+                old_entries.push(s.sorted[i].clone())
+            }
+            s.sorted.clear()
+            s.items.clear()
+            s.order.clear()
+            s.sorted_keys.clear()
+            out.push(.Clear { previous: move old_entries })
+        }
+    } else {
+                        for entry in previous {
+                            let _ri: Option<T> = s.items.remove(entry.key)
+                            let _ro: Option<u64> = s.order.remove(entry.key)
+                            if s.sorted_keys.remove(entry.key) is .Some(idx) {
+                                if s.sorted.try_remove(idx) is .Some(removed) {
+                                    out.push(.Remove {
+                                        key: move removed.key,
+                                        previous: move removed.value,
+                                        previous_index: .Some(idx),
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.len() > before {
+        s.version = next_sort_version(s.version, .Some(batch.version))
+        true
+    } else {
+        if batch.version > s.version {
+            s.version = batch.version
+        }
+        false
+    }
+}
+
+/// Applies a keyed batch incrementally, returning a keyed ChangeSet if anything changed.
+pub fn CacheKeyedSort.apply_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let out: Vec<CacheChange<K, T>> = []
+    if s.apply_keyed_into(batch, cmp, mut out) {
+        .Some(ChangeSet.new(move out, s.version))
+    } else {
+        .None
+    }
+}
+
+/// Applies a keyed batch ordered by a key selector closure.
+pub fn CacheKeyedSort.apply_keyed_by_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, SK: std.Ord>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> SK,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    s.apply_keyed(batch) { a, b =>
+        let ka: SK = key_fn(a)
+        let kb: SK = key_fn(b)
+        ka.cmp(kb)
+    }
+}
+
+/// Re-sorts all tracked cache entries under a new comparer into out, emitting keyed Move deltas.
+pub fn CacheKeyedSort.resort_keyed_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<CacheChange<K, T>>,
+) -> bool {
+    let before: u64 = out.len()
+    cache_sort_rebuild_into_scratch(mut s, cmp)
+    let n_prev: u64 = s.sorted.len()
+    let n_next: u64 = s.scratch_entries.len()
+    let identical: bool = if n_prev != n_next {
+        false
+    } else {
+        for i in 0..n_prev {
+            if s.sorted[i] != s.scratch_entries[i] {
+                break false
+            }
+        } else { true }
+    }
+    if identical {
+        s.scratch_entries.clear()
+        return false
+    }
+    if n_prev == 0 {
+        for i in 0..n_next {
+            out.push(.Add {
+                key: s.scratch_entries[i].key.clone(),
+                current: s.scratch_entries[i].value.clone(),
+                current_index: .Some(i),
+            })
+        }
+    } else if n_next == 0 {
+        let prev_entries: Vec<CacheEntry<K, T>> = s.sorted.clone()
+        out.push(.Clear { previous: move prev_entries })
+    } else {
+        let same_set: bool = if n_prev != n_next {
+            false
+        } else {
+            for entry in s.scratch_entries {
+                match s.sorted_keys.index_of(entry.key) {
+                    .Some(idx) => {
+                        if s.sorted[idx].value != entry.value {
+                            break false
+                        }
+                    }
+                    .None => {
+                        break false
+                    }
+                }
+            } else { true }
+        }
+        if !same_set {
+            let prev_entries: Vec<CacheEntry<K, T>> = s.sorted.clone()
+            out.push(.Clear { previous: move prev_entries })
+            for i in 0..n_next {
+                out.push(.Add {
+                    key: s.scratch_entries[i].key.clone(),
+                    current: s.scratch_entries[i].value.clone(),
+                    current_index: .Some(i),
+                })
+            }
+        } else {
+            s.scratch_work_entries.clear()
+            for entry in s.sorted {
+                s.scratch_work_entries.push(entry.clone())
+            }
+            for cur_idx in 0..n_next {
+                let target_key: view K = s.scratch_entries[cur_idx].key
+                if s.scratch_work_entries[cur_idx].key == target_key {
+                    continue
+                }
+                let prev_opt: Option<u64> = for j in (cur_idx + 1)..n_next {
+                    if s.scratch_work_entries[j].key == target_key {
+                        break .Some(j)
+                    }
+                } else { .None }
+                if prev_opt is .Some(prev_idx) {
+                    if s.scratch_work_entries.try_remove(prev_idx) is .Some(moved) {
+                        let key_copy: K = moved.key.clone()
+                        let val_copy: T = moved.value.clone()
+                        insert_vec_at(mut s.scratch_work_entries, cur_idx, move moved)
+                        out.push(.Move {
+                            key: move key_copy,
+                            current: move val_copy,
+                            current_index: cur_idx,
+                            previous_index: prev_idx,
+                        })
+                    }
+                }
+            }
+            s.scratch_work_entries.clear()
+        }
+    }
+    if out.len() == before {
+        s.scratch_entries.clear()
+        return false
+    }
+    std.mem.swap(mut s.sorted, mut s.scratch_entries)
+    s.scratch_entries.clear()
+    cache_sort_reset_keys(mut s)
+    s.version = next_sort_version(s.version, .None)
+    true
+}
+
+/// Re-sorts all tracked cache entries under a new comparer, returning a keyed ChangeSet if changed.
+pub fn CacheKeyedSort.resort_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let out: Vec<CacheChange<K, T>> = []
+    if s.resort_keyed_into(cmp, mut out) {
+        .Some(ChangeSet.new(move out, s.version))
+    } else {
+        .None
+    }
+}
+
+/// Applies a keyed cache batch and projects sorted deltas into ListChange<T> (cache sort_by).
+pub fn CacheKeyedSort.apply_to_list<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let keyed_out: Vec<CacheChange<K, T>> = []
+    if !s.apply_keyed_into(batch, cmp, mut keyed_out) {
+        return .None
+    }
+    let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(keyed_out.len())
+    for change in move keyed_out {
+        match change {
+            .Add { current, current_index, .. } => {
+                out.push(.Add { index: current_index ?? 0, item: move current })
+            }
+            .Update { current, previous, current_index, previous_index, .. } => {
+                let pi: u64 = previous_index ?? 0
+                let ci: u64 = current_index ?? pi
+                if pi == ci {
+                    out.push(.Replace { index: ci, old: move previous, new: move current })
+                } else {
+                    out.push(.Remove { index: pi, old: move previous })
+                    out.push(.Add { index: ci, item: move current })
+                }
+            }
+            .Remove { previous, previous_index, .. } => {
+                out.push(.Remove { index: previous_index ?? 0, old: move previous })
+            }
+            .Refresh { current, current_index, .. } => {
+                out.push(.Refresh { index: current_index ?? 0, item: move current })
+            }
+            .Move { current, current_index, previous_index, .. } => {
+                out.push(.Move { from: previous_index, to: current_index, item: move current })
+            }
+            .Clear { previous } => {
+                let old_vals: Vec<T> = Vec.with_capacity<T>(previous.len())
+                for entry in move previous {
+                    old_vals.push(move entry.value)
+                }
+                out.push(.Clear { old: move old_vals })
+            }
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new(move out, s.version))
+    }
+}
+
+/// Re-sorts a cache under a new comparer and emits minimal ListChange<T> moves.
+pub fn CacheKeyedSort.resort_to_list<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    cmp: (T, T) -> Ordering,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let keyed_out: Vec<CacheChange<K, T>> = []
+    if !s.resort_keyed_into(cmp, mut keyed_out) {
+        return .None
+    }
+    let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(keyed_out.len())
+    for change in move keyed_out {
+        match change {
+            .Add { current, current_index, .. } => {
+                out.push(.Add { index: current_index ?? 0, item: move current })
+            }
+            .Move { current, current_index, previous_index, .. } => {
+                out.push(.Move { from: previous_index, to: current_index, item: move current })
+            }
+            .Clear { previous } => {
+                let old_vals: Vec<T> = Vec.with_capacity<T>(previous.len())
+                for entry in move previous {
+                    old_vals.push(move entry.value)
+                }
+                out.push(.Clear { old: move old_vals })
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new(move out, s.version))
+    }
+}
+
+// ============================================================================
+// Layer B: Thin generic ChangePipe wrappers + *_fn shorthands
+// ============================================================================
+
+/// Generic ChangePipe sorting a list change stream using a Comparer functor.
+pub struct ListSortPipe<P, T, C> {
+    priv upstream: P
+    priv comparer: C
+    priv state: ListSort<T>
+}
+
+pub fn ListSortPipe.new<P: ChangePipe<ListChange<T>> + ?Discard, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparer: C,
+) -> ListSortPipe<P, T, C> {
+    ListSortPipe {
+        upstream: move upstream,
+        comparer: move comparer,
+        state: ListSort.new<T>(),
+    }
+}
+
+pub fn sort_list_by<P: ChangePipe<ListChange<T>> + ?Discard, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparer: C,
+) -> ListSortPipe<P, T, C> {
+    ListSortPipe.new(move upstream, move comparer)
+}
+
+pub fn sort_list_fn<P: ChangePipe<ListChange<T>> + ?Discard, T>(
+    move upstream: P,
+    func: fn(T, T) -> Ordering,
+) -> ListSortPipe<P, T, FnComparer<T>> {
+    ListSortPipe.new(move upstream, FnComparer.new(func))
+}
+
+pub fn ListSortPipe.into_upstream<P: ?Discard, T, C>(move s: ListSortPipe<P, T, C>) -> P {
+    let ListSortPipe { upstream, comparer: _c, state: _st } = s
+    move upstream
+}
+
+pub fn ListSortPipe.has_pending<P: ChangePipe<ListChange<T>> + ?Discard, T, C>(
+    s: ListSortPipe<P, T, C>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListSortPipe.set_comparer<P: ?Discard, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: ListSortPipe<P, T, C>,
+    move comparer: C,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.comparer = move comparer
+    let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+    let res: Option<ChangeSet<ListChange<T>>> = st.resort { a, b => Comparer.cmp_items(s.comparer, a, b) }
+    s.state = move st
+    move res
+}
+
+pub fn ListSortPipe.poll<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: ListSortPipe<P, T, C>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+    for batch in move batches {
+        if st.apply(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn ListSortPipe.items<P: ?Discard, T, C>(s: ListSortPipe<P, T, C>) -> [T] from { s } {
+    s.state.items()
+}
+
+impl<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>> ChangePipe<ListChange<T>> for ListSortPipe<P, T, C> {
+    fn has_pending(s: ListSortPipe<P, T, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: ListSortPipe<P, T, C>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe sorting a list change stream by a KeySelector functor.
+pub struct ListSortByKeyPipe<P, T, K, S> {
+    priv upstream: P
+    priv selector: S
+    priv state: ListSort<T>
+    priv _tag: u8
+}
+
+pub fn ListSortByKeyPipe.new<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.Ord, S: KeySelector<T, K>>(
+    move upstream: P,
+    move selector: S,
+) -> ListSortByKeyPipe<P, T, K, S> {
+    ListSortByKeyPipe {
+        upstream: move upstream,
+        selector: move selector,
+        state: ListSort.new<T>(),
+        _tag: 0,
+    }
+}
+
+pub fn sort_list_by_key_fn<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.Ord>(
+    move upstream: P,
+    func: fn(T) -> K,
+) -> ListSortByKeyPipe<P, T, K, FnKeySelector<T, K>> {
+    ListSortByKeyPipe.new<P, T, K, FnKeySelector<T, K>>(move upstream, FnKeySelector.new(func))
+}
+
+pub fn ListSortByKeyPipe.into_upstream<P: ?Discard, T, K, S>(move s: ListSortByKeyPipe<P, T, K, S>) -> P {
+    let ListSortByKeyPipe { upstream, selector: _sel, state: _st, _tag: _t } = s
+    move upstream
+}
+
+pub fn ListSortByKeyPipe.has_pending<P: ChangePipe<ListChange<T>> + ?Discard, T, K, S>(
+    s: ListSortByKeyPipe<P, T, K, S>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListSortByKeyPipe.poll<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable, K: std.Clone + std.Ord + std.Storable, S: KeySelector<T, K>>(
+    mut s: ListSortByKeyPipe<P, T, K, S>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+    for batch in move batches {
+        if st.apply_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+impl<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable, K: std.Clone + std.Ord + std.Storable, S: KeySelector<T, K>> ChangePipe<ListChange<T>> for ListSortByKeyPipe<P, T, K, S> {
+    fn has_pending(s: ListSortByKeyPipe<P, T, K, S>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: ListSortByKeyPipe<P, T, K, S>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe sorting a keyed cache change stream using a Comparer functor.
+pub struct CacheKeyedSortPipe<P, K, T, C> {
+    priv upstream: P
+    priv comparer: C
+    priv state: CacheKeyedSort<K, T>
+}
+
+pub fn CacheKeyedSortPipe.new<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparer: C,
+) -> CacheKeyedSortPipe<P, K, T, C> {
+    CacheKeyedSortPipe {
+        upstream: move upstream,
+        comparer: move comparer,
+        state: CacheKeyedSort.new<K, T>(),
+    }
+}
+
+pub fn CacheKeyedSortPipe.with_options<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparer: C,
+    config: SortOptions,
+) -> CacheKeyedSortPipe<P, K, T, C> {
+    CacheKeyedSortPipe {
+        upstream: move upstream,
+        comparer: move comparer,
+        state: CacheKeyedSort.with_options<K, T>(config),
+    }
+}
+
+pub fn sort_keyed_by<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparer: C,
+) -> CacheKeyedSortPipe<P, K, T, C> {
+    CacheKeyedSortPipe.new(move upstream, move comparer)
+}
+
+pub fn sort_keyed_by_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(
+    move upstream: P,
+    func: fn(T, T) -> Ordering,
+) -> CacheKeyedSortPipe<P, K, T, FnComparer<T>> {
+    CacheKeyedSortPipe.new(move upstream, FnComparer.new(func))
+}
+
+pub fn CacheKeyedSortPipe.into_upstream<P: ?Discard, K, T, C>(move s: CacheKeyedSortPipe<P, K, T, C>) -> P {
+    let CacheKeyedSortPipe { upstream, comparer: _c, state: _st } = s
+    move upstream
+}
+
+pub fn CacheKeyedSortPipe.has_pending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, C>(
+    s: CacheKeyedSortPipe<P, K, T, C>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheKeyedSortPipe.set_comparer<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: CacheKeyedSortPipe<P, K, T, C>,
+    move comparer: C,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    s.comparer = move comparer
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    let res: Option<ChangeSet<CacheChange<K, T>>> = st.resort_keyed { a, b => Comparer.cmp_items(s.comparer, a, b) }
+    s.state = move st
+    move res
+}
+
+pub fn CacheKeyedSortPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, C: Comparer<T>>(
+    mut s: CacheKeyedSortPipe<P, K, T, C>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    for batch in move batches {
+        if st.apply_keyed(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+pub fn CacheKeyedSortPipe.entries<P: ?Discard, K, T, C>(s: CacheKeyedSortPipe<P, K, T, C>) -> [CacheEntry<K, T>] from { s } {
+    s.state.entries()
+}
+
+impl<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, C: Comparer<T>> ChangePipe<CacheChange<K, T>> for CacheKeyedSortPipe<P, K, T, C> {
+    fn has_pending(s: CacheKeyedSortPipe<P, K, T, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: CacheKeyedSortPipe<P, K, T, C>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe sorting a keyed cache change stream by a KeySelector functor.
+pub struct CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
+    priv upstream: P
+    priv selector: S
+    priv state: CacheKeyedSort<K, T>
+    priv _tag: u8
+}
+
+pub fn CacheKeyedSortByKeyPipe.new<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
+    CacheKeyedSortByKeyPipe {
+        upstream: move upstream,
+        selector: move selector,
+        state: CacheKeyedSort.new<K, T>(),
+        _tag: 0,
+    }
+}
+
+pub fn sort_keyed_by_key_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord>(
+    move upstream: P,
+    func: fn(T) -> SK,
+) -> CacheKeyedSortByKeyPipe<P, K, T, SK, FnKeySelector<T, SK>> {
+    CacheKeyedSortByKeyPipe.new<P, K, T, SK, FnKeySelector<T, SK>>(move upstream, FnKeySelector.new(func))
+}
+
+pub fn CacheKeyedSortByKeyPipe.into_upstream<P: ?Discard, K, T, SK, S>(move s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>) -> P {
+    let CacheKeyedSortByKeyPipe { upstream, selector: _sel, state: _st, _tag: _t } = s
+    move upstream
+}
+
+pub fn CacheKeyedSortByKeyPipe.has_pending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK, S>(
+    s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheKeyedSortByKeyPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, SK: std.Clone + std.Ord + std.Storable, S: KeySelector<T, SK>>(
+    mut s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    for batch in move batches {
+        if st.apply_keyed_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+impl<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, SK: std.Clone + std.Ord + std.Storable, S: KeySelector<T, SK>> ChangePipe<CacheChange<K, T>> for CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
+    fn has_pending(s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe sorting a keyed cache stream and projecting to ListChange<T>.
+pub struct CacheSortToListPipe<P, K, T, C> {
+    priv upstream: P
+    priv comparer: C
+    priv state: CacheKeyedSort<K, T>
+}
+
+pub fn CacheSortToListPipe.new<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparer: C,
+) -> CacheSortToListPipe<P, K, T, C> {
+    CacheSortToListPipe {
+        upstream: move upstream,
+        comparer: move comparer,
+        state: CacheKeyedSort.new<K, T>(),
+    }
+}
+
+pub fn sort_cache_to_list_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T>(
+    move upstream: P,
+    func: fn(T, T) -> Ordering,
+) -> CacheSortToListPipe<P, K, T, FnComparer<T>> {
+    CacheSortToListPipe.new(move upstream, FnComparer.new(func))
+}
+
+pub fn CacheSortToListPipe.into_upstream<P: ?Discard, K, T, C>(move s: CacheSortToListPipe<P, K, T, C>) -> P {
+    let CacheSortToListPipe { upstream, comparer: _c, state: _st } = s
+    move upstream
+}
+
+pub fn CacheSortToListPipe.has_pending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, C>(
+    s: CacheSortToListPipe<P, K, T, C>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheSortToListPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, C: Comparer<T>>(
+    mut s: CacheSortToListPipe<P, K, T, C>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    for batch in move batches {
+        if st.apply_to_list(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+impl<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, C: Comparer<T>> ChangePipe<ListChange<T>> for CacheSortToListPipe<P, K, T, C> {
+    fn has_pending(s: CacheSortToListPipe<P, K, T, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: CacheSortToListPipe<P, K, T, C>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}

@@ -1,0 +1,2655 @@
+namespace breactive
+
+// ============================================================================
+// Private helpers (prefixed op_tx_)
+// ============================================================================
+
+priv fn op_tx_insert_key<K: std.Clone + std.Eq + std.Hash>(
+    mut order: KeyOrder<K>,
+    move key: K,
+    index: Option<u64>,
+) {
+    let target: u64 = index ?? order.len()
+    let _p: u64 = order.insert(target, move key)
+}
+
+priv fn op_tx_move_key<K: std.Clone + std.Eq + std.Hash>(
+    mut order: KeyOrder<K>,
+    key: K,
+    target_index: u64,
+) {
+    if order.index_of(key) is .Some(from) {
+        let _p: u64 = order.move_to(from, target_index)
+    } else {
+        let _p: u64 = order.insert(target_index, key.clone())
+    }
+}
+
+priv fn op_tx_next_version(current: u64, source_version: Option<u64>, has_changes: bool) -> u64 {
+    match source_version {
+        .Some(sv) => {
+            if sv > current {
+                sv
+            } else if has_changes {
+                std.u64.saturating_add(current, 1)
+            } else {
+                current
+            }
+        }
+        .None => {
+            if has_changes {
+                std.u64.saturating_add(current, 1)
+            } else {
+                current
+            }
+        }
+    }
+}
+
+priv fn op_tx_visible_cache_index<K: std.Clone + std.Eq + std.Hash, U>(
+    order: KeyOrder<K>,
+    projected: Map<K, U>,
+    key: K,
+) -> Option<u64> {
+    if !projected.contains(key) {
+        return .None
+    }
+    let vis: u64 = 0
+    let n: u64 = order.len()
+    for i in 0..n {
+        if order.get_view(i) is .Some(kv) {
+            if kv == key {
+                return .Some(vis)
+            }
+            if projected.contains(kv) {
+                vis += 1
+            }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Typed TransformError (zero TransformPanic / Box<dyn Any>)
+// ============================================================================
+
+/// Error emitted by fallible transform_safe / try_transform operators.
+@derive(Copy, Eq, Show)
+pub struct TransformError<K, T, E> {
+    pub error: E
+    pub key: K
+    pub value: T
+}
+
+pub fn TransformError.new<K, T, E>(move error: E, move key: K, move value: T) -> TransformError<K, T, E> {
+    TransformError { error, key, value }
+}
+
+/// Error emitted by fallible list transform operators.
+@derive(Copy, Eq, Show)
+pub struct ListTransformError<T, E> {
+    pub error: E
+    pub index: u64
+    pub value: T
+}
+
+pub fn ListTransformError.new<T, E>(move error: E, index: u64, move value: T) -> ListTransformError<T, E> {
+    ListTransformError { error, index, value }
+}
+
+// ============================================================================
+// ListTransform & ListTransformSafe (Layer A)
+// ============================================================================
+
+/// Incremental list transform mapping each source item to one projected item.
+pub struct ListTransform<U> {
+    priv destinations: Vec<U>
+    priv version: u64
+    priv transform_on_refresh: bool
+    priv scratch: Vec<ListChange<U>>
+}
+
+pub fn ListTransform.new<U>() -> ListTransform<U> {
+    ListTransform { destinations: [], version: 0, transform_on_refresh: false, scratch: [] }
+}
+
+pub fn ListTransform.with_refresh<U>(transform_on_refresh: bool) -> ListTransform<U> {
+    ListTransform { destinations: [], version: 0, transform_on_refresh, scratch: [] }
+}
+
+pub fn ListTransform.destinations<U: std.Clone>(st: ListTransform<U>) -> Vec<U> {
+    st.destinations.clone()
+}
+
+pub fn ListTransform.apply_with_context<T, U: std.Clone + std.Storable>(
+    mut st: ListTransform<U>,
+    batch: ChangeSet<ListChange<T>>,
+    tx: (T, Option<U>, u64) -> U,
+) -> Option<ChangeSet<ListChange<U>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let n: u64 = st.destinations.len()
+                let idx: u64 = if index < n { index } else { n }
+                let dest: U = tx(item, .None, idx)
+                let _ok: bool = try {
+                    st.destinations.insert(idx, dest.clone())?
+                    true
+                } catch { NotFound { .. } => false }
+                st.scratch.push(.Add { index: idx, item: move dest })
+            }
+            .AddRange { index, items } => {
+                if !items.is_empty() {
+                    let n: u64 = st.destinations.len()
+                    let idx: u64 = if index < n { index } else { n }
+                    let dests: Vec<U> = Vec.with_capacity<U>(items.len())
+                    let off: u64 = 0
+                    for item in items {
+                        let dest: U = tx(item, .None, idx + off)
+                        let _ok: bool = try {
+                            st.destinations.insert(idx + off, dest.clone())?
+                            true
+                        } catch { NotFound { .. } => false }
+                        dests.push(move dest)
+                        off += 1
+                    }
+                    st.scratch.push(.AddRange { index: idx, items: move dests })
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index >= st.destinations.len() {
+                    let idx: u64 = st.destinations.len()
+                    let dest: U = tx(new, .None, idx)
+                    st.destinations.push(dest.clone())
+                    st.scratch.push(.Add { index: idx, item: move dest })
+                } else {
+                    let prev: U = st.destinations[index].clone()
+                    let dest: U = tx(new, .Some(prev.clone()), index)
+                    st.destinations[index] = dest.clone()
+                    st.scratch.push(.Replace { index, old: move prev, new: move dest })
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.destinations.len() {
+                    if st.transform_on_refresh {
+                        let prev: U = st.destinations[index].clone()
+                        let dest: U = tx(item, .Some(prev.clone()), index)
+                        st.destinations[index] = dest.clone()
+                        st.scratch.push(.Replace { index, old: move prev, new: move dest })
+                    } else {
+                        st.scratch.push(.Refresh { index, item: st.destinations[index].clone() })
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.destinations.len()
+                if from < n && to < n && from != to {
+                    if st.destinations.try_remove(from) is .Some(dest) {
+                        let dst: u64 = if to < st.destinations.len() { to } else { st.destinations.len() }
+                        let copy_d: U = dest.clone()
+                        let _ok: bool = try {
+                            st.destinations.insert(dst, move dest)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        st.scratch.push(.Move { from, to: dst, item: move copy_d })
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.destinations.len() {
+                    if st.destinations.try_remove(index) is .Some(old) {
+                        st.scratch.push(.Remove { index, old: move old })
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.destinations.len()
+                if index < n && !old.is_empty() {
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    let removed: Vec<U> = []
+                    for i in index..end_idx {
+                        removed.push(st.destinations[i].clone())
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.destinations.swap(index + i, end_idx + i)
+                    }
+                    st.destinations.truncate(n - rem_len)
+                    if !removed.is_empty() {
+                        st.scratch.push(.RemoveRange { index, old: move removed })
+                    }
+                }
+            }
+            .Clear { .. } => {
+                if !st.destinations.is_empty() {
+                    let old: Vec<U> = std.mem.take(mut st.destinations)
+                    st.scratch.push(.Clear { old: move old })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !st.scratch.is_empty())
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<U>> = Vec.with_capacity<ListChange<U>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+pub fn ListTransform.apply<T, U: std.Clone + std.Storable>(
+    mut st: ListTransform<U>,
+    batch: ChangeSet<ListChange<T>>,
+    tx: T -> U,
+) -> Option<ChangeSet<ListChange<U>>> from {} {
+    st.apply_with_context(batch) { item, _prev, _idx => tx(item) }
+}
+
+/// Fallible incremental list transform skipping failed items and reporting typed errors.
+pub struct ListTransformSafe<U> {
+    priv entries: Vec<Option<U>>
+    priv version: u64
+    priv transform_on_refresh: bool
+}
+
+pub fn ListTransformSafe.new<U>(transform_on_refresh: bool) -> ListTransformSafe<U> {
+    ListTransformSafe { entries: [], version: 0, transform_on_refresh }
+}
+
+priv fn op_tx_list_safe_vis<U>(entries: [Option<U>], index: u64) -> u64 {
+    let limit: u64 = if index < entries.len() { index } else { entries.len() }
+    let count: u64 = 0
+    for i in 0..limit {
+        if entries[i] is .Some(_) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E>(
+    mut st: ListTransformSafe<U>,
+    batch: ChangeSet<ListChange<T>>,
+    tx: T -> Result<U, E>,
+    on_error: (move ListTransformError<T, E>) -> (),
+) -> Option<ChangeSet<ListChange<U>>> from {} {
+    let out: Vec<ListChange<U>> = []
+    let errs: Vec<ListTransformError<T, E>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let n: u64 = st.entries.len()
+                let idx: u64 = if index < n { index } else { n }
+                let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), idx)
+                match tx(item) {
+                    .Ok(u) => {
+                        let _ok: bool = try {
+                            st.entries.insert(idx, .Some(u.clone()))?
+                            true
+                        } catch { NotFound { .. } => false }
+                        out.push(.Add { index: vis, item: move u })
+                    }
+                    .Err(err) => {
+                        let _ok: bool = try {
+                            st.entries.insert(idx, .None)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        errs.push(ListTransformError.new(move err, idx, item.clone()))
+                    }
+                }
+            }
+            .AddRange { index, items } => {
+                let n: u64 = st.entries.len()
+                let idx: u64 = if index < n { index } else { n }
+                let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), idx)
+                let kept: Vec<U> = []
+                let off: u64 = 0
+                for item in items {
+                    match tx(item) {
+                        .Ok(u) => {
+                            let _ok: bool = try {
+                                st.entries.insert(idx + off, .Some(u.clone()))?
+                                true
+                            } catch { NotFound { .. } => false }
+                            kept.push(move u)
+                        }
+                        .Err(err) => {
+                            let _ok: bool = try {
+                                st.entries.insert(idx + off, .None)?
+                                true
+                            } catch { NotFound { .. } => false }
+                            errs.push(ListTransformError.new(move err, idx + off, item.clone()))
+                        }
+                    }
+                    off += 1
+                }
+                if !kept.is_empty() {
+                    out.push(.AddRange { index: vis, items: move kept })
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < st.entries.len() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    match tx(new) {
+                        .Ok(u) => {
+                            let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], .Some(u.clone()))
+                            match move prev_opt {
+                                .Some(old_u) => out.push(.Replace { index: vis, old: move old_u, new: move u })
+                                .None => out.push(.Add { index: vis, item: move u })
+                            }
+                        }
+                        .Err(err) => {
+                            errs.push(ListTransformError.new(move err, index, new.clone()))
+                        }
+                    }
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.entries.len() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    if st.transform_on_refresh {
+                        match tx(item) {
+                            .Ok(u) => {
+                                let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], .Some(u.clone()))
+                                match move prev_opt {
+                                    .Some(old_u) => out.push(.Replace { index: vis, old: move old_u, new: move u })
+                                    .None => out.push(.Add { index: vis, item: move u })
+                                }
+                            }
+                            .Err(err) => {
+                                errs.push(ListTransformError.new(move err, index, item.clone()))
+                            }
+                        }
+                    } else if st.entries[index] is .Some(existing) {
+                        out.push(.Refresh { index: vis, item: clone_detached(existing) })
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.entries.len()
+                if from < n && to < n && from != to {
+                    let prev_vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), from)
+                    if st.entries.try_remove(from) is .Some(entry_raw) {
+                        let entry: Option<U> = clone_detached(entry_raw)
+                        let dst: u64 = if to < st.entries.len() { to } else { st.entries.len() }
+                        let copy_e: Option<U> = entry.clone()
+                        let _ok: bool = try {
+                            st.entries.insert(dst, move entry)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        let cur_vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), dst)
+                        if copy_e is .Some(u) {
+                            if prev_vis != cur_vis {
+                                out.push(.Move { from: prev_vis, to: cur_vis, item: move u })
+                            }
+                        }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.entries.len() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    if st.entries.try_remove(index) is .Some(opt) {
+                        if opt is .Some(old_u) {
+                            out.push(.Remove { index: vis, old: clone_detached(old_u) })
+                        }
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.entries.len()
+                if index < n && !old.is_empty() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    let removed: Vec<U> = []
+                    for i in index..end_idx {
+                        if st.entries[i] is .Some(u) {
+                            removed.push(clone_detached(u))
+                        }
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.entries.swap(index + i, end_idx + i)
+                    }
+                    st.entries.truncate(n - rem_len)
+                    if !removed.is_empty() {
+                        out.push(.RemoveRange { index: vis, old: move removed })
+                    }
+                }
+            }
+            .Clear { .. } => {
+                let removed: Vec<U> = []
+                for opt in st.entries {
+                    if opt is .Some(u) {
+                        removed.push(clone_detached(u))
+                    }
+                }
+                st.entries.clear()
+                if !removed.is_empty() {
+                    out.push(.Clear { old: move removed })
+                }
+            }
+        }
+    }
+    for err_val in move errs {
+        on_error(move err_val)
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+// ============================================================================
+// ListTransformMany (one-to-many incremental flattening matching upstream)
+// ============================================================================
+
+/// Incremental one-to-many list flattening preserving parent order and child offsets.
+pub struct ListTransformMany<U> {
+    priv child_groups: Vec<Vec<U>>
+    priv version: u64
+}
+
+pub fn ListTransformMany.new<U>() -> ListTransformMany<U> {
+    ListTransformMany { child_groups: [], version: 0 }
+}
+
+priv fn op_tx_list_many_offset<U>(groups: [Vec<U>], parent_index: u64) -> u64 {
+    let limit: u64 = if parent_index < groups.len() { parent_index } else { groups.len() }
+    let sum: u64 = 0
+    for i in 0..limit {
+        sum += groups[i].len()
+    }
+    sum
+}
+
+pub fn ListTransformMany.apply<T, U: std.Clone + std.Eq + std.Storable>(
+    mut st: ListTransformMany<U>,
+    batch: ChangeSet<ListChange<T>>,
+    tx: T -> Vec<U>,
+) -> Option<ChangeSet<ListChange<U>>> from {} {
+    let out: Vec<ListChange<U>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let n: u64 = st.child_groups.len()
+                let idx: u64 = if index < n { index } else { n }
+                let off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), idx)
+                let children: Vec<U> = clone_detached(tx(item))
+                let c_copy: Vec<U> = children.clone()
+                let _ok: bool = try {
+                    st.child_groups.insert(idx, move children)?
+                    true
+                } catch { NotFound { .. } => false }
+                if !c_copy.is_empty() {
+                    push_list_add_range(mut out, off, move c_copy)
+                }
+            }
+            .AddRange { index, items } => {
+                let n: u64 = st.child_groups.len()
+                let idx: u64 = if index < n { index } else { n }
+                let off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), idx)
+                let flat: Vec<U> = []
+                let p_off: u64 = 0
+                for item in items {
+                    let children: Vec<U> = clone_detached(tx(item))
+                    for c in children {
+                        flat.push(c.clone())
+                    }
+                    let _ok: bool = try {
+                        st.child_groups.insert(idx + p_off, move children)?
+                        true
+                    } catch { NotFound { .. } => false }
+                    p_off += 1
+                }
+                if !flat.is_empty() {
+                    push_list_add_range(mut out, off, move flat)
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < st.child_groups.len() {
+                    let off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), index)
+                    let next_children: Vec<U> = clone_detached(tx(new))
+                    let prev_children: Vec<U> = clone_detached(std.mem.replace(mut st.child_groups[index], next_children.clone()))
+                    let prev_len: u64 = prev_children.len()
+                    let next_len: u64 = next_children.len()
+                    let common: u64 = if prev_len < next_len { prev_len } else { next_len }
+                    for i in 0..common {
+                        if prev_children[i] != next_children[i] {
+                            out.push(.Replace {
+                                index: off + i,
+                                old: prev_children[i].clone(),
+                                new: next_children[i].clone(),
+                            })
+                        }
+                    }
+                    if next_len > common {
+                        let extra: Vec<U> = []
+                        for i in common..next_len {
+                            extra.push(next_children[i].clone())
+                        }
+                        if extra.len() == 1 {
+                            push_list_add(mut out, off + common, extra[0].clone())
+                        } else {
+                            push_list_add_range(mut out, off + common, move extra)
+                        }
+                    } else if prev_len > common {
+                        let removed: Vec<U> = []
+                        for i in common..prev_len {
+                            removed.push(prev_children[i].clone())
+                        }
+                        if removed.len() == 1 {
+                            push_list_remove(mut out, off + common, removed[0].clone())
+                        } else {
+                            push_list_remove_range(mut out, off + common, move removed)
+                        }
+                    }
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.child_groups.len() {
+                    let off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), index)
+                    let next_children: Vec<U> = clone_detached(tx(item))
+                    let prev_children: Vec<U> = clone_detached(std.mem.replace(mut st.child_groups[index], next_children.clone()))
+                    let prev_len: u64 = prev_children.len()
+                    let next_len: u64 = next_children.len()
+                    let common: u64 = if prev_len < next_len { prev_len } else { next_len }
+                    for i in 0..common {
+                        if prev_children[i] != next_children[i] {
+                            out.push(.Replace {
+                                index: off + i,
+                                old: prev_children[i].clone(),
+                                new: next_children[i].clone(),
+                            })
+                        } else {
+                            out.push(.Refresh { index: off + i, item: next_children[i].clone() })
+                        }
+                    }
+                    if next_len > common {
+                        let extra: Vec<U> = []
+                        for i in common..next_len {
+                            extra.push(next_children[i].clone())
+                        }
+                        push_list_add_range(mut out, off + common, move extra)
+                    } else if prev_len > common {
+                        let removed: Vec<U> = []
+                        for i in common..prev_len {
+                            removed.push(prev_children[i].clone())
+                        }
+                        push_list_remove_range(mut out, off + common, move removed)
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.child_groups.len()
+                if from < n && to < n && from != to {
+                    let from_off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), from)
+                    if st.child_groups.try_remove(from) is .Some(moved) {
+                        let dst: u64 = if to < st.child_groups.len() { to } else { st.child_groups.len() }
+                        let to_off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), dst)
+                        let rem_copy: Vec<U> = clone_detached(moved)
+                        let add_copy: Vec<U> = clone_detached(moved)
+                        let _ok: bool = try {
+                            st.child_groups.insert(dst, move moved)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        if !rem_copy.is_empty() {
+                            if rem_copy.len() == 1 {
+                                out.push(.Remove { index: from_off, old: rem_copy[0].clone() })
+                                out.push(.Add { index: to_off, item: add_copy[0].clone() })
+                            } else {
+                                out.push(.RemoveRange { index: from_off, old: move rem_copy })
+                                out.push(.AddRange { index: to_off, items: move add_copy })
+                            }
+                        }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.child_groups.len() {
+                    let off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), index)
+                    if st.child_groups.try_remove(index) is .Some(removed_raw) {
+                        let removed: Vec<U> = clone_detached(removed_raw)
+                        if removed.len() == 1 {
+                            push_list_remove(mut out, off, removed[0].clone())
+                        } else if !removed.is_empty() {
+                            push_list_remove_range(mut out, off, move removed)
+                        }
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.child_groups.len()
+                if index < n && !old.is_empty() {
+                    let off: u64 = op_tx_list_many_offset(st.child_groups.view_of(), index)
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    let removed: Vec<U> = []
+                    for i in index..end_idx {
+                        for c in st.child_groups[i] {
+                            removed.push(clone_detached(c))
+                        }
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.child_groups.swap(index + i, end_idx + i)
+                    }
+                    st.child_groups.truncate(n - rem_len)
+                    if !removed.is_empty() {
+                        push_list_remove_range(mut out, off, move removed)
+                    }
+                }
+            }
+            .Clear { .. } => {
+                let removed: Vec<U> = []
+                for g in st.child_groups {
+                    for c in g {
+                        removed.push(clone_detached(c))
+                    }
+                }
+                st.child_groups.clear()
+                if !removed.is_empty() {
+                    out.push(.Clear { old: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+// ============================================================================
+// CacheTransform, CacheTransformInline & CacheTransformSafe (Layer A)
+// ============================================================================
+
+/// Incremental keyed cache transform keeping one projection per key.
+pub struct CacheTransform<K, T, U> {
+    priv source_items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv projected: Map<K, U>
+    priv version: u64
+    priv transform_on_refresh: bool
+    priv scratch: Vec<CacheChange<K, U>>
+}
+
+pub fn CacheTransform.new<K, T, U>() -> CacheTransform<K, T, U> {
+    CacheTransform {
+        source_items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        projected: Map.new<K, U>(),
+        version: 0,
+        transform_on_refresh: false,
+        scratch: [],
+    }
+}
+
+pub fn CacheTransform.with_refresh<K, T, U>(transform_on_refresh: bool) -> CacheTransform<K, T, U> {
+    CacheTransform {
+        source_items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        projected: Map.new<K, U>(),
+        version: 0,
+        transform_on_refresh,
+        scratch: [],
+    }
+}
+
+pub fn CacheTransform.apply_with_previous<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable>(
+    mut st: CacheTransform<K, T, U>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    tx: (T, Option<T>, K) -> U,
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let proj: U = tx(current, .None, key)
+                st.source_items.insert(key.clone(), current.clone())
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                st.projected.insert(key.clone(), proj.clone())
+                st.scratch.push(.Add { key: key.clone(), current: move proj, current_index })
+            }
+            .Update { key, current, previous, current_index, previous_index } => {
+                let prev_src_opt: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                let prev_for_tx: Option<T> = match move prev_src_opt {
+                    .Some(p) => .Some(move p)
+                    .None => .Some(previous.clone())
+                }
+                let proj: U = tx(current, prev_for_tx, key)
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                if st.projected.replace(key.clone(), proj.clone()) is .Some(prev_proj) {
+                    st.scratch.push(.Update {
+                        key: key.clone(),
+                        current: move proj,
+                        previous: move prev_proj,
+                        current_index,
+                        previous_index,
+                    })
+                } else {
+                    st.scratch.push(.Add { key: key.clone(), current: move proj, current_index })
+                }
+            }
+            .Remove { key, previous_index, .. } => {
+                let _rm_s: Option<T> = st.source_items.remove(key)
+                let _rm_o: Option<u64> = st.order.remove(key)
+                if st.projected.remove(key) is .Some(prev_proj) {
+                    st.scratch.push(.Remove { key: key.clone(), previous: move prev_proj, previous_index })
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                let prev_src_opt: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                if current_index is .Some(idx) {
+                    op_tx_move_key(mut st.order, key, idx)
+                }
+                if st.transform_on_refresh {
+                    let proj: U = tx(current, prev_src_opt, key)
+                    if st.projected.replace(key.clone(), proj.clone()) is .Some(prev_proj) {
+                        st.scratch.push(.Update {
+                            key: key.clone(),
+                            current: move proj,
+                            previous: move prev_proj,
+                            current_index,
+                            previous_index: current_index,
+                        })
+                    } else {
+                        st.scratch.push(.Add { key: key.clone(), current: move proj, current_index })
+                    }
+                } else if st.projected.get_cloned(key) is .Some(existing) {
+                    st.scratch.push(.Refresh { key: key.clone(), current: move existing, current_index })
+                }
+            }
+            .Move { key, current, current_index, previous_index } => {
+                st.source_items.insert(key.clone(), current.clone())
+                op_tx_move_key(mut st.order, key, current_index)
+                if st.projected.get_cloned(key) is .Some(existing) {
+                    st.scratch.push(.Move {
+                        key: key.clone(),
+                        current: move existing,
+                        current_index,
+                        previous_index,
+                    })
+                }
+            }
+            .Clear { previous } => {
+                let removed: Vec<CacheEntry<K, U>> = []
+                if previous.is_empty() {
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if st.projected.remove(kc) is .Some(proj) {
+                                removed.push(CacheEntry.new(move kc, move proj))
+                            }
+                        }
+                    }
+                    st.source_items.clear()
+                    st.order.clear()
+                    st.projected.clear()
+                } else {
+                    for entry in previous {
+                        let _rm_s: Option<T> = st.source_items.remove(entry.key)
+                        let _rm_o: Option<u64> = st.order.remove(entry.key)
+                        if st.projected.remove(entry.key) is .Some(proj) {
+                            removed.push(CacheEntry.new(clone_detached(entry.key), move proj))
+                        }
+                    }
+                }
+                if !removed.is_empty() {
+                    st.scratch.push(.Clear { previous: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !st.scratch.is_empty())
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<CacheChange<K, U>> = Vec.with_capacity<CacheChange<K, U>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+pub fn CacheTransform.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable>(
+    mut st: CacheTransform<K, T, U>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    tx: T -> U,
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    st.apply_with_previous(batch) { cur, _prev, _key => tx(cur) }
+}
+
+pub fn CacheTransform.apply_with_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable>(
+    mut st: CacheTransform<K, T, U>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    tx: (T, K) -> U,
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    st.apply_with_previous(batch) { cur, _prev, key => tx(cur, key) }
+}
+
+/// Re-transforms matching source entries in place and emits Update/Add changes.
+pub fn CacheTransform.force_transform<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable>(
+    mut st: CacheTransform<K, T, U>,
+    should_force: (T, K) -> bool,
+    tx: (T, Option<T>, K) -> U,
+) -> Option<ChangeSet<CacheChange<K, U>>> {
+    let out: Vec<CacheChange<K, U>> = []
+    let n: u64 = st.order.len()
+    for i in 0..n {
+        if st.order.get_view(i) is .Some(kv) {
+            let kc: K = clone_detached(kv)
+            if st.source_items.get_view(kc) is .Some(src) {
+                if should_force(src, kc) {
+                    let proj: U = tx(src, .None, kc)
+                    if st.projected.replace(kc.clone(), proj.clone()) is .Some(prev_proj) {
+                        out.push(.Update {
+                            key: move kc,
+                            current: move proj,
+                            previous: move prev_proj,
+                            current_index: .Some(i),
+                            previous_index: .Some(i),
+                        })
+                    } else {
+                        out.push(.Add {
+                            key: move kc,
+                            current: move proj,
+                            current_index: .Some(i),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .None, !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+/// Incremental cache transform that updates existing projection values in place on Update/Refresh.
+pub struct CacheTransformInline<K, T, U> {
+    priv order: KeyOrder<K>
+    priv projected: Map<K, U>
+    priv version: u64
+    priv transform_on_refresh: bool
+}
+
+pub fn CacheTransformInline.new<K, T, U>(transform_on_refresh: bool) -> CacheTransformInline<K, T, U> {
+    CacheTransformInline {
+        order: KeyOrder.new<K>(),
+        projected: Map.new<K, U>(),
+        version: 0,
+        transform_on_refresh,
+    }
+}
+
+pub fn CacheTransformInline.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T, U: std.Clone + std.Storable>(
+    mut st: CacheTransformInline<K, T, U>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    create: T -> U,
+    update_inline: (mut U, T) -> (),
+) -> Option<ChangeSet<CacheChange<K, U>>> {
+    let out: Vec<CacheChange<K, U>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let proj: U = create(current)
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                st.projected.insert(key.clone(), proj.clone())
+                out.push(.Add { key: key.clone(), current: move proj, current_index })
+            }
+            .Update { key, current, current_index, previous_index, .. } => {
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                if st.projected.remove(key) is .Some(existing) {
+                    let prev_copy: U = existing.clone()
+                    update_inline(mut existing, current)
+                    let next_copy: U = existing.clone()
+                    st.projected.insert(key.clone(), move existing)
+                    out.push(.Update {
+                        key: key.clone(),
+                        current: move next_copy,
+                        previous: move prev_copy,
+                        current_index,
+                        previous_index,
+                    })
+                } else {
+                    let proj: U = create(current)
+                    st.projected.insert(key.clone(), proj.clone())
+                    out.push(.Add { key: key.clone(), current: move proj, current_index })
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                if current_index is .Some(idx) {
+                    op_tx_move_key(mut st.order, key, idx)
+                }
+                if st.transform_on_refresh {
+                    if st.projected.remove(key) is .Some(existing) {
+                        let prev_copy: U = existing.clone()
+                        update_inline(mut existing, current)
+                        let next_copy: U = existing.clone()
+                        st.projected.insert(key.clone(), move existing)
+                        out.push(.Update {
+                            key: key.clone(),
+                            current: move next_copy,
+                            previous: move prev_copy,
+                            current_index,
+                            previous_index: current_index,
+                        })
+                    }
+                } else if st.projected.get_cloned(key) is .Some(existing) {
+                    out.push(.Refresh { key: key.clone(), current: move existing, current_index })
+                }
+            }
+            .Move { key, current_index, previous_index, .. } => {
+                op_tx_move_key(mut st.order, key, current_index)
+                if st.projected.get_cloned(key) is .Some(existing) {
+                    out.push(.Move { key: key.clone(), current: move existing, current_index, previous_index })
+                }
+            }
+            .Remove { key, previous_index, .. } => {
+                let _rm_o: Option<u64> = st.order.remove(key)
+                if st.projected.remove(key) is .Some(prev) {
+                    out.push(.Remove { key: key.clone(), previous: move prev, previous_index })
+                }
+            }
+            .Clear { previous } => {
+                let removed: Vec<CacheEntry<K, U>> = []
+                if previous.is_empty() {
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if st.projected.remove(kc) is .Some(proj) {
+                                removed.push(CacheEntry.new(move kc, move proj))
+                            }
+                        }
+                    }
+                    st.order.clear()
+                    st.projected.clear()
+                } else {
+                    for entry in previous {
+                        let _rm_o: Option<u64> = st.order.remove(entry.key)
+                        if st.projected.remove(entry.key) is .Some(proj) {
+                            removed.push(CacheEntry.new(clone_detached(entry.key), move proj))
+                        }
+                    }
+                }
+                if !removed.is_empty() {
+                    out.push(.Clear { previous: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+/// Fallible incremental cache transform keeping compact visible indexes among succeeded keys.
+pub struct CacheTransformSafe<K, T, U> {
+    priv source_items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv projected: Map<K, U>
+    priv version: u64
+    priv transform_on_refresh: bool
+}
+
+pub fn CacheTransformSafe.new<K, T, U>(transform_on_refresh: bool) -> CacheTransformSafe<K, T, U> {
+    CacheTransformSafe {
+        source_items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        projected: Map.new<K, U>(),
+        version: 0,
+        transform_on_refresh,
+    }
+}
+
+priv fn op_tx_push_visible_move<K: std.Clone + std.Eq + std.Hash + std.Storable, U>(
+    order: KeyOrder<K>,
+    projected: Map<K, U>,
+    key: K,
+    move proj: U,
+    prev_visible: Option<u64>,
+    mut out: Vec<CacheChange<K, U>>,
+) {
+    if prev_visible is .Some(pi) {
+        if op_tx_visible_cache_index(order, projected, key) is .Some(ci) {
+            if pi != ci {
+                out.push(.Move { key: clone_detached(key), current: move proj, current_index: ci, previous_index: pi })
+            }
+        }
+    }
+}
+
+pub fn CacheTransformSafe.apply_with_previous<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+    mut st: CacheTransformSafe<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    tx: (T, Option<T>, K) -> Result<U, E>,
+    on_error: (move TransformError<K, T, E>) -> (),
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    let out: Vec<CacheChange<K, U>> = []
+    for ch in move batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let is_new: bool = !st.source_items.contains(key)
+                st.source_items.insert(key.clone(), current.clone())
+                let appended: bool = is_new && match current_index {
+                    .Some(idx) => idx >= st.order.len()
+                    .None => true
+                }
+                if appended {
+                    let _p: u64 = st.order.push(key.clone())
+                } else {
+                    op_tx_insert_key(mut st.order, key.clone(), current_index)
+                }
+                match tx(current, .None, key) {
+                    .Ok(proj) => {
+                        let out_idx: Option<u64> = if appended && !st.projected.contains(key) {
+                            .Some(st.projected.len())
+                        } else {
+                            .None
+                        }
+                        st.projected.insert(key.clone(), proj.clone())
+                        let final_idx: Option<u64> = match out_idx {
+                            .Some(i) => .Some(i)
+                            .None => op_tx_visible_cache_index(st.order, st.projected, key)
+                        }
+                        out.push(.Add { key: clone_detached(key), current: move proj, current_index: final_idx })
+                    }
+                    .Err(err) => {
+                        on_error(TransformError.new(move err, clone_detached(key), clone_detached(current)))
+                    }
+                }
+            }
+            .Update { key, current, previous, current_index, .. } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                let prev_src_opt: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                let prev_for_tx: Option<T> = match move prev_src_opt {
+                    .Some(p) => .Some(move p)
+                    .None => .Some(previous.clone())
+                }
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                match tx(current, prev_for_tx, key) {
+                    .Ok(proj) => {
+                        let prev_proj_opt: Option<U> = st.projected.replace(key.clone(), proj.clone())
+                        let cur_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                        match move prev_proj_opt {
+                            .Some(prev_proj) => out.push(.Update {
+                                key: clone_detached(key),
+                                current: move proj,
+                                previous: clone_detached(prev_proj),
+                                current_index: cur_vis,
+                                previous_index: prev_vis,
+                            })
+                            .None => out.push(.Add { key: clone_detached(key), current: move proj, current_index: cur_vis })
+                        }
+                    }
+                    .Err(err) => {
+                        on_error(TransformError.new(move err, clone_detached(key), clone_detached(current)))
+                        if st.projected.get_cloned(key) is .Some(kept) {
+                            op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                        }
+                    }
+                }
+            }
+            .Remove { key, .. } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                let _rm_s: Option<T> = st.source_items.remove(key)
+                let _rm_o: Option<u64> = st.order.remove(key)
+                if st.projected.remove(key) is .Some(prev_proj) {
+                    out.push(.Remove { key: clone_detached(key), previous: clone_detached(prev_proj), previous_index: prev_vis })
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                let prev_src_opt: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                if current_index is .Some(idx) {
+                    op_tx_move_key(mut st.order, key, idx)
+                }
+                if st.transform_on_refresh {
+                    match tx(current, prev_src_opt, key) {
+                        .Ok(proj) => {
+                            let prev_proj_opt: Option<U> = st.projected.replace(key.clone(), proj.clone())
+                            let cur_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                            match move prev_proj_opt {
+                                .Some(prev_proj) => out.push(.Update {
+                                    key: clone_detached(key),
+                                    current: move proj,
+                                    previous: clone_detached(prev_proj),
+                                    current_index: cur_vis,
+                                    previous_index: prev_vis,
+                                })
+                                .None => out.push(.Add { key: clone_detached(key), current: move proj, current_index: cur_vis })
+                            }
+                        }
+                        .Err(err) => {
+                            on_error(TransformError.new(move err, clone_detached(key), clone_detached(current)))
+                            if st.projected.get_cloned(key) is .Some(kept) {
+                                op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                            }
+                        }
+                    }
+                } else if st.projected.get_cloned(key) is .Some(kept) {
+                    op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                    let cur_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                    out.push(.Refresh { key: clone_detached(key), current: clone_detached(kept), current_index: cur_vis })
+                }
+            }
+            .Move { key, current, current_index, .. } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                st.source_items.insert(key.clone(), current.clone())
+                op_tx_move_key(mut st.order, key, current_index)
+                if st.projected.get_cloned(key) is .Some(kept) {
+                    op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                }
+            }
+            .Clear { previous } => {
+                let removed: Vec<CacheEntry<K, U>> = []
+                if previous.is_empty() {
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if st.projected.remove(kc) is .Some(proj) {
+                                removed.push(CacheEntry.new(move kc, clone_detached(proj)))
+                            }
+                        }
+                    }
+                    st.source_items.clear()
+                    st.order.clear()
+                    st.projected.clear()
+                } else {
+                    for entry in previous {
+                        let _rm_s: Option<T> = st.source_items.remove(entry.key)
+                        let _rm_o: Option<u64> = st.order.remove(entry.key)
+                        if st.projected.remove(entry.key) is .Some(proj) {
+                            removed.push(CacheEntry.new(clone_detached(entry.key), clone_detached(proj)))
+                        }
+                    }
+                }
+                if !removed.is_empty() {
+                    out.push(.Clear { previous: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+pub fn CacheTransformSafe.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+    mut st: CacheTransformSafe<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    tx: T -> Result<U, E>,
+    on_error: (move TransformError<K, T, E>) -> (),
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    st.apply_with_previous(move batch, { cur, _prev, _key => tx(cur) }, on_error)
+}
+
+pub fn CacheTransformSafe.apply_with_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+    mut st: CacheTransformSafe<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    tx: (T, K) -> Result<U, E>,
+    on_error: (move TransformError<K, T, E>) -> (),
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    st.apply_with_previous(move batch, { cur, _prev, key => tx(cur, key) }, on_error)
+}
+
+pub fn CacheTransformSafe.force_transform<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+    mut st: CacheTransformSafe<K, T, U>,
+    should_force: (T, K) -> bool,
+    tx: (T, Option<T>, K) -> Result<U, E>,
+    on_error: (move TransformError<K, T, E>) -> (),
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    let out: Vec<CacheChange<K, U>> = []
+    let vis: u64 = 0
+    let n: u64 = st.order.len()
+    for i in 0..n {
+        if st.order.get_view(i) is .Some(kv) {
+            let kc: K = clone_detached(kv)
+            let src_opt: Option<T> = match st.source_items.get_view(kc) {
+                .Some(s) => .Some(clone_detached(s))
+                .None => .None
+            }
+            if src_opt is .Some(src) {
+                if should_force(src, kc) {
+                    match tx(src, .None, kc) {
+                        .Ok(proj_raw) => {
+                            let proj: U = clone_detached(proj_raw)
+                            if st.projected.replace(kc.clone(), proj.clone()) is .Some(prev_proj) {
+                                out.push(.Update {
+                                    key: clone_detached(kc),
+                                    current: move proj,
+                                    previous: clone_detached(prev_proj),
+                                    current_index: .Some(vis),
+                                    previous_index: .Some(vis),
+                                })
+                            } else {
+                                out.push(.Add {
+                                    key: clone_detached(kc),
+                                    current: move proj,
+                                    current_index: .Some(vis),
+                                })
+                            }
+                        }
+                        .Err(err) => on_error(TransformError.new(move err, kc.clone(), move src))
+                    }
+                }
+            }
+            if st.projected.contains(kc) {
+                vis += 1
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .None, !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+/// Fail-fast typed try_transform returning Result (zero on_error callback).
+pub fn try_transform_cache_batch<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Clone + std.Storable>(
+    mut st: CacheTransformSafe<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    tx: T -> Result<U, E>,
+) -> Result<Option<ChangeSet<CacheChange<K, U>>>, TransformError<K, T, E>> {
+    let first_err: Option<TransformError<K, T, E>> = .None
+    let out: Option<ChangeSet<CacheChange<K, U>>> = st.apply(move batch, tx) { move err =>
+        if first_err is .None {
+            first_err = .Some(TransformError.new(clone_detached(err.error), clone_detached(err.key), clone_detached(err.value)))
+        }
+    }
+    match move first_err {
+        .Some(e) => .Err(move e)
+        .None => .Ok(move out)
+    }
+}
+
+/// Stateless immutable cache transform mapping every change directly.
+pub fn transform_immutable_cache_batch<K: std.Clone, T, U: std.Clone>(
+    batch: ChangeSet<CacheChange<K, T>>,
+    tx: T -> U,
+) -> ChangeSet<CacheChange<K, U>> {
+    let out: Vec<CacheChange<K, U>> = Vec.with_capacity<CacheChange<K, U>>(batch.changes.len())
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                out.push(.Add { key: key.clone(), current: tx(current), current_index })
+            }
+            .Update { key, current, previous, current_index, previous_index } => {
+                out.push(.Update {
+                    key: key.clone(),
+                    current: tx(current),
+                    previous: tx(previous),
+                    current_index,
+                    previous_index,
+                })
+            }
+            .Refresh { key, current, current_index } => {
+                out.push(.Refresh { key: key.clone(), current: tx(current), current_index })
+            }
+            .Move { key, current, current_index, previous_index } => {
+                out.push(.Move { key: key.clone(), current: tx(current), current_index, previous_index })
+            }
+            .Remove { key, previous, previous_index } => {
+                out.push(.Remove { key: key.clone(), previous: tx(previous), previous_index })
+            }
+            .Clear { previous } => {
+                let mapped: Vec<CacheEntry<K, U>> = Vec.with_capacity<CacheEntry<K, U>>(previous.len())
+                for entry in previous {
+                    mapped.push(CacheEntry.new(entry.key.clone(), tx(entry.value)))
+                }
+                out.push(.Clear { previous: move mapped })
+            }
+        }
+    }
+    ChangeSet.new(move out, batch.version)
+}
+
+/// Stateless immutable list transform mapping every change directly.
+pub fn transform_immutable_list_batch<T, U: std.Clone>(
+    batch: ChangeSet<ListChange<T>>,
+    tx: T -> U,
+) -> ChangeSet<ListChange<U>> {
+    let out: Vec<ListChange<U>> = Vec.with_capacity<ListChange<U>>(batch.changes.len())
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => out.push(.Add { index, item: tx(item) })
+            .AddRange { index, items } => {
+                let mapped: Vec<U> = Vec.with_capacity<U>(items.len())
+                for x in items { mapped.push(tx(x)) }
+                out.push(.AddRange { index, items: move mapped })
+            }
+            .Replace { index, old, new } => out.push(.Replace { index, old: tx(old), new: tx(new) })
+            .Refresh { index, item } => out.push(.Refresh { index, item: tx(item) })
+            .Move { from, to, item } => out.push(.Move { from, to, item: tx(item) })
+            .Remove { index, old } => out.push(.Remove { index, old: tx(old) })
+            .RemoveRange { index, old } => {
+                let mapped: Vec<U> = Vec.with_capacity<U>(old.len())
+                for x in old { mapped.push(tx(x)) }
+                out.push(.RemoveRange { index, old: move mapped })
+            }
+            .Clear { old } => {
+                let mapped: Vec<U> = Vec.with_capacity<U>(old.len())
+                for x in old { mapped.push(tx(x)) }
+                out.push(.Clear { old: move mapped })
+            }
+        }
+    }
+    ChangeSet.new(move out, batch.version)
+}
+
+// ============================================================================
+// CacheTransformMany (exact parity with sync_transform_many_state.rs)
+// ============================================================================
+
+/// Synchronous cache transform_many with deterministic first-parent-wins child ownership.
+pub struct CacheTransformMany<K, CK, C> {
+    priv parent_order: KeyOrder<K>
+    priv children: Map<K, Vec<CacheEntry<CK, C>>>
+    priv holders: Map<CK, Vec<K>>
+    priv result: Map<CK, C>
+    priv version: u64
+}
+
+pub fn CacheTransformMany.new<K, CK, C>() -> CacheTransformMany<K, CK, C> {
+    CacheTransformMany {
+        parent_order: KeyOrder.new<K>(),
+        children: Map.new<K, Vec<CacheEntry<CK, C>>>(),
+        holders: Map.new<CK, Vec<K>>(),
+        result: Map.new<CK, C>(),
+        version: 0,
+    }
+}
+
+priv fn op_tx_push_unique<CK: std.Clone + std.Eq + std.Hash>(
+    mut touched: Vec<CK>,
+    mut seen: Set<CK>,
+    move key: CK,
+) {
+    if seen.insert(key.clone()) {
+        touched.push(move key)
+    }
+}
+
+priv fn op_tx_place_parent<K: std.Clone + std.Eq + std.Hash>(
+    mut st_order: KeyOrder<K>,
+    has_parent: bool,
+    key: K,
+    index: Option<u64>,
+) {
+    let at_end: bool = match index {
+        .Some(idx) => idx >= st_order.len()
+        .None => true
+    }
+    if !has_parent && at_end && !st_order.contains_key(key) {
+        let _p: u64 = st_order.push(key.clone())
+    } else {
+        op_tx_insert_key(mut st_order, key.clone(), index)
+    }
+}
+
+priv fn op_tx_remove_holder<K: std.Eq, CK: std.Clone + std.Eq + std.Hash>(
+    mut holders: Map<CK, Vec<K>>,
+    child_key: CK,
+    parent_key: K,
+) {
+    if holders.remove(child_key) is .Some(parents) {
+        let kept: Vec<K> = []
+        for p in move parents {
+            if p != parent_key {
+                kept.push(move p)
+            }
+        }
+        if !kept.is_empty() {
+            holders.insert(child_key.clone(), move kept)
+        }
+    }
+}
+
+priv fn op_tx_remove_parent<K: std.Clone + std.Eq + std.Hash, CK: std.Clone + std.Eq + std.Hash, C>(
+    mut st: CacheTransformMany<K, CK, C>,
+    key: K,
+    mut touched: Vec<CK>,
+    mut seen: Set<CK>,
+) {
+    let _rm_o: Option<u64> = st.parent_order.remove(key)
+    if st.children.remove(key) is .Some(prev_children) {
+        for entry in move prev_children {
+            op_tx_remove_holder(mut st.holders, entry.key, key)
+            op_tx_push_unique(mut touched, mut seen, move entry.key)
+        }
+    }
+}
+
+priv fn op_tx_set_children<K: std.Clone + std.Eq + std.Hash, T, CK: std.Clone + std.Eq + std.Hash, C: std.Clone>(
+    mut st: CacheTransformMany<K, CK, C>,
+    key: K,
+    item: T,
+    tx: T -> Vec<C>,
+    child_key: C -> CK,
+    mut touched: Vec<CK>,
+    mut seen: Set<CK>,
+) -> Vec<CK> {
+    let next: Vec<CacheEntry<CK, C>> = []
+    let pos_map: Map<CK, u64> = Map.new<CK, u64>()
+    let raw_children: Vec<C> = tx(item)
+    for child in move raw_children {
+        let ck: CK = child_key(child)
+        match pos_map.get_cloned(ck) {
+            .Some(pos) => {
+                next[pos].value = move child
+            }
+            .None => {
+                pos_map.insert(ck.clone(), next.len())
+                next.push(CacheEntry.new(move ck, move child))
+            }
+        }
+    }
+    if !st.children.contains(key) && !st.parent_order.contains_key(key) {
+        let _p: u64 = st.parent_order.push(key.clone())
+    }
+    let produced: Vec<CK> = Vec.with_capacity<CK>(next.len())
+    for e in next {
+        produced.push(e.key.clone())
+    }
+    if st.children.replace(key.clone(), next.clone()) is .Some(prev_children) {
+        for e in move prev_children {
+            op_tx_remove_holder(mut st.holders, e.key, key)
+            op_tx_push_unique(mut touched, mut seen, move e.key)
+        }
+    }
+    for e in move next {
+        st.holders.push_entry(e.key.clone(), key.clone())
+        op_tx_push_unique(mut touched, mut seen, move e.key)
+    }
+    produced
+}
+
+pub fn CacheTransformMany.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable>(
+    mut st: CacheTransformMany<K, CK, C>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    tx: T -> Vec<C>,
+    child_key: C -> CK,
+) -> Option<ChangeSet<CacheChange<CK, C>>> {
+    let touched: Vec<CK> = []
+    let seen: Set<CK> = Set.new<CK>()
+    let refreshed: Set<CK> = Set.new<CK>()
+    for ch in move batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let has_p: bool = st.children.contains(key)
+                op_tx_place_parent(mut st.parent_order, has_p, key, current_index)
+                let _prod: Vec<CK> = op_tx_set_children(mut st, key, current, tx, child_key, mut touched, mut seen)
+            }
+            .Update { key, current, current_index, .. } => {
+                let has_p: bool = st.children.contains(key)
+                op_tx_place_parent(mut st.parent_order, has_p, key, current_index)
+                let _prod: Vec<CK> = op_tx_set_children(mut st, key, current, tx, child_key, mut touched, mut seen)
+            }
+            .Refresh { key, current, .. } => {
+                let prod: Vec<CK> = op_tx_set_children(mut st, key, current, tx, child_key, mut touched, mut seen)
+                for ck in move prod {
+                    let _ins: bool = refreshed.insert(move ck)
+                }
+            }
+            .Move { key, current_index, .. } => {
+                op_tx_move_key(mut st.parent_order, key, current_index)
+                if st.children.get_view(key) is .Some(cs) {
+                    for i in 0..cs.len() {
+                        op_tx_push_unique(mut touched, mut seen, clone_detached(cs[i].key))
+                    }
+                }
+            }
+            .Remove { key, .. } => {
+                op_tx_remove_parent(mut st, key, mut touched, mut seen)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let keys: Vec<K> = st.parent_order.to_vec()
+                    st.parent_order.clear()
+                    for k in move keys {
+                        if st.children.remove(k) is .Some(cs) {
+                            for e in move cs {
+                                op_tx_push_unique(mut touched, mut seen, move e.key)
+                            }
+                        }
+                    }
+                    st.children.clear()
+                    st.holders.clear()
+                } else {
+                    for entry in previous {
+                        op_tx_remove_parent(mut st, entry.key, mut touched, mut seen)
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<CacheChange<CK, C>> = []
+    for ck in move touched {
+        let winner: Option<K> = match st.holders.get_view(ck) {
+            .None => .None
+            .Some(parents) if parents.len() == 1 => .Some(clone_detached(parents[0]))
+            .Some(parents) => {
+                let best_pos: u64 = std.u64.MAX
+                let best_key: Option<K> = .None
+                for j in 0..parents.len() {
+                    let p: K = clone_detached(parents[j])
+                    let pos: u64 = st.parent_order.index_of(p) ?? std.u64.MAX
+                    if pos < best_pos {
+                        best_pos = pos
+                        best_key = .Some(move p)
+                    }
+                }
+                move best_key
+            }
+        }
+        let next_child: Option<C> = match move winner {
+            .None => .None
+            .Some(pk) => match st.children.get_view(pk) {
+                .None => .None
+                .Some(list) => {
+                    let found: Option<C> = .None
+                    for li in 0..list.len() {
+                        if list[li].key == ck {
+                            found = .Some(clone_detached(list[li].value))
+                            break
+                        }
+                    }
+                    move found
+                }
+            }
+        }
+        let prev_child: Option<C> = st.result.get_cloned(ck)
+        match (move prev_child, move next_child) {
+            (.None, .None) => {}
+            (.None, .Some(cur)) => {
+                st.result.insert(ck.clone(), cur.clone())
+                out.push(.Add { key: move ck, current: move cur, current_index: .None })
+            }
+            (.Some(prev), .None) => {
+                let _rm: Option<C> = st.result.remove(ck)
+                out.push(.Remove { key: move ck, previous: move prev, previous_index: .None })
+            }
+            (.Some(prev), .Some(cur)) => {
+                if prev != cur {
+                    st.result.insert(ck.clone(), cur.clone())
+                    out.push(.Update {
+                        key: move ck,
+                        current: move cur,
+                        previous: move prev,
+                        current_index: .None,
+                        previous_index: .None,
+                    })
+                } else if refreshed.contains(ck) {
+                    out.push(.Refresh { key: move ck, current: move cur, current_index: .None })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+// ============================================================================
+// AutoRefresh helpers (cache & list)
+// ============================================================================
+
+/// Tracks cache items and emits Refresh batches on explicit trigger events.
+pub struct CacheAutoRefresh<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv version: u64
+}
+
+pub fn CacheAutoRefresh.new<K, T>() -> CacheAutoRefresh<K, T> {
+    CacheAutoRefresh {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        version: 0,
+    }
+}
+
+pub fn CacheAutoRefresh.apply_source<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheAutoRefresh<K, T>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+) -> ChangeSet<CacheChange<K, T>> {
+    apply_cache_changes(mut st.items, mut st.order, batch.changes.view_of())
+    if batch.version > st.version {
+        st.version = batch.version
+    }
+    move batch
+}
+
+pub fn CacheAutoRefresh.refresh_matching<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheAutoRefresh<K, T>,
+    pred: (K, T) -> bool,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let out: Vec<CacheChange<K, T>> = []
+    let n: u64 = st.order.len()
+    for i in 0..n {
+        if st.order.get_view(i) is .Some(kv) {
+            let kc: K = clone_detached(kv)
+            let val_opt: Option<T> = match st.items.get_view(kc) {
+                .Some(v) => .Some(clone_detached(v))
+                .None => .None
+            }
+            if val_opt is .Some(val) {
+                if pred(kc, val) {
+                    out.push(.Refresh {
+                        key: move kc,
+                        current: move val,
+                        current_index: .Some(i),
+                    })
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        st.version = std.u64.saturating_add(st.version, 1)
+        .Some(ChangeSet.new(move out, st.version))
+    }
+}
+
+pub fn CacheAutoRefresh.refresh_all<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheAutoRefresh<K, T>,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    st.refresh_matching { _k, _v => true }
+}
+
+/// Tracks list items and emits Refresh batches on explicit trigger events.
+pub struct ListAutoRefresh<T> {
+    priv items: Vec<T>
+    priv version: u64
+}
+
+pub fn ListAutoRefresh.new<T>() -> ListAutoRefresh<T> {
+    ListAutoRefresh { items: [], version: 0 }
+}
+
+pub fn ListAutoRefresh.apply_source<T: std.Clone>(
+    mut st: ListAutoRefresh<T>,
+    move batch: ChangeSet<ListChange<T>>,
+) -> ChangeSet<ListChange<T>> {
+    apply_list_changes(mut st.items, batch.changes.view_of())
+    if batch.version > st.version {
+        st.version = batch.version
+    }
+    move batch
+}
+
+pub fn ListAutoRefresh.refresh_all<T: std.Clone>(mut st: ListAutoRefresh<T>) -> Option<ChangeSet<ListChange<T>>> {
+    if st.items.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(st.items.len())
+    for i in 0..st.items.len() {
+        out.push(.Refresh { index: i, item: st.items[i].clone() })
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+/// Applies a list transform batch using an OwnedMapper directly (zero-closure Layer B helper).
+pub fn ListTransform.apply_with_mapper<T, U: std.Clone + std.Storable, M: OwnedMapper<T, U>>(
+    mut st: ListTransform<U>,
+    batch: ChangeSet<ListChange<T>>,
+    mapper: M,
+) -> Option<ChangeSet<ListChange<U>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let n: u64 = st.destinations.len()
+                let idx: u64 = if index < n { index } else { n }
+                let dest: U = clone_detached(mapper.map_owned(item))
+                let _ok: bool = try {
+                    st.destinations.insert(idx, dest.clone())?
+                    true
+                } catch { NotFound { .. } => false }
+                st.scratch.push(.Add { index: idx, item: move dest })
+            }
+            .AddRange { index, items } => {
+                if !items.is_empty() {
+                    let n: u64 = st.destinations.len()
+                    let idx: u64 = if index < n { index } else { n }
+                    let dests: Vec<U> = Vec.with_capacity<U>(items.len())
+                    let off: u64 = 0
+                    for item in items {
+                        let dest: U = clone_detached(mapper.map_owned(item))
+                        let _ok: bool = try {
+                            st.destinations.insert(idx + off, dest.clone())?
+                            true
+                        } catch { NotFound { .. } => false }
+                        dests.push(move dest)
+                        off += 1
+                    }
+                    st.scratch.push(.AddRange { index: idx, items: move dests })
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < st.destinations.len() {
+                    let dest: U = clone_detached(mapper.map_owned(new))
+                    let prev: U = std.mem.replace(mut st.destinations[index], dest.clone())
+                    st.scratch.push(.Replace { index, old: move prev, new: move dest })
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.destinations.len() {
+                    if st.transform_on_refresh {
+                        let dest: U = clone_detached(mapper.map_owned(item))
+                        let prev: U = std.mem.replace(mut st.destinations[index], dest.clone())
+                        st.scratch.push(.Replace { index, old: move prev, new: move dest })
+                    } else {
+                        st.scratch.push(.Refresh { index, item: clone_detached(st.destinations[index]) })
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.destinations.len()
+                if from < n && to < n && from != to {
+                    if st.destinations.try_remove(from) is .Some(dest) {
+                        let dst: u64 = if to < st.destinations.len() { to } else { st.destinations.len() }
+                        let copy_d: U = clone_detached(dest)
+                        let _ok: bool = try {
+                            st.destinations.insert(dst, move dest)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        st.scratch.push(.Move { from, to: dst, item: move copy_d })
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.destinations.len() {
+                    if st.destinations.try_remove(index) is .Some(prev) {
+                        st.scratch.push(.Remove { index, old: move prev })
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.destinations.len()
+                if index < n && !old.is_empty() {
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    let removed: Vec<U> = []
+                    for i in index..end_idx {
+                        removed.push(clone_detached(st.destinations[i]))
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.destinations.swap(index + i, end_idx + i)
+                    }
+                    st.destinations.truncate(n - rem_len)
+                    if !removed.is_empty() {
+                        st.scratch.push(.RemoveRange { index, old: move removed })
+                    }
+                }
+            }
+            .Clear { .. } => {
+                if !st.destinations.is_empty() {
+                    let old: Vec<U> = std.mem.take(mut st.destinations)
+                    st.scratch.push(.Clear { old: move old })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !st.scratch.is_empty())
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<U>> = Vec.with_capacity<ListChange<U>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+/// Applies precomputed ordinal-indexed results to ListTransformSafe (zero-closure async helper).
+pub fn ListTransformSafe.apply_precomputed<T: std.Clone + std.Storable, U: std.Clone + std.Storable>(
+    mut st: ListTransformSafe<U>,
+    batch: ChangeSet<ListChange<T>>,
+    move results_by_ord: Map<u64, U>,
+) -> Option<ChangeSet<ListChange<U>>> from {} {
+    let out: Vec<ListChange<U>> = []
+    let next_ord: u64 = 0
+    for ch in batch.changes {
+        match ch {
+            .Add { index, .. } => {
+                let n: u64 = st.entries.len()
+                let idx: u64 = if index < n { index } else { n }
+                let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), idx)
+                let ord: u64 = next_ord
+                next_ord += 1
+                match results_by_ord.remove(ord) {
+                    .Some(u_raw) => {
+                        let u: U = clone_detached(u_raw)
+                        let _ok: bool = try {
+                            st.entries.insert(idx, .Some(u.clone()))?
+                            true
+                        } catch { NotFound { .. } => false }
+                        out.push(.Add { index: vis, item: move u })
+                    }
+                    .None => {
+                        let _ok: bool = try {
+                            st.entries.insert(idx, .None)?
+                            true
+                        } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .AddRange { index, items } => {
+                let n: u64 = st.entries.len()
+                let idx: u64 = if index < n { index } else { n }
+                let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), idx)
+                let kept: Vec<U> = []
+                let off: u64 = 0
+                for _item in items {
+                    let ord: u64 = next_ord
+                    next_ord += 1
+                    match results_by_ord.remove(ord) {
+                        .Some(u_raw) => {
+                            let u: U = clone_detached(u_raw)
+                            let _ok: bool = try {
+                                st.entries.insert(idx + off, .Some(u.clone()))?
+                                true
+                            } catch { NotFound { .. } => false }
+                            kept.push(move u)
+                        }
+                        .None => {
+                            let _ok: bool = try {
+                                st.entries.insert(idx + off, .None)?
+                                true
+                            } catch { NotFound { .. } => false }
+                        }
+                    }
+                    off += 1
+                }
+                if !kept.is_empty() {
+                    out.push(.AddRange { index: vis, items: move kept })
+                }
+            }
+            .Replace { index, .. } => {
+                if index < st.entries.len() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    let ord: u64 = next_ord
+                    next_ord += 1
+                    if results_by_ord.remove(ord) is .Some(u_raw) {
+                        let u: U = clone_detached(u_raw)
+                        let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], .Some(u.clone()))
+                        match move prev_opt {
+                            .Some(old_u) => out.push(.Replace { index: vis, old: clone_detached(old_u), new: move u })
+                            .None => out.push(.Add { index: vis, item: move u })
+                        }
+                    }
+                }
+            }
+            .Refresh { index, .. } => {
+                if index < st.entries.len() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    if st.transform_on_refresh {
+                        let ord: u64 = next_ord
+                        next_ord += 1
+                        if results_by_ord.remove(ord) is .Some(u_raw) {
+                            let u: U = clone_detached(u_raw)
+                            let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], .Some(u.clone()))
+                            match move prev_opt {
+                                .Some(old_u) => out.push(.Replace { index: vis, old: clone_detached(old_u), new: move u })
+                                .None => out.push(.Add { index: vis, item: move u })
+                            }
+                        }
+                    } else if st.entries[index] is .Some(existing) {
+                        out.push(.Refresh { index: vis, item: clone_detached(existing) })
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.entries.len()
+                if from < n && to < n && from != to {
+                    let prev_vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), from)
+                    if st.entries.try_remove(from) is .Some(entry_raw) {
+                        let entry: Option<U> = clone_detached(entry_raw)
+                        let dst: u64 = if to < st.entries.len() { to } else { st.entries.len() }
+                        let copy_e: Option<U> = entry.clone()
+                        let _ok: bool = try {
+                            st.entries.insert(dst, move entry)?
+                            true
+                        } catch { NotFound { .. } => false }
+                        let cur_vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), dst)
+                        if copy_e is .Some(u) {
+                            if prev_vis != cur_vis {
+                                out.push(.Move { from: prev_vis, to: cur_vis, item: move u })
+                            }
+                        }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.entries.len() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    if st.entries.try_remove(index) is .Some(opt) {
+                        if opt is .Some(old_u) {
+                            out.push(.Remove { index: vis, old: clone_detached(old_u) })
+                        }
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.entries.len()
+                if index < n && !old.is_empty() {
+                    let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    let removed: Vec<U> = []
+                    for i in index..end_idx {
+                        if st.entries[i] is .Some(u) {
+                            removed.push(clone_detached(u))
+                        }
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.entries.swap(index + i, end_idx + i)
+                    }
+                    st.entries.truncate(n - rem_len)
+                    if !removed.is_empty() {
+                        out.push(.RemoveRange { index: vis, old: move removed })
+                    }
+                }
+            }
+            .Clear { .. } => {
+                let removed: Vec<U> = []
+                for opt in st.entries {
+                    if opt is .Some(u) {
+                        removed.push(clone_detached(u))
+                    }
+                }
+                st.entries.clear()
+                if !removed.is_empty() {
+                    out.push(.Clear { old: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+}
+
+/// Applies precomputed ordinal-indexed results to CacheTransformSafe (zero-closure async helper).
+pub fn CacheTransformSafe.apply_precomputed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Clone + std.Storable>(
+    mut st: CacheTransformSafe<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    move results_by_ord: Map<u64, Result<U, E>>,
+) -> (Option<ChangeSet<CacheChange<K, U>>>, Vec<TransformError<K, T, E>>) from {} {
+    let out: Vec<CacheChange<K, U>> = []
+    let errs: Vec<TransformError<K, T, E>> = []
+    let next_ord: u64 = 0
+    for ch in move batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let is_new: bool = !st.source_items.contains(key)
+                st.source_items.insert(key.clone(), current.clone())
+                let appended: bool = is_new && match current_index {
+                    .Some(idx) => idx >= st.order.len()
+                    .None => true
+                }
+                if appended {
+                    let _p: u64 = st.order.push(key.clone())
+                } else {
+                    op_tx_insert_key(mut st.order, key.clone(), current_index)
+                }
+                let ord: u64 = next_ord
+                next_ord += 1
+                match results_by_ord.remove(ord) {
+                    .Some(.Ok(proj_raw)) => {
+                        let proj: U = clone_detached(proj_raw)
+                        let out_idx: Option<u64> = if appended && !st.projected.contains(key) {
+                            .Some(st.projected.len())
+                        } else {
+                            .None
+                        }
+                        st.projected.insert(key.clone(), proj.clone())
+                        let final_idx: Option<u64> = match out_idx {
+                            .Some(i) => .Some(i)
+                            .None => op_tx_visible_cache_index(st.order, st.projected, key)
+                        }
+                        out.push(.Add { key: clone_detached(key), current: move proj, current_index: final_idx })
+                    }
+                    .Some(.Err(err)) => {
+                        errs.push(TransformError.new(clone_detached(err), clone_detached(key), clone_detached(current)))
+                    }
+                    .None => {}
+                }
+            }
+            .Update { key, current, current_index, .. } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                let _prev_src: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                let ord: u64 = next_ord
+                next_ord += 1
+                match results_by_ord.remove(ord) {
+                    .Some(.Ok(proj_raw)) => {
+                        let proj: U = clone_detached(proj_raw)
+                        let prev_proj_opt: Option<U> = st.projected.replace(key.clone(), proj.clone())
+                        let cur_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                        match move prev_proj_opt {
+                            .Some(prev_proj) => out.push(.Update {
+                                key: clone_detached(key),
+                                current: move proj,
+                                previous: clone_detached(prev_proj),
+                                current_index: cur_vis,
+                                previous_index: prev_vis,
+                            })
+                            .None => out.push(.Add { key: clone_detached(key), current: move proj, current_index: cur_vis })
+                        }
+                    }
+                    .Some(.Err(err)) => {
+                        errs.push(TransformError.new(clone_detached(err), clone_detached(key), clone_detached(current)))
+                        if st.projected.get_cloned(key) is .Some(kept) {
+                            op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                        }
+                    }
+                    .None => {
+                        if st.projected.get_cloned(key) is .Some(kept) {
+                            op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                        }
+                    }
+                }
+            }
+            .Remove { key, .. } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                let _rm_s: Option<T> = st.source_items.remove(key)
+                let _rm_o: Option<u64> = st.order.remove(key)
+                if st.projected.remove(key) is .Some(prev_proj) {
+                    out.push(.Remove { key: clone_detached(key), previous: clone_detached(prev_proj), previous_index: prev_vis })
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                let _prev_src: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                if current_index is .Some(idx) {
+                    op_tx_move_key(mut st.order, key, idx)
+                }
+                if st.transform_on_refresh {
+                    let ord: u64 = next_ord
+                    next_ord += 1
+                    match results_by_ord.remove(ord) {
+                        .Some(.Ok(proj_raw)) => {
+                            let proj: U = clone_detached(proj_raw)
+                            let prev_proj_opt: Option<U> = st.projected.replace(key.clone(), proj.clone())
+                            let cur_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                            match move prev_proj_opt {
+                                .Some(prev_proj) => out.push(.Update {
+                                    key: clone_detached(key),
+                                    current: move proj,
+                                    previous: clone_detached(prev_proj),
+                                    current_index: cur_vis,
+                                    previous_index: prev_vis,
+                                })
+                                .None => out.push(.Add { key: clone_detached(key), current: move proj, current_index: cur_vis })
+                            }
+                        }
+                        .Some(.Err(err)) => {
+                            errs.push(TransformError.new(clone_detached(err), clone_detached(key), clone_detached(current)))
+                            if st.projected.get_cloned(key) is .Some(kept) {
+                                op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                            }
+                        }
+                        .None => {
+                            if st.projected.get_cloned(key) is .Some(kept) {
+                                op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                            }
+                        }
+                    }
+                } else if st.projected.get_cloned(key) is .Some(kept) {
+                    op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                    let cur_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                    out.push(.Refresh { key: clone_detached(key), current: clone_detached(kept), current_index: cur_vis })
+                }
+            }
+            .Move { key, current, current_index, .. } => {
+                let prev_vis: Option<u64> = op_tx_visible_cache_index(st.order, st.projected, key)
+                st.source_items.insert(key.clone(), current.clone())
+                op_tx_move_key(mut st.order, key, current_index)
+                if st.projected.get_cloned(key) is .Some(kept) {
+                    op_tx_push_visible_move(st.order, st.projected, key, clone_detached(kept), prev_vis, mut out)
+                }
+            }
+            .Clear { previous } => {
+                let removed: Vec<CacheEntry<K, U>> = []
+                if previous.is_empty() {
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if st.projected.remove(kc) is .Some(proj) {
+                                removed.push(CacheEntry.new(move kc, clone_detached(proj)))
+                            }
+                        }
+                    }
+                    st.source_items.clear()
+                    st.order.clear()
+                    st.projected.clear()
+                } else {
+                    for entry in previous {
+                        let _rm_s: Option<T> = st.source_items.remove(entry.key)
+                        let _rm_o: Option<u64> = st.order.remove(entry.key)
+                        if st.projected.remove(entry.key) is .Some(proj) {
+                            removed.push(CacheEntry.new(clone_detached(entry.key), clone_detached(proj)))
+                        }
+                    }
+                }
+                if !removed.is_empty() {
+                    out.push(.Clear { previous: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
+    let emitted: Option<ChangeSet<CacheChange<K, U>>> = if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+    (move emitted, move errs)
+}
+
+/// Applies a cache fallible transform batch using a FallibleMapper directly (zero-closure Layer B helper).
+pub fn CacheTransformSafe.apply_with_mapper<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Clone + std.Storable, M: FallibleMapper<T, U, E>>(
+    mut st: CacheTransformSafe<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    mapper: M,
+) -> (Option<ChangeSet<CacheChange<K, U>>>, Vec<TransformError<K, T, E>>) from {} {
+    let results_by_ord: Map<u64, Result<U, E>> = Map.new<u64, Result<U, E>>()
+    let ord: u64 = 0
+    for ch in batch.changes {
+        match ch {
+            .Add { current, .. } => {
+                results_by_ord.insert(ord, mapper.try_map(current))
+                ord += 1
+            }
+            .Update { current, .. } => {
+                results_by_ord.insert(ord, mapper.try_map(current))
+                ord += 1
+            }
+            .Refresh { current, .. } => {
+                if st.transform_on_refresh {
+                    results_by_ord.insert(ord, mapper.try_map(current))
+                    ord += 1
+                }
+            }
+            .Move { .. } | .Remove { .. } | .Clear { .. } => {}
+        }
+    }
+    st.apply_precomputed(move batch, move results_by_ord)
+}
+
+/// Applies a cache transform batch using an OwnedMapper directly (zero-closure Layer B helper).
+pub fn CacheTransform.apply_with_mapper<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, M: OwnedMapper<T, U>>(
+    mut st: CacheTransform<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    mapper: M,
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
+    st.scratch.clear()
+    for ch in move batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let proj: U = clone_detached(mapper.map_owned(current))
+                st.source_items.insert(key.clone(), current.clone())
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                st.projected.insert(key.clone(), proj.clone())
+                st.scratch.push(.Add { key: clone_detached(key), current: move proj, current_index })
+            }
+            .Update { key, current, current_index, previous_index, .. } => {
+                let prev_idx: Option<u64> = match st.order.index_of(key) {
+                    .Some(pi) => .Some(pi)
+                    .None => previous_index
+                }
+                let proj: U = clone_detached(mapper.map_owned(current))
+                st.source_items.insert(key.clone(), current.clone())
+                op_tx_insert_key(mut st.order, key.clone(), current_index)
+                let cur_idx: Option<u64> = st.order.index_of(key)
+                if st.projected.replace(key.clone(), proj.clone()) is .Some(prev) {
+                    st.scratch.push(.Update {
+                        key: clone_detached(key),
+                        current: move proj,
+                        previous: clone_detached(prev),
+                        current_index: cur_idx,
+                        previous_index: prev_idx,
+                    })
+                } else {
+                    st.scratch.push(.Add { key: clone_detached(key), current: move proj, current_index: cur_idx })
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                st.source_items.insert(key.clone(), current.clone())
+                if current_index is .Some(idx) {
+                    op_tx_move_key(mut st.order, key, idx)
+                }
+                let cur_idx: Option<u64> = st.order.index_of(key)
+                if st.transform_on_refresh {
+                    let proj: U = clone_detached(mapper.map_owned(current))
+                    if st.projected.replace(key.clone(), proj.clone()) is .Some(prev) {
+                        st.scratch.push(.Update {
+                            key: clone_detached(key),
+                            current: move proj,
+                            previous: clone_detached(prev),
+                            current_index: cur_idx,
+                            previous_index: cur_idx,
+                        })
+                    } else {
+                        st.scratch.push(.Add { key: clone_detached(key), current: move proj, current_index: cur_idx })
+                    }
+                } else if st.projected.get_view(key) is .Some(existing) {
+                    st.scratch.push(.Refresh { key: clone_detached(key), current: clone_detached(existing), current_index: cur_idx })
+                }
+            }
+            .Move { key, current_index, previous_index, .. } => {
+                op_tx_move_key(mut st.order, key, current_index)
+                if st.projected.get_view(key) is .Some(existing) {
+                    st.scratch.push(.Move {
+                        key: clone_detached(key),
+                        current: clone_detached(existing),
+                        current_index,
+                        previous_index,
+                    })
+                }
+            }
+            .Remove { key, previous_index, .. } => {
+                let _rm_s: Option<T> = st.source_items.remove(key)
+                let _rm_o: Option<u64> = st.order.remove(key)
+                if st.projected.remove(key) is .Some(prev) {
+                    st.scratch.push(.Remove {
+                        key: clone_detached(key),
+                        previous: clone_detached(prev),
+                        previous_index,
+                    })
+                }
+            }
+            .Clear { previous } => {
+                let removed: Vec<CacheEntry<K, U>> = []
+                if previous.is_empty() {
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if st.projected.get_view(kc) is .Some(pv) {
+                                removed.push(CacheEntry.new(move kc, clone_detached(pv)))
+                            }
+                        }
+                    }
+                    st.source_items.clear()
+                    st.order.clear()
+                    st.projected.clear()
+                } else {
+                    for entry in previous {
+                        let _rm_s: Option<T> = st.source_items.remove(entry.key)
+                        let _rm_o: Option<u64> = st.order.remove(entry.key)
+                        if st.projected.remove(entry.key) is .Some(pv) {
+                            removed.push(CacheEntry.new(clone_detached(entry.key), clone_detached(pv)))
+                        }
+                    }
+                }
+                if !removed.is_empty() {
+                    st.scratch.push(.Clear { previous: move removed })
+                }
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !st.scratch.is_empty())
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<CacheChange<K, U>> = Vec.with_capacity<CacheChange<K, U>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+// ============================================================================
+// Layer B: ChangePipe adapters (Proposition 3 Dual API)
+// ============================================================================
+
+/// Generic ChangePipe wrapper applying ListTransform with an OwnedMapper.
+pub linear struct ListTransformPipe<P, T, U, M> {
+    priv upstream: P
+    priv state: ListTransform<U>
+    priv mapper: M
+}
+
+pub fn ListTransformPipe.new<P: ?Discard + ChangePipe<ListChange<T>>, T, U, M: OwnedMapper<T, U>>(
+    move upstream: P,
+    move mapper: M,
+) -> ListTransformPipe<P, T, U, M> {
+    ListTransformPipe { upstream, state: ListTransform.new<U>(), mapper }
+}
+
+pub fn ListTransformPipe.with_refresh<P: ?Discard + ChangePipe<ListChange<T>>, T, U, M: OwnedMapper<T, U>>(
+    move upstream: P,
+    move mapper: M,
+    transform_on_refresh: bool,
+) -> ListTransformPipe<P, T, U, M> {
+    ListTransformPipe { upstream, state: ListTransform.with_refresh<U>(transform_on_refresh), mapper }
+}
+
+pub fn ListTransformPipe.from_u64_fn<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    move upstream: P,
+    func: fn(T) -> u64,
+) -> ListTransformPipe<P, T, u64, FnOwnedMapper<T, u64>> {
+    ListTransformPipe.new(move upstream, FnOwnedMapper.new(func))
+}
+
+pub fn ListTransformPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T, U, M>(
+    s: ListTransformPipe<P, T, U, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListTransformPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T, U: std.Clone + std.Storable, M: std.Clone + OwnedMapper<T, U>>(
+    mut s: ListTransformPipe<P, T, U, M>,
+) -> Vec<ChangeSet<ListChange<U>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let mapper: M = s.mapper.clone()
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<U>>> = []
+    for batch in move incoming {
+        if s.state.apply_with_mapper(batch, mapper) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ChangePipe<ListChange<T>>, T, U: std.Clone + std.Storable, M: std.Clone + OwnedMapper<T, U>> ChangePipe<ListChange<U>> for ListTransformPipe<P, T, U, M> {
+    fn has_pending(s: ListTransformPipe<P, T, U, M>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ListTransformPipe<P, T, U, M>) -> Vec<ChangeSet<ListChange<U>>> fails { CollectionError } {
+        if !ChangePipe.has_pending(s.upstream) {
+            return []
+        }
+        let mapper: M = s.mapper.clone()
+        let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let out: Vec<ChangeSet<ListChange<U>>> = []
+        for batch in move incoming {
+            if s.state.apply_with_mapper(batch, mapper) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Generic ChangePipe wrapper applying CacheTransform with an OwnedMapper.
+pub linear struct CacheTransformPipe<P, K, T, U, M> {
+    priv upstream: P
+    priv state: CacheTransform<K, T, U>
+    priv mapper: M
+}
+
+pub fn CacheTransformPipe.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M: OwnedMapper<T, U>>(
+    move upstream: P,
+    move mapper: M,
+) -> CacheTransformPipe<P, K, T, U, M> {
+    CacheTransformPipe { upstream, state: CacheTransform.new<K, T, U>(), mapper }
+}
+
+pub fn CacheTransformPipe.with_refresh<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M: OwnedMapper<T, U>>(
+    move upstream: P,
+    move mapper: M,
+    transform_on_refresh: bool,
+) -> CacheTransformPipe<P, K, T, U, M> {
+    CacheTransformPipe { upstream, state: CacheTransform.with_refresh<K, T, U>(transform_on_refresh), mapper }
+}
+
+pub fn CacheTransformPipe.from_u64_fn<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+    func: fn(T) -> u64,
+) -> CacheTransformPipe<P, K, T, u64, FnOwnedMapper<T, u64>> {
+    CacheTransformPipe.new(move upstream, FnOwnedMapper.new(func))
+}
+
+pub fn CacheTransformPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M>(
+    s: CacheTransformPipe<P, K, T, U, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheTransformPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, M: std.Clone + OwnedMapper<T, U>>(
+    mut s: CacheTransformPipe<P, K, T, U, M>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let mapper: M = s.mapper.clone()
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    for batch in move incoming {
+        if s.state.apply_with_mapper(move batch, mapper) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, M: std.Clone + OwnedMapper<T, U>> ChangePipe<CacheChange<K, U>> for CacheTransformPipe<P, K, T, U, M> {
+    fn has_pending(s: CacheTransformPipe<P, K, T, U, M>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: CacheTransformPipe<P, K, T, U, M>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        if !ChangePipe.has_pending(s.upstream) {
+            return []
+        }
+        let mapper: M = s.mapper.clone()
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+        for batch in move incoming {
+            if s.state.apply_with_mapper(move batch, mapper) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Generic ChangePipe wrapper applying CacheTransformSafe with a FallibleMapper.
+pub linear struct CacheTransformSafePipe<P, K, T, U, E, M> {
+    priv upstream: P
+    priv state: CacheTransformSafe<K, T, U>
+    priv mapper: M
+    priv errors: Vec<TransformError<K, T, E>>
+}
+
+pub fn CacheTransformSafePipe.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, E, M: FallibleMapper<T, U, E>>(
+    move upstream: P,
+    move mapper: M,
+) -> CacheTransformSafePipe<P, K, T, U, E, M> {
+    CacheTransformSafePipe {
+        upstream,
+        state: CacheTransformSafe.new<K, T, U>(false),
+        mapper,
+        errors: [],
+    }
+}
+
+pub fn CacheTransformSafePipe.take_errors<P: ?Discard, K: std.Storable, T: std.Storable, U, E: std.Storable, M>(
+    mut s: CacheTransformSafePipe<P, K, T, U, E, M>,
+) -> Vec<TransformError<K, T, E>> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn CacheTransformSafePipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, E, M>(
+    s: CacheTransformSafePipe<P, K, T, U, E, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheTransformSafePipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Clone + std.Storable, M: std.Clone + FallibleMapper<T, U, E>>(
+    mut s: CacheTransformSafePipe<P, K, T, U, E, M>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let mapper: M = s.mapper.clone()
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    for batch in move incoming {
+        let (emitted, errs) = s.state.apply_with_mapper(move batch, mapper)
+        if emitted is .Some(cs) {
+            out.push(move cs)
+        }
+        for e in move errs {
+            s.errors.push(move e)
+        }
+    }
+    out
+}
+
+/// Generic ChangePipe wrapper applying ListTransformMany with an OwnedMapper<T, Vec<U>>.
+pub linear struct ListTransformManyPipe<P, T, U, M> {
+    priv upstream: P
+    priv state: ListTransformMany<U>
+    priv mapper: M
+}
+
+pub fn ListTransformManyPipe.new<P: ?Discard + ChangePipe<ListChange<T>>, T, U, M: OwnedMapper<T, Vec<U>>>(
+    move upstream: P,
+    move mapper: M,
+) -> ListTransformManyPipe<P, T, U, M> {
+    ListTransformManyPipe { upstream, state: ListTransformMany.new<U>(), mapper }
+}
+
+pub fn ListTransformManyPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T, U, M>(
+    s: ListTransformManyPipe<P, T, U, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListTransformManyPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T, U: std.Clone + std.Eq + std.Storable, M: std.Clone + OwnedMapper<T, Vec<U>>>(
+    mut s: ListTransformManyPipe<P, T, U, M>,
+) -> Vec<ChangeSet<ListChange<U>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let mapper: M = s.mapper.clone()
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<U>>> = []
+    for batch in move incoming {
+        if s.state.apply(batch, { item => clone_detached(mapper.map_owned(item)) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+/// Generic ChangePipe wrapper emitting Refresh batches whenever trigger_pipe yields a value.
+pub linear struct CacheAutoRefreshPipe<P, TP, K, T, Trig> {
+    priv upstream: P
+    priv trigger: TP
+    priv state: CacheAutoRefresh<K, T>
+    priv _marker: Option<Trig>
+}
+
+pub fn CacheAutoRefreshPipe.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, TP: ?Discard + ValuePipe<Trig>, K, T, Trig>(
+    move upstream: P,
+    move trigger: TP,
+) -> CacheAutoRefreshPipe<P, TP, K, T, Trig> {
+    CacheAutoRefreshPipe {
+        upstream,
+        trigger,
+        state: CacheAutoRefresh.new<K, T>(),
+        _marker: .None,
+    }
+}
+
+pub fn CacheAutoRefreshPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, TP: ?Discard + ValuePipe<Trig>, K, T, Trig>(
+    s: CacheAutoRefreshPipe<P, TP, K, T, Trig>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.trigger)
+}
+
+pub fn CacheAutoRefreshPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, TP: ?Discard + ValuePipe<Trig>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, Trig>(
+    mut s: CacheAutoRefreshPipe<P, TP, K, T, Trig>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move incoming {
+            out.push(s.state.apply_source(move batch))
+        }
+    }
+    if ValuePipe.has_pending(s.trigger) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.trigger) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        if !trigs.is_empty() {
+            if s.state.refresh_all() is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+    }
+    out
+}
+
+/// Generic ChangePipe wrapper emitting list Refresh batches whenever trigger_pipe yields a value.
+pub linear struct ListAutoRefreshPipe<P, TP, T, Trig> {
+    priv upstream: P
+    priv trigger: TP
+    priv state: ListAutoRefresh<T>
+    priv _marker: Option<Trig>
+}
+
+pub fn ListAutoRefreshPipe.new<P: ?Discard + ChangePipe<ListChange<T>>, TP: ?Discard + ValuePipe<Trig>, T, Trig>(
+    move upstream: P,
+    move trigger: TP,
+) -> ListAutoRefreshPipe<P, TP, T, Trig> {
+    ListAutoRefreshPipe {
+        upstream,
+        trigger,
+        state: ListAutoRefresh.new<T>(),
+        _marker: .None,
+    }
+}
+
+pub fn ListAutoRefreshPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, TP: ?Discard + ValuePipe<Trig>, T, Trig>(
+    s: ListAutoRefreshPipe<P, TP, T, Trig>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.trigger)
+}
+
+pub fn ListAutoRefreshPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, TP: ?Discard + ValuePipe<Trig>, T: std.Clone, Trig>(
+    mut s: ListAutoRefreshPipe<P, TP, T, Trig>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move incoming {
+            out.push(s.state.apply_source(move batch))
+        }
+    }
+    if ValuePipe.has_pending(s.trigger) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.trigger) catch {
+            re => match re {
+                .Disposed => fail .Disposed
+                _ => fail .Poisoned
+            }
+        }
+        if !trigs.is_empty() {
+            if s.state.refresh_all() is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+    }
+    out
+}

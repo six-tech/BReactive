@@ -1,0 +1,655 @@
+namespace breactive
+
+// ============================================================================
+// Reference-counted distinct value tracker (exact parity with distinct.rs)
+// ============================================================================
+
+/// Tracks reference counts and insertion order of distinct values.
+pub struct DistinctCounts<V> {
+    priv counts: Map<V, u64>
+    priv order: Vec<V>
+}
+
+pub fn DistinctCounts.new<V>() -> DistinctCounts<V> {
+    DistinctCounts {
+        counts: Map.new<V, u64>(),
+        order: [],
+    }
+}
+
+pub fn DistinctCounts.len<V>(d: DistinctCounts<V>) -> u64 {
+    d.order.len()
+}
+
+pub fn DistinctCounts.is_empty<V>(d: DistinctCounts<V>) -> bool {
+    d.order.is_empty()
+}
+
+pub fn DistinctCounts.contains<V: std.Eq + std.Hash>(d: DistinctCounts<V>, value: V) -> bool {
+    d.counts.contains(value)
+}
+
+pub fn DistinctCounts.count_of<V: std.Eq + std.Hash>(d: DistinctCounts<V>, value: V) -> u64 {
+    d.counts.get_cloned(value) ?? 0
+}
+
+pub fn DistinctCounts.values<V: std.Clone>(d: DistinctCounts<V>) -> Vec<V> {
+    d.order.clone()
+}
+
+priv fn op_distinct_add<V: std.Clone + std.Eq + std.Hash>(
+    mut d: DistinctCounts<V>,
+    move value: V,
+    mut changes: Vec<ListChange<V>>,
+) {
+    let next_count: u64 = (d.counts.get_cloned(value) ?? 0) + 1
+    d.counts.insert(value.clone(), next_count)
+    if next_count == 1 {
+        let idx: u64 = d.order.len()
+        d.order.push(value.clone())
+        changes.push(.Add { index: idx, item: move value })
+    }
+}
+
+priv fn op_distinct_remove<V: std.Clone + std.Eq + std.Hash>(
+    mut d: DistinctCounts<V>,
+    value: V,
+    mut changes: Vec<ListChange<V>>,
+) {
+    let .Some(cur) = d.counts.get_cloned(value) else {
+        return
+    }
+    let next_count: u64 = std.u64.saturating_sub(cur, 1)
+    if next_count > 0 {
+        d.counts.insert(value.clone(), next_count)
+        return
+    }
+    let _rm: Option<u64> = d.counts.remove(value)
+    let n: u64 = d.order.len()
+    for i in 0..n {
+        if d.order[i] == value {
+            if d.order.try_remove(i) is .Some(old) {
+                changes.push(.Remove { index: i, old: move old })
+            }
+            return
+        }
+    }
+}
+
+priv fn op_distinct_clear<V: std.Clone + std.Storable>(
+    mut d: DistinctCounts<V>,
+    mut changes: Vec<ListChange<V>>,
+) {
+    if d.order.is_empty() {
+        return
+    }
+    let old: Vec<V> = std.mem.take(mut d.order)
+    d.counts.clear()
+    changes.push(.Clear { old: move old })
+}
+
+// ============================================================================
+// Layer A: ListDistinct & CacheDistinct affine state machines
+// ============================================================================
+
+/// Reference-counted distinct projection over a list stream.
+pub struct ListDistinct<V> {
+    priv values: Vec<V>
+    priv distinct: DistinctCounts<V>
+    priv version: u64
+    priv scratch: Vec<ListChange<V>>
+}
+
+pub fn ListDistinct.new<V>() -> ListDistinct<V> {
+    ListDistinct {
+        values: [],
+        distinct: DistinctCounts.new<V>(),
+        version: 0,
+        scratch: [],
+    }
+}
+
+pub fn ListDistinct.distinct_values<V: std.Clone>(st: ListDistinct<V>) -> Vec<V> {
+    st.distinct.values()
+}
+
+pub fn ListDistinct.count_of<V: std.Eq + std.Hash>(st: ListDistinct<V>, value: V) -> u64 {
+    st.distinct.count_of(value)
+}
+
+pub fn ListDistinct.apply<T, V: std.Clone + std.Eq + std.Hash + std.Storable>(
+    mut st: ListDistinct<V>,
+    batch: ChangeSet<ListChange<T>>,
+    selector: T -> V,
+) -> Option<ChangeSet<ListChange<V>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let val: V = selector(item)
+                let n: u64 = st.values.len()
+                let idx: u64 = if index < n { index } else { n }
+                let _ok: bool = try {
+                    st.values.insert(idx, val.clone())?
+                    true
+                } catch { NotFound { .. } => false }
+                op_distinct_add(mut st.distinct, move val, mut st.scratch)
+            }
+            .AddRange { index, items } => {
+                let n: u64 = st.values.len()
+                let idx: u64 = if index < n { index } else { n }
+                let off: u64 = 0
+                for item in items {
+                    let val: V = selector(item)
+                    op_distinct_add(mut st.distinct, val.clone(), mut st.scratch)
+                    let _ok: bool = try {
+                        st.values.insert(idx + off, move val)?
+                        true
+                    } catch { NotFound { .. } => false }
+                    off += 1
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < st.values.len() {
+                    let next_val: V = selector(new)
+                    let prev_val: V = std.mem.replace(mut st.values[index], next_val.clone())
+                    if prev_val != next_val {
+                        op_distinct_remove(mut st.distinct, prev_val, mut st.scratch)
+                        op_distinct_add(mut st.distinct, move next_val, mut st.scratch)
+                    }
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.values.len() {
+                    let next_val: V = selector(item)
+                    let prev_val: V = std.mem.replace(mut st.values[index], next_val.clone())
+                    if prev_val != next_val {
+                        op_distinct_remove(mut st.distinct, prev_val, mut st.scratch)
+                        op_distinct_add(mut st.distinct, move next_val, mut st.scratch)
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.values.len()
+                if from < n && to < n && from != to {
+                    if st.values.try_remove(from) is .Some(val) {
+                        let dst: u64 = if to < st.values.len() { to } else { st.values.len() }
+                        let _ok: bool = try {
+                            st.values.insert(dst, move val)?
+                            true
+                        } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.values.len() {
+                    if st.values.try_remove(index) is .Some(prev) {
+                        op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.values.len()
+                if index < n && !old.is_empty() {
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    for i in index..end_idx {
+                        op_distinct_remove(mut st.distinct, st.values[i].clone(), mut st.scratch)
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.values.swap(index + i, end_idx + i)
+                    }
+                    st.values.truncate(n - rem_len)
+                }
+            }
+            .Clear { .. } => {
+                st.values.clear()
+                op_distinct_clear(mut st.distinct, mut st.scratch)
+            }
+        }
+    }
+    if batch.version > st.version {
+        st.version = batch.version
+    } else if !st.scratch.is_empty() {
+        st.version = std.u64.saturating_add(st.version, 1)
+    }
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<V>> = Vec.with_capacity<ListChange<V>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+/// Reference-counted distinct projection over a keyed cache stream.
+pub struct CacheDistinct<K, V> {
+    priv values_by_key: Map<K, V>
+    priv distinct: DistinctCounts<V>
+    priv version: u64
+    priv scratch: Vec<ListChange<V>>
+}
+
+pub fn CacheDistinct.new<K, V>() -> CacheDistinct<K, V> {
+    CacheDistinct {
+        values_by_key: Map.new<K, V>(),
+        distinct: DistinctCounts.new<V>(),
+        version: 0,
+        scratch: [],
+    }
+}
+
+pub fn CacheDistinct.distinct_values<K, V: std.Clone>(st: CacheDistinct<K, V>) -> Vec<V> {
+    st.distinct.values()
+}
+
+pub fn CacheDistinct.count_of<K, V: std.Eq + std.Hash>(st: CacheDistinct<K, V>, value: V) -> u64 {
+    st.distinct.count_of(value)
+}
+
+pub fn CacheDistinct.apply<K: std.Clone + std.Eq + std.Hash, T, V: std.Clone + std.Eq + std.Hash + std.Storable>(
+    mut st: CacheDistinct<K, V>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    selector: T -> V,
+) -> Option<ChangeSet<ListChange<V>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, .. } => {
+                let val: V = selector(current)
+                if st.values_by_key.replace(key.clone(), val.clone()) is .Some(prev) {
+                    op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                }
+                op_distinct_add(mut st.distinct, move val, mut st.scratch)
+            }
+            .Update { key, current, .. } => {
+                let val: V = selector(current)
+                match st.values_by_key.replace(key.clone(), val.clone()) {
+                    .Some(prev) => {
+                        if prev != val {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                            op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                        }
+                    }
+                    .None => op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                }
+            }
+            .Refresh { key, current, .. } => {
+                let val: V = selector(current)
+                match st.values_by_key.replace(key.clone(), val.clone()) {
+                    .Some(prev) => {
+                        if prev != val {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                            op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                        }
+                    }
+                    .None => op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                }
+            }
+            .Move { key, current, .. } => {
+                let val: V = selector(current)
+                match st.values_by_key.replace(key.clone(), val.clone()) {
+                    .Some(prev) => {
+                        if prev != val {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                            op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                        }
+                    }
+                    .None => op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                }
+            }
+            .Remove { key, .. } => {
+                if st.values_by_key.remove(key) is .Some(prev) {
+                    op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    st.values_by_key.clear()
+                    op_distinct_clear(mut st.distinct, mut st.scratch)
+                } else {
+                    for entry in previous {
+                        if st.values_by_key.remove(entry.key) is .Some(prev) {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if batch.version > st.version {
+        st.version = batch.version
+    } else if !st.scratch.is_empty() {
+        st.version = std.u64.saturating_add(st.version, 1)
+    }
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<V>> = Vec.with_capacity<ListChange<V>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+/// Applies a list distinct batch using an OwnedMapper directly (zero-closure Layer B helper).
+pub fn ListDistinct.apply_with_selector<T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: OwnedMapper<T, V>>(
+    mut st: ListDistinct<V>,
+    batch: ChangeSet<ListChange<T>>,
+    selector: S,
+) -> Option<ChangeSet<ListChange<V>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let val: V = clone_detached(selector.map_owned(item))
+                let n: u64 = st.values.len()
+                let idx: u64 = if index < n { index } else { n }
+                let _ok: bool = try {
+                    st.values.insert(idx, val.clone())?
+                    true
+                } catch { NotFound { .. } => false }
+                op_distinct_add(mut st.distinct, move val, mut st.scratch)
+            }
+            .AddRange { index, items } => {
+                let n: u64 = st.values.len()
+                let idx: u64 = if index < n { index } else { n }
+                let off: u64 = 0
+                for item in items {
+                    let val: V = clone_detached(selector.map_owned(item))
+                    op_distinct_add(mut st.distinct, val.clone(), mut st.scratch)
+                    let _ok: bool = try {
+                        st.values.insert(idx + off, move val)?
+                        true
+                    } catch { NotFound { .. } => false }
+                    off += 1
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < st.values.len() {
+                    let next_val: V = clone_detached(selector.map_owned(new))
+                    let prev_val: V = std.mem.replace(mut st.values[index], next_val.clone())
+                    if prev_val != next_val {
+                        op_distinct_remove(mut st.distinct, prev_val, mut st.scratch)
+                        op_distinct_add(mut st.distinct, move next_val, mut st.scratch)
+                    }
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.values.len() {
+                    let next_val: V = clone_detached(selector.map_owned(item))
+                    let prev_val: V = std.mem.replace(mut st.values[index], next_val.clone())
+                    if prev_val != next_val {
+                        op_distinct_remove(mut st.distinct, prev_val, mut st.scratch)
+                        op_distinct_add(mut st.distinct, move next_val, mut st.scratch)
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = st.values.len()
+                if from < n && to < n && from != to {
+                    if st.values.try_remove(from) is .Some(val) {
+                        let dst: u64 = if to < st.values.len() { to } else { st.values.len() }
+                        let _ok: bool = try {
+                            st.values.insert(dst, move val)?
+                            true
+                        } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < st.values.len() {
+                    if st.values.try_remove(index) is .Some(prev) {
+                        op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                    }
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = st.values.len()
+                if index < n && !old.is_empty() {
+                    let raw_end: u64 = std.u64.saturating_add(index, old.len())
+                    let end_idx: u64 = if raw_end < n { raw_end } else { n }
+                    for i in index..end_idx {
+                        op_distinct_remove(mut st.distinct, st.values[i].clone(), mut st.scratch)
+                    }
+                    let rem_len: u64 = end_idx - index
+                    let shift: u64 = n - end_idx
+                    for i in 0..shift {
+                        st.values.swap(index + i, end_idx + i)
+                    }
+                    st.values.truncate(n - rem_len)
+                }
+            }
+            .Clear { .. } => {
+                st.values.clear()
+                op_distinct_clear(mut st.distinct, mut st.scratch)
+            }
+        }
+    }
+    if batch.version > st.version {
+        st.version = batch.version
+    } else if !st.scratch.is_empty() {
+        st.version = std.u64.saturating_add(st.version, 1)
+    }
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<V>> = Vec.with_capacity<ListChange<V>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+/// Applies a cache distinct batch using an OwnedMapper directly (zero-closure Layer B helper).
+pub fn CacheDistinct.apply_with_selector<K: std.Clone + std.Eq + std.Hash, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: OwnedMapper<T, V>>(
+    mut st: CacheDistinct<K, V>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    selector: S,
+) -> Option<ChangeSet<ListChange<V>>> from {} {
+    st.scratch.clear()
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, .. } => {
+                let val: V = clone_detached(selector.map_owned(current))
+                if st.values_by_key.replace(key.clone(), val.clone()) is .Some(prev) {
+                    op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                }
+                op_distinct_add(mut st.distinct, move val, mut st.scratch)
+            }
+            .Update { key, current, .. } => {
+                let val: V = clone_detached(selector.map_owned(current))
+                match st.values_by_key.replace(key.clone(), val.clone()) {
+                    .Some(prev) => {
+                        if prev != val {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                            op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                        }
+                    }
+                    .None => op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                }
+            }
+            .Refresh { key, current, .. } => {
+                let val: V = clone_detached(selector.map_owned(current))
+                match st.values_by_key.replace(key.clone(), val.clone()) {
+                    .Some(prev) => {
+                        if prev != val {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                            op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                        }
+                    }
+                    .None => op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                }
+            }
+            .Move { key, current, .. } => {
+                let val: V = clone_detached(selector.map_owned(current))
+                match st.values_by_key.replace(key.clone(), val.clone()) {
+                    .Some(prev) => {
+                        if prev != val {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                            op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                        }
+                    }
+                    .None => op_distinct_add(mut st.distinct, move val, mut st.scratch)
+                }
+            }
+            .Remove { key, .. } => {
+                if st.values_by_key.remove(key) is .Some(prev) {
+                    op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    st.values_by_key.clear()
+                    op_distinct_clear(mut st.distinct, mut st.scratch)
+                } else {
+                    for entry in previous {
+                        if st.values_by_key.remove(entry.key) is .Some(prev) {
+                            op_distinct_remove(mut st.distinct, prev, mut st.scratch)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if batch.version > st.version {
+        st.version = batch.version
+    } else if !st.scratch.is_empty() {
+        st.version = std.u64.saturating_add(st.version, 1)
+    }
+    if st.scratch.is_empty() {
+        return .None
+    }
+    let out: Vec<ListChange<V>> = Vec.with_capacity<ListChange<V>>(st.scratch.len())
+    for ch in st.scratch {
+        out.push(clone_detached(ch))
+    }
+    st.scratch.clear()
+    .Some(ChangeSet.new(move out, st.version))
+}
+
+// ============================================================================
+// Layer B: ChangePipe adapters (Proposition 3 Dual API)
+// ============================================================================
+
+/// Generic ChangePipe wrapper emitting distinct projected values of a list stream.
+pub linear struct ListDistinctPipe<P, T, V, S> {
+    priv upstream: P
+    priv state: ListDistinct<V>
+    priv selector: S
+}
+
+pub fn ListDistinctPipe.new<P: ?Discard + ChangePipe<ListChange<T>>, T, V, S: OwnedMapper<T, V>>(
+    move upstream: P,
+    move selector: S,
+) -> ListDistinctPipe<P, T, V, S> {
+    ListDistinctPipe { upstream, state: ListDistinct.new<V>(), selector }
+}
+
+pub fn ListDistinctPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T, V, S>(
+    s: ListDistinctPipe<P, T, V, S>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListDistinctPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>>(
+    mut s: ListDistinctPipe<P, T, V, S>,
+) -> Vec<ChangeSet<ListChange<V>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let sel: S = s.selector.clone()
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<V>>> = []
+    for batch in move incoming {
+        if s.state.apply_with_selector(batch, sel) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ChangePipe<ListChange<T>>, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>> ChangePipe<ListChange<V>> for ListDistinctPipe<P, T, V, S> {
+    fn has_pending(s: ListDistinctPipe<P, T, V, S>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ListDistinctPipe<P, T, V, S>) -> Vec<ChangeSet<ListChange<V>>> fails { CollectionError } {
+        if !ChangePipe.has_pending(s.upstream) {
+            return []
+        }
+        let sel: S = s.selector.clone()
+        let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let out: Vec<ChangeSet<ListChange<V>>> = []
+        for batch in move incoming {
+            if s.state.apply_with_selector(batch, sel) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Generic ChangePipe wrapper emitting distinct projected values of a cache stream.
+pub linear struct CacheDistinctPipe<P, K, T, V, S> {
+    priv upstream: P
+    priv state: CacheDistinct<K, V>
+    priv selector: S
+}
+
+pub fn CacheDistinctPipe.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, V, S: OwnedMapper<T, V>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheDistinctPipe<P, K, T, V, S> {
+    CacheDistinctPipe { upstream, state: CacheDistinct.new<K, V>(), selector }
+}
+
+pub fn CacheDistinctPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, V, S>(
+    s: CacheDistinctPipe<P, K, T, V, S>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheDistinctPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>>(
+    mut s: CacheDistinctPipe<P, K, T, V, S>,
+) -> Vec<ChangeSet<ListChange<V>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let sel: S = s.selector.clone()
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<V>>> = []
+    for batch in move incoming {
+        if s.state.apply_with_selector(batch, sel) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>> ChangePipe<ListChange<V>> for CacheDistinctPipe<P, K, T, V, S> {
+    fn has_pending(s: CacheDistinctPipe<P, K, T, V, S>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: CacheDistinctPipe<P, K, T, V, S>) -> Vec<ChangeSet<ListChange<V>>> fails { CollectionError } {
+        if !ChangePipe.has_pending(s.upstream) {
+            return []
+        }
+        let sel: S = s.selector.clone()
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let out: Vec<ChangeSet<ListChange<V>>> = []
+        for batch in move incoming {
+            if s.state.apply_with_selector(batch, sel) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}

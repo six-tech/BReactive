@@ -1,0 +1,745 @@
+namespace breactive
+
+/// Synchronous resource cleanup hook for dispose_many.
+pub trait DisposeItem {
+    fn dispose(item: Self)
+}
+
+/// Asynchronous resource cleanup hook executed concurrently on std.tasks workers by async_dispose_many.
+pub trait AsyncDisposeItem {
+    fn dispose_async(item: Self)
+}
+
+/// Fallible asynchronous cleanup hook so one failing finalizer never blocks later ones.
+pub trait FallibleAsyncDisposeItem {
+    fn try_dispose_async(item: Self) -> Result<(), ReactiveError>
+}
+
+/// Evaluation hook called by eval / invoke_evaluate before forwarding a Refresh change.
+pub trait EvaluateItem {
+    fn evaluate(item: Self)
+}
+
+/// Value emitted by an item's stream paired with the item itself.
+@derive(Copy, Eq, Hash, Show)
+pub struct ItemValue<T, U> {
+    pub item: T
+    pub value: U
+}
+
+pub fn ItemValue.new<T, U>(move item: T, move value: U) -> ItemValue<T, U> {
+    ItemValue { item, value }
+}
+
+/// Value emitted by an item's stream paired with its key and item.
+@derive(Copy, Eq, Hash, Show)
+pub struct KeyedItemValue<K, T, U> {
+    pub key: K
+    pub item: T
+    pub value: U
+}
+
+pub fn KeyedItemValue.new<K, T, U>(move key: K, move item: T, move value: U) -> KeyedItemValue<K, T, U> {
+    KeyedItemValue { key, item, value }
+}
+
+/// Summary returned by async_dispose_batch after all queued finalizers finish.
+@derive(Copy, Eq, Show)
+pub struct AsyncDisposeResult {
+    pub succeeded: u64
+    pub failed: u64
+}
+
+pub fn AsyncDisposeResult.new(succeeded: u64, failed: u64) -> AsyncDisposeResult {
+    AsyncDisposeResult { succeeded, failed }
+}
+
+// ---------- Layer A: Lifecycle & disposal state machines ----------
+
+/// Tracks live list items for dispose_many / dispose_many_by.
+/// Returns removed or replaced-unequal items so callers dispose them AFTER forwarding the batch.
+pub struct ListDisposeState<T> {
+    priv tracked: Vec<T>
+}
+
+pub fn ListDisposeState.new<T>() -> ListDisposeState<T> {
+    ListDisposeState { tracked: [] }
+}
+
+pub fn ListDisposeState.len<T>(s: ListDisposeState<T>) -> u64 {
+    s.tracked.len()
+}
+
+pub fn ListDisposeState.apply_batch_by<T: std.Clone + std.Storable>(
+    mut s: ListDisposeState<T>,
+    batch: ChangeSet<ListChange<T>>,
+    same_item: (T, T) -> bool,
+) -> Vec<T> {
+    let removed: Vec<T> = []
+    for change in batch.changes {
+        match change {
+            .Add { index, item } => {
+                let n: u64 = s.tracked.len()
+                let idx: u64 = if index < n { index } else { n }
+                let cloned_item: T = item.clone()
+                lifecycle_insert_clamped(mut s.tracked, idx, move cloned_item)
+            }
+            .AddRange { index, items } => {
+                let n: u64 = s.tracked.len()
+                let idx: u64 = if index < n { index } else { n }
+                let offset: u64 = 0
+                for item in items {
+                    let cloned_item: T = item.clone()
+                    lifecycle_insert_clamped(mut s.tracked, idx + offset, move cloned_item)
+                    offset += 1
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < s.tracked.len() {
+                    let prev: T = std.mem.replace(mut s.tracked[index], new.clone())
+                    if !same_item(prev, new) {
+                        removed.push(move prev)
+                    }
+                }
+            }
+            .Move { from, to, .. } => {
+                let n: u64 = s.tracked.len()
+                if from < n && to < n && from != to {
+                    if s.tracked.try_remove(from) is .Some(item) {
+                        lifecycle_insert_clamped(mut s.tracked, to, move item)
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if s.tracked.try_remove(index) is .Some(prev) {
+                    removed.push(move prev)
+                }
+            }
+            .RemoveRange { index, old } => {
+                let n: u64 = s.tracked.len()
+                if index < n {
+                    let end_idx: u64 = std.u64.saturating_add(index, old.len())
+                    let clamped: u64 = if end_idx < n { end_idx } else { n }
+                    let rem: u64 = clamped - index
+                    for i in index..clamped {
+                        removed.push(s.tracked[i].clone())
+                    }
+                    let shift: u64 = n - clamped
+                    for i in 0..shift {
+                        s.tracked.swap(index + i, clamped + i)
+                    }
+                    s.tracked.truncate(n - rem)
+                }
+            }
+            .Refresh { .. } => {}
+            .Clear { .. } => {
+                let all: Vec<T> = std.mem.take(mut s.tracked)
+                Vec.append_move(mut removed, move all)
+            }
+        }
+    }
+    removed
+}
+
+priv fn lifecycle_insert_clamped<T>(mut v: Vec<T>, index: u64, move item: T) {
+    let n: u64 = v.len()
+    let at: u64 = if index < n { index } else { n }
+    v.push(move item)
+    loop (i: u64 = n) {
+        if i <= at {
+            break
+        }
+        v.swap(i, i - 1)
+        continue(i - 1)
+    }
+}
+
+pub fn ListDisposeState.take_remaining<T: std.Storable>(mut s: ListDisposeState<T>) -> Vec<T> {
+    std.mem.take(mut s.tracked)
+}
+
+/// Tracks live cache entries for dispose_many / async_dispose_many.
+pub struct CacheDisposeState<K, T> {
+    priv tracked: Map<K, T>
+    priv order: KeyOrder<K>
+}
+
+pub fn CacheDisposeState.new<K, T>() -> CacheDisposeState<K, T> {
+    CacheDisposeState {
+        tracked: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+    }
+}
+
+pub fn CacheDisposeState.len<K, T>(s: CacheDisposeState<K, T>) -> u64 {
+    s.tracked.len()
+}
+
+pub fn CacheDisposeState.apply_batch_by<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheDisposeState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    same_item: (T, T) -> bool,
+) -> Vec<CacheEntry<K, T>> {
+    let removed: Vec<CacheEntry<K, T>> = []
+    for change in batch.changes {
+        match change {
+            .Add { key, current, .. } | .Update { key, current, .. } => {
+                if s.tracked.replace(key.clone(), current.clone()) is .Some(prev) {
+                    if !same_item(prev, current) {
+                        removed.push(CacheEntry.new(key.clone(), move prev))
+                    }
+                } else {
+                    let _p: u64 = s.order.push(key.clone())
+                }
+            }
+            .Remove { key, .. } => {
+                if s.tracked.remove(key) is .Some(prev) {
+                    let _ro: Option<u64> = s.order.remove(key)
+                    removed.push(CacheEntry.new(key.clone(), move prev))
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    let n: u64 = s.order.len()
+                    for i in 0..n {
+                        if s.order.get_view(i) is .Some(kv) {
+                            if s.tracked.remove(kv) is .Some(prev) {
+                                removed.push(CacheEntry.new(clone_detached(kv), move prev))
+                            }
+                        }
+                    }
+                    s.tracked.clear()
+                    s.order.clear()
+                } else {
+                    for entry in previous {
+                        if s.tracked.remove(entry.key) is .Some(prev) {
+                            let _ro: Option<u64> = s.order.remove(entry.key)
+                            removed.push(CacheEntry.new(entry.key.clone(), move prev))
+                        }
+                    }
+                }
+            }
+            .Refresh { .. } | .Move { .. } => {}
+        }
+    }
+    removed
+}
+
+pub fn CacheDisposeState.take_remaining<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Storable>(
+    mut s: CacheDisposeState<K, T>,
+) -> Vec<CacheEntry<K, T>> {
+    let out: Vec<CacheEntry<K, T>> = []
+    let n: u64 = s.order.len()
+    for i in 0..n {
+        if s.order.get_view(i) is .Some(kv) {
+            if s.tracked.remove(kv) is .Some(prev) {
+                out.push(CacheEntry.new(clone_detached(kv), move prev))
+            }
+        }
+    }
+    s.tracked.clear()
+    s.order.clear()
+    out
+}
+
+// ---------- Layer A: Inline lifecycle hook helpers ----------
+
+pub fn on_list_item_added<T>(move batch: ChangeSet<ListChange<T>>, action: T -> ()) -> ChangeSet<ListChange<T>> {
+    for change in batch.changes {
+        match change {
+            .Add { item, .. } => action(item)
+            .AddRange { items, .. } => {
+                for item in items {
+                    action(item)
+                }
+            }
+            _ => {}
+        }
+    }
+    move batch
+}
+
+pub fn on_list_item_removed<T>(move batch: ChangeSet<ListChange<T>>, action: T -> ()) -> ChangeSet<ListChange<T>> {
+    for change in batch.changes {
+        match change {
+            .Remove { old, .. } => action(old)
+            .RemoveRange { old, .. } | .Clear { old } => {
+                for item in old {
+                    action(item)
+                }
+            }
+            _ => {}
+        }
+    }
+    move batch
+}
+
+pub fn on_list_item_refreshed<T>(move batch: ChangeSet<ListChange<T>>, action: T -> ()) -> ChangeSet<ListChange<T>> {
+    for change in batch.changes {
+        if change is .Refresh { item, .. } {
+            action(item)
+        }
+    }
+    move batch
+}
+
+pub fn on_cache_item_added<K, T>(
+    move batch: ChangeSet<CacheChange<K, T>>,
+    action: (T, K) -> (),
+) -> ChangeSet<CacheChange<K, T>> {
+    for change in batch.changes {
+        if change is .Add { key, current, .. } {
+            action(current, key)
+        }
+    }
+    move batch
+}
+
+pub fn on_cache_item_updated<K, T>(
+    move batch: ChangeSet<CacheChange<K, T>>,
+    action: (T, T, K) -> (),
+) -> ChangeSet<CacheChange<K, T>> {
+    for change in batch.changes {
+        if change is .Update { key, current, previous, .. } {
+            action(current, previous, key)
+        }
+    }
+    move batch
+}
+
+pub fn on_cache_item_removed<K, T>(
+    move batch: ChangeSet<CacheChange<K, T>>,
+    action: (T, K) -> (),
+) -> ChangeSet<CacheChange<K, T>> {
+    for change in batch.changes {
+        match change {
+            .Remove { key, previous, .. } => action(previous, key)
+            .Clear { previous } => {
+                for entry in previous {
+                    action(entry.value, entry.key)
+                }
+            }
+            _ => {}
+        }
+    }
+    move batch
+}
+
+pub fn on_cache_item_refreshed<K, T>(
+    move batch: ChangeSet<CacheChange<K, T>>,
+    action: (T, K) -> (),
+) -> ChangeSet<CacheChange<K, T>> {
+    for change in batch.changes {
+        if change is .Refresh { key, current, .. } {
+            action(current, key)
+        }
+    }
+    move batch
+}
+
+/// Calls evaluate(current, key) before returning the batch for Refresh changes only.
+pub fn invoke_cache_evaluate_with<K, T>(
+    move batch: ChangeSet<CacheChange<K, T>>,
+    evaluate: (T, K) -> (),
+) -> ChangeSet<CacheChange<K, T>> {
+    for change in batch.changes {
+        if change is .Refresh { key, current, .. } {
+            evaluate(current, key)
+        }
+    }
+    move batch
+}
+
+/// Calls EvaluateItem.evaluate on each refreshed item before returning the batch.
+pub fn eval_cache_batch<K, T: EvaluateItem>(move batch: ChangeSet<CacheChange<K, T>>) -> ChangeSet<CacheChange<K, T>> {
+    invoke_cache_evaluate_with(move batch) { item, _k => EvaluateItem.evaluate(item) }
+}
+
+/// Calls EvaluateItem.evaluate on each refreshed list item before returning the batch.
+pub fn eval_list_batch<T: EvaluateItem>(move batch: ChangeSet<ListChange<T>>) -> ChangeSet<ListChange<T>> {
+    for change in batch.changes {
+        if change is .Refresh { item, .. } {
+            EvaluateItem.evaluate(item)
+        }
+    }
+    move batch
+}
+
+priv fn take_dispose_slot<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    shared_slots: Shared<Mutex<Vec<Option<CacheEntry<K, T>>>>>,
+    idx: u64,
+) -> Option<CacheEntry<K, T>> {
+    let ch: std.sync.Channel<Option<CacheEntry<K, T>>> = std.sync.Channel.new<Option<CacheEntry<K, T>>>(1)
+    Shared.with_mutex(shared_slots) { mut vec =>
+        let item: Option<CacheEntry<K, T>> = std.mem.take(mut vec[idx])
+        let _sr: std.Result<(), std.sync.SendError<Option<CacheEntry<K, T>>>> = ch.try_send(move item)
+    }
+    let taken: Option<CacheEntry<K, T>> = match ch.try_recv() {
+        .Ok(v) => move v
+        .Err(_) => .None
+    }
+    std.sync.Channel.release(move ch)
+    move taken
+}
+
+priv fn bump_dispose_counter(counter: Shared<std.sync.CachePadded<Atomic<u64>>>) {
+    let _c: u64 = counter.with { p => p.value.fetch_add(1, .AcqRel) }
+}
+
+/// Runs AsyncDisposeItem.dispose_async concurrently over items via std.tasks.for_n_unordered.
+pub fn async_dispose_many<K: std.Portable + std.Storable, T: AsyncDisposeItem + std.Portable + std.Storable>(
+    move items: Vec<CacheEntry<K, T>>,
+    max_concurrency: u64,
+) -> AsyncDisposeResult needs { std.tasks.Tasks } {
+    let n: u64 = items.len()
+    if n == 0 {
+        return AsyncDisposeResult.new(0, 0)
+    }
+    let workers: u64 = if max_concurrency == 0 { 1 } else { max_concurrency }
+    let slots: Vec<Option<CacheEntry<K, T>>> = Vec.with_capacity<Option<CacheEntry<K, T>>>(n)
+    for entry in move items {
+        slots.push(.Some(move entry))
+    }
+    let shared_slots: Shared<Mutex<Vec<Option<CacheEntry<K, T>>>>> = Shared.new_mutex(move slots)
+    let done_count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    std.tasks.for_n_unordered(n, workers) { i =>
+        let taken: Option<CacheEntry<K, T>> = take_dispose_slot(shared_slots, i)
+        if taken is .Some(entry) {
+            AsyncDisposeItem.dispose_async(entry.value)
+            bump_dispose_counter(done_count)
+        }
+    }
+    let succeeded: u64 = done_count.with { p => p.value.load(.Acquire) }
+    Shared.release_mutex(move shared_slots)
+    Shared.release(move done_count)
+    AsyncDisposeResult.new(succeeded, 0)
+}
+
+/// Runs FallibleAsyncDisposeItem.try_dispose_async concurrently so one failure never stops later finalizers.
+pub fn async_dispose_many_fallible<K: std.Portable + std.Storable, T: FallibleAsyncDisposeItem + std.Portable + std.Storable>(
+    move items: Vec<CacheEntry<K, T>>,
+    max_concurrency: u64,
+) -> AsyncDisposeResult needs { std.tasks.Tasks } {
+    let n: u64 = items.len()
+    if n == 0 {
+        return AsyncDisposeResult.new(0, 0)
+    }
+    let workers: u64 = if max_concurrency == 0 { 1 } else { max_concurrency }
+    let slots: Vec<Option<CacheEntry<K, T>>> = Vec.with_capacity<Option<CacheEntry<K, T>>>(n)
+    for entry in move items {
+        slots.push(.Some(move entry))
+    }
+    let shared_slots: Shared<Mutex<Vec<Option<CacheEntry<K, T>>>>> = Shared.new_mutex(move slots)
+    let ok_count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let err_count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    std.tasks.for_n_unordered(n, workers) { i =>
+        let taken: Option<CacheEntry<K, T>> = take_dispose_slot(shared_slots, i)
+        if taken is .Some(entry) {
+            match FallibleAsyncDisposeItem.try_dispose_async(entry.value) {
+                .Ok(_) => bump_dispose_counter(ok_count)
+                .Err(_) => bump_dispose_counter(err_count)
+            }
+        }
+    }
+    let succeeded: u64 = ok_count.with { p => p.value.load(.Acquire) }
+    let failed: u64 = err_count.with { p => p.value.load(.Acquire) }
+    Shared.release_mutex(move shared_slots)
+    Shared.release(move ok_count)
+    Shared.release(move err_count)
+    AsyncDisposeResult.new(succeeded, failed)
+}
+
+// ---------- Layer B: ChangePipe wrappers ----------
+
+pub linear struct ListDisposePipe<T, P> {
+    priv pipe: P
+    priv state: ListDisposeState<T>
+    priv pending_dispose: Vec<T>
+}
+
+pub fn ListDisposePipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListDisposePipe<T, P> {
+    ListDisposePipe {
+        pipe,
+        state: ListDisposeState.new<T>(),
+        pending_dispose: [],
+    }
+}
+
+pub fn ListDisposePipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListDisposePipe<T, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+/// Polls batches and disposes removed or replaced-unequal items AFTER pulling each batch.
+pub fn ListDisposePipe.poll<T: DisposeItem + std.Clone + std.Eq + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListDisposePipe<T, P>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move batches {
+        let removed: Vec<T> = p.state.apply_batch_by(batch, { a, b => a == b })
+        out.push(move batch)
+        for item in removed {
+            DisposeItem.dispose(item)
+        }
+    }
+    out
+}
+
+/// Polls batches without disposing immediately, staging disposed items for the caller to drain.
+pub fn ListDisposePipe.poll_collecting<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListDisposePipe<T, P>,
+    same_item: (T, T) -> bool,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move batches {
+        let removed: Vec<T> = p.state.apply_batch_by(batch, same_item)
+        Vec.append_move(mut p.pending_dispose, move removed)
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn ListDisposePipe.drain_disposed<T: std.Storable, P: ?Discard>(mut p: ListDisposePipe<T, P>) -> Vec<T> {
+    std.mem.take(mut p.pending_dispose)
+}
+
+pub fn ListDisposePipe.close<T: DisposeItem + std.Storable, P: ?Discard>(move p: ListDisposePipe<T, P>) -> P {
+    let ListDisposePipe { pipe, state, pending_dispose } = p
+    for item in pending_dispose {
+        DisposeItem.dispose(item)
+    }
+    for item in state.take_remaining() {
+        DisposeItem.dispose(item)
+    }
+    move pipe
+}
+
+pub linear struct CacheDisposePipe<K, T, P> {
+    priv pipe: P
+    priv state: CacheDisposeState<K, T>
+    priv pending_dispose: Vec<CacheEntry<K, T>>
+}
+
+pub fn CacheDisposePipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheDisposePipe<K, T, P> {
+    CacheDisposePipe {
+        pipe,
+        state: CacheDisposeState.new<K, T>(),
+        pending_dispose: [],
+    }
+}
+
+pub fn CacheDisposePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheDisposePipe<K, T, P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheDisposePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: DisposeItem + std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheDisposePipe<K, T, P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move batches {
+        let removed: Vec<CacheEntry<K, T>> = p.state.apply_batch_by(batch, { a, b => a == b })
+        out.push(move batch)
+        for entry in removed {
+            DisposeItem.dispose(entry.value)
+        }
+    }
+    out
+}
+
+pub fn CacheDisposePipe.poll_deferred<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheDisposePipe<K, T, P>,
+    same_item: (T, T) -> bool,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move batches {
+        let removed: Vec<CacheEntry<K, T>> = p.state.apply_batch_by(batch, same_item)
+        Vec.append_move(mut p.pending_dispose, move removed)
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn CacheDisposePipe.drain_disposed<K: std.Storable, T: std.Storable, P: ?Discard>(mut p: CacheDisposePipe<K, T, P>) -> Vec<CacheEntry<K, T>> {
+    std.mem.take(mut p.pending_dispose)
+}
+
+pub fn CacheDisposePipe.close<K: std.Clone + std.Eq + std.Hash + std.Storable, T: DisposeItem + std.Storable, P: ?Discard>(
+    move p: CacheDisposePipe<K, T, P>,
+) -> P {
+    let CacheDisposePipe { pipe, state, pending_dispose } = p
+    for entry in pending_dispose {
+        DisposeItem.dispose(entry.value)
+    }
+    for entry in state.take_remaining() {
+        DisposeItem.dispose(entry.value)
+    }
+    move pipe
+}
+
+/// Async disposal pipe queueing leaving/replaced entries and flushing via std.tasks.
+pub linear struct CacheAsyncDisposePipe<K, T, P> {
+    priv pipe: P
+    priv state: CacheDisposeState<K, T>
+    priv queue: Vec<CacheEntry<K, T>>
+    priv max_concurrency: u64
+    priv completed: bool
+}
+
+pub fn CacheAsyncDisposePipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    max_concurrency: u64,
+) -> CacheAsyncDisposePipe<K, T, P> {
+    CacheAsyncDisposePipe {
+        pipe,
+        state: CacheDisposeState.new<K, T>(),
+        queue: [],
+        max_concurrency: if max_concurrency == 0 { 1 } else { max_concurrency },
+        completed: false,
+    }
+}
+
+pub fn CacheAsyncDisposePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    p: CacheAsyncDisposePipe<K, T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheAsyncDisposePipe.queued_count<K, T, P: ?Discard>(p: CacheAsyncDisposePipe<K, T, P>) -> u64 {
+    p.queue.len()
+}
+
+pub fn CacheAsyncDisposePipe.is_completed<K, T, P: ?Discard>(p: CacheAsyncDisposePipe<K, T, P>) -> bool {
+    p.completed
+}
+
+pub fn CacheAsyncDisposePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheAsyncDisposePipe<K, T, P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move batches {
+        let removed: Vec<CacheEntry<K, T>> = p.state.apply_batch_by(batch, { a, b => a == b })
+        Vec.append_move(mut p.queue, move removed)
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn CacheAsyncDisposePipe.flush_async<K: std.Portable + std.Storable, T: AsyncDisposeItem + std.Portable + std.Storable, P: ?Discard>(
+    mut p: CacheAsyncDisposePipe<K, T, P>,
+) -> AsyncDisposeResult needs { std.tasks.Tasks } {
+    let items: Vec<CacheEntry<K, T>> = std.mem.take(mut p.queue)
+    async_dispose_many(move items, p.max_concurrency)
+}
+
+pub fn CacheAsyncDisposePipe.flush_fallible<K: std.Portable + std.Storable, T: FallibleAsyncDisposeItem + std.Portable + std.Storable, P: ?Discard>(
+    mut p: CacheAsyncDisposePipe<K, T, P>,
+) -> AsyncDisposeResult needs { std.tasks.Tasks } {
+    let items: Vec<CacheEntry<K, T>> = std.mem.take(mut p.queue)
+    async_dispose_many_fallible(move items, p.max_concurrency)
+}
+
+pub fn CacheAsyncDisposePipe.close_and_await<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: FallibleAsyncDisposeItem + std.Portable + std.Storable, P: ?Discard>(
+    move p: CacheAsyncDisposePipe<K, T, P>,
+) -> (P, AsyncDisposeResult) needs { std.tasks.Tasks } {
+    let CacheAsyncDisposePipe { pipe, state, queue, max_concurrency, completed: _c } = p
+    let rem: Vec<CacheEntry<K, T>> = state.take_remaining()
+    Vec.append_move(mut queue, move rem)
+    let result: AsyncDisposeResult = async_dispose_many_fallible(move queue, max_concurrency)
+    (move pipe, result)
+}
+
+/// Calls EvaluateItem.evaluate on every Refresh item before forwarding each batch.
+pub linear struct CacheEvalPipe<P> {
+    priv pipe: P
+}
+
+pub fn CacheEvalPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheEvalPipe<P> {
+    CacheEvalPipe { pipe }
+}
+
+pub fn CacheEvalPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheEvalPipe<P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheEvalPipe.poll<K, T: EvaluateItem, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheEvalPipe<P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move batches {
+        out.push(eval_cache_batch(move batch))
+    }
+    out
+}
+
+pub fn CacheEvalPipe.into_pipe<P: ?Discard>(move p: CacheEvalPipe<P>) -> P {
+    let CacheEvalPipe { pipe } = p
+    move pipe
+}
+
+pub linear struct ListEvalPipe<P> {
+    priv pipe: P
+}
+
+pub fn ListEvalPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListEvalPipe<P> {
+    ListEvalPipe { pipe }
+}
+
+pub fn ListEvalPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListEvalPipe<P>) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListEvalPipe.poll<T: EvaluateItem, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListEvalPipe<P>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move batches {
+        out.push(eval_list_batch(move batch))
+    }
+    out
+}
+
+pub fn ListEvalPipe.into_pipe<P: ?Discard>(move p: ListEvalPipe<P>) -> P {
+    let ListEvalPipe { pipe } = p
+    move pipe
+}
+
+impl<K, T: EvaluateItem, P: ChangePipe<CacheChange<K, T>> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheEvalPipe<P> {
+    fn has_pending(s: CacheEvalPipe<P>) -> bool { CacheEvalPipe.has_pending(s) }
+    fn poll_changes(mut s: CacheEvalPipe<P>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheEvalPipe.poll(mut s)?
+    }
+}
+
+impl<T: EvaluateItem, P: ChangePipe<ListChange<T>> + ?Discard> ChangePipe<ListChange<T>> for ListEvalPipe<P> {
+    fn has_pending(s: ListEvalPipe<P>) -> bool { ListEvalPipe.has_pending(s) }
+    fn poll_changes(mut s: ListEvalPipe<P>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListEvalPipe.poll(mut s)?
+    }
+}

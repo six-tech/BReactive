@@ -1,0 +1,1441 @@
+namespace breactive
+
+// ---------- Test fixtures & helper structs ----------
+
+@derive(Copy, Eq, Show)
+priv struct AggRow {
+    id: u32
+    val: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct FloatRow {
+    id: u32
+    val: f64
+}
+
+@derive(Copy, Eq, Show)
+priv struct TtlRow {
+    id: u32
+    val: u32
+}
+
+priv fn agg_row_val_i64(r: AggRow) -> i64 { r.val.to_i64() }
+priv fn agg_row_val_f64(r: AggRow) -> f64 { r.val.to_f64() }
+priv fn agg_row_val_u32(r: AggRow) -> u32 { r.val.to_u32() }
+priv fn float_row_val(r: FloatRow) -> f64 { r.val }
+priv fn id_i32_to_f64(x: i32) -> f64 { x.to_f64() }
+priv fn id_i32(x: i32) -> i32 { x }
+priv fn id_f64(x: f64) -> f64 { x }
+priv fn is_positive_i32(x: i32) -> bool { x > 0 }
+priv fn row_val_even(r: AggRow) -> bool { r.val % 2 == 0 }
+
+priv fn target_ttl_u32(x: u32) -> Option<u64> {
+    if x == 1 { .Some(25_000_000u64) } else { .None }
+}
+
+priv fn target_ttl_row(r: TtlRow) -> Option<u64> {
+    if r.id == 1 { .Some(25_000_000u64) } else { .None }
+}
+
+priv fn ttl_10ms_str(s: str) -> Option<u64> {
+    if s == "a" { .Some(10_000_000u64) } else { .None }
+}
+
+priv fn ttl_10ms_row(r: TtlRow) -> Option<u64> {
+    if r.val == 0 && r.id != 2 { .Some(10_000_000u64) } else { .None }
+}
+
+priv fn ttl_fuzz(v: u32) -> Option<u64> {
+    let rem: u32 = v % 5
+    if rem == 0 { .None } else { .Some(rem.to_u64() * 7_000_000u64) }
+}
+
+priv fn assert_approx_f64(actual: f64, expected: f64, tol: f64) {
+    assert std.f64.abs(actual - expected) < tol
+}
+
+priv fn assert_eq_f64_exact(actual: f64, expected: f64) {
+    assert actual == expected
+}
+
+priv fn assert_eq_u64_vec(actual: [u64], expected: [u64]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_eq_i32_vec(actual: [i32], expected: [i32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_eq_i64_vec(actual: [i64], expected: [i64]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_eq_u32_vec(actual: [u32], expected: [u32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_eq_bool_vec(actual: [bool], expected: [bool]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn assert_eq_str_vec(actual: [str], expected: [str]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+// ---------- Tests: REQ-15 Numeric & Aggregation ----------
+
+test "numeric trait and running total cover integers and neumaier floats" {
+    let rt_i32: RunningTotal = RunningTotal.new(0i32)
+    rt_i32.add(10i32)
+    rt_i32.add(-3i32)
+    assert rt_i32.value(0i32) == 7i32
+    let _r1: bool = rt_i32.remove(-3i32)
+    assert rt_i32.value(0i32) == 10i32
+
+    let rt_i64: RunningTotal = RunningTotal.new(0i64)
+    rt_i64.add(1_000_000_000_000i64)
+    rt_i64.add(42i64)
+    assert rt_i64.value(0i64) == 1_000_000_000_042i64
+    let _r2: bool = rt_i64.remove(1_000_000_000_000i64)
+    assert rt_i64.value(0i64) == 42i64
+
+    let rt_u32: RunningTotal = RunningTotal.new(0u32)
+    rt_u32.add(5u32)
+    rt_u32.add(9u32)
+    assert rt_u32.value(0u32) == 14u32
+    let _r3: bool = rt_u32.remove(5u32)
+    assert rt_u32.value(0u32) == 9u32
+
+    let rt_u64: RunningTotal = RunningTotal.new(0u64)
+    rt_u64.add(100u64)
+    rt_u64.add(250u64)
+    assert rt_u64.value(0u64) == 350u64
+
+    // Neumaier compensation prevents catastrophic cancellation on f64 and f32
+    let rt_f64: RunningTotal = RunningTotal.new(0.0f64)
+    rt_f64.add(1.0f64)
+    rt_f64.add(100_000_000_000_000_000.0f64)
+    rt_f64.add(2.0f64)
+    let _r4: bool = rt_f64.remove(100_000_000_000_000_000.0f64)
+    assert _r4
+
+    let fs: FloatSum = FloatSum.new()
+    fs.add(1.0)
+    fs.add(10_000_000_000_000_000.0)
+    fs.add(2.0)
+    fs.add(-10_000_000_000_000_000.0)
+    assert_eq_f64_exact(fs.value(), 3.0)
+
+    let rt_f32: RunningTotal = RunningTotal.new(0.0f32)
+    rt_f32.add(1.0f32)
+    rt_f32.add(1_000_000_000.0f32)
+    rt_f32.add(2.0f32)
+    assert !rt_f32.remove(1_000_000_000.0f32)
+    assert rt_f32.value(0.0f32) == 3.0f32
+}
+
+test "list aggregations track snapshots counts sum average std dev and extremes" {
+    let list: SourceList<i32> = SourceList.new([1i32, 2i32, 3i32])
+    let r0: Result<(), CollectionError> = try {
+        let c_pipe: ListCountPipe<ListConnection<i32>> = ListCountPipe.new(list.connect()?)
+        let r1: Result<(), CollectionError> = try {
+            let e_pipe: ListIsEmptyPipe<ListConnection<i32>> = ListIsEmptyPipe.new(list.connect()?, true)
+            let r2: Result<(), CollectionError> = try {
+                let s_pipe: ListSumFnPipe<i32, i32, ListConnection<i32>> = list_sum_by_fn(list.connect()?, id_i32, 0i32)
+                let r3: Result<(), CollectionError> = try {
+                    let a_pipe: ListAvgPipe<ListConnection<i32>, FnMapper<i32, f64>> = list_avg_by_fn(list.connect()?, id_i32_to_f64, -1.0)
+                    let r4: Result<(), CollectionError> = try {
+                        let sd_pipe: ListStdDevPipe<ListConnection<i32>, FnMapper<i32, f64>> = list_std_dev_by_fn(list.connect()?, id_i32_to_f64, -1.0)
+                        let r5: Result<(), CollectionError> = try {
+                            let max_pipe: ListExtremeFnPipe<i32, i32, ListConnection<i32>> = list_max_by_fn(list.connect()?, id_i32, -1i32)
+                            let r6: Result<(), CollectionError> = try {
+                                let min_pipe: ListExtremeFnPipe<i32, i32, ListConnection<i32>> = list_min_by_fn(list.connect()?, id_i32, -1i32)
+                                let r7: Result<(), CollectionError> = try {
+                                    let q_pipe: ListQueryPipe<i32, ListConnection<i32>> = ListQueryPipe.new(list.connect()?)
+                                    let r8: Result<(), CollectionError> = try {
+                                        let _b1: ChangeSet<ListChange<i32>> = list.push(4i32)?
+                                        let _b2: ChangeSet<ListChange<i32>> = list.remove(0)?
+                                        let _b3: ChangeSet<ListChange<i32>> = list.clear()?
+
+                                        let counts: Vec<u64> = c_pipe.poll()?
+                                        let empties: Vec<bool> = e_pipe.poll()?
+                                        let sums: Vec<i32> = s_pipe.poll()?
+                                        let avgs: Vec<f64> = a_pipe.poll()?
+                                        let sds: Vec<f64> = sd_pipe.poll()?
+                                        let maxs: Vec<i32> = max_pipe.poll()?
+                                        let mins: Vec<i32> = min_pipe.poll()?
+                                        let snaps: Vec<Vec<i32>> = q_pipe.poll()?
+
+                                        assert_eq_u64_vec(counts.view_of(), [3u64, 4u64, 3u64, 0u64])
+                                        assert_eq_bool_vec(empties.view_of(), [false, true])
+                                        assert_eq_i32_vec(sums.view_of(), [6i32, 10i32, 9i32, 0i32])
+                                        assert avgs.len() == 4
+                                        assert_eq_f64_exact(avgs[0], 2.0)
+                                        assert_eq_f64_exact(avgs[1], 2.5)
+                                        assert_eq_f64_exact(avgs[2], 3.0)
+                                        assert_eq_f64_exact(avgs[3], -1.0)
+                                        assert sds.len() == 4
+                                        assert_approx_f64(sds[0], 1.0 / std.f64.sqrt(2.0), 1e-9)
+                                        assert_approx_f64(sds[1], std.f64.sqrt(5.0) / 3.0, 1e-9)
+                                        assert_approx_f64(sds[2], 1.0 / std.f64.sqrt(2.0), 1e-9)
+                                        assert_eq_f64_exact(sds[3], -1.0)
+                                        assert_eq_i32_vec(maxs.view_of(), [3i32, 4i32, -1i32])
+                                        assert_eq_i32_vec(mins.view_of(), [1i32, 2i32, -1i32])
+                                        assert snaps.len() == 4
+                                        assert_eq_i32_vec(snaps[0].view_of(), [1i32, 2i32, 3i32])
+                                        assert_eq_i32_vec(snaps[1].view_of(), [1i32, 2i32, 3i32, 4i32])
+                                        assert_eq_i32_vec(snaps[2].view_of(), [2i32, 3i32, 4i32])
+                                        assert snaps[3].is_empty()
+                                    }
+                                    q_pipe.into_pipe().close()
+                                    r8?
+                                }
+                                min_pipe.into_pipe().close()
+                                r7?
+                            }
+                            max_pipe.into_pipe().close()
+                            r6?
+                        }
+                        sd_pipe.into_pipe().close()
+                        r5?
+                    }
+                    a_pipe.into_pipe().close()
+                    r4?
+                }
+                s_pipe.into_pipe().close()
+                r3?
+            }
+            e_pipe.into_pipe().close()
+            r2?
+        }
+        c_pipe.into_pipe().close()
+        r1?
+    }
+    list.close()
+    r0?
+}
+
+test "emptiness emits once for empty source and suppresses duplicates" {
+    let list: SourceList<u32> = SourceList.empty()
+    let lres: Result<(), CollectionError> = try {
+        let e_pipe: ListIsEmptyPipe<ListConnection<u32>> = ListIsEmptyPipe.new(list.connect()?, true)
+        let inner_res: Result<(), CollectionError> = try {
+            let first: Vec<bool> = e_pipe.poll()?
+            assert_eq_bool_vec(first.view_of(), [true])
+            let _b1: ChangeSet<ListChange<u32>> = list.push(1u32)?
+            let _b2: ChangeSet<ListChange<u32>> = list.push(2u32)?
+            let _b3: ChangeSet<ListChange<u32>> = list.clear()?
+            let rest: Vec<bool> = e_pipe.poll()?
+            assert_eq_bool_vec(rest.view_of(), [false, true])
+        }
+        e_pipe.into_pipe().close()
+        inner_res?
+    }
+    list.close()
+    lres?
+
+    let cache: SourceCache<u32, AggRow> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let _ca: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 0i32 })?
+        let ce_pipe: CacheIsEmptyPipe<CacheConnection<u32, AggRow>> = CacheIsEmptyPipe.new(cache.connect()?, true)
+        let ce_res: Result<(), CollectionError> = try {
+            let cne_pipe: CacheIsEmptyPipe<CacheConnection<u32, AggRow>> = CacheIsEmptyPipe.new(cache.connect()?, false)
+            let cne_res: Result<(), CollectionError> = try {
+                let ce0: Vec<bool> = ce_pipe.poll()?
+                let cne0: Vec<bool> = cne_pipe.poll()?
+                assert_eq_bool_vec(ce0.view_of(), [false])
+                assert_eq_bool_vec(cne0.view_of(), [true])
+                let _cr: ChangeSet<CacheChange<u32, AggRow>> = cache.remove_key(1u32)?
+                let _ca2: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(2u32, AggRow { id: 2u32, val: 0i32 })?
+                let ce1: Vec<bool> = ce_pipe.poll()?
+                let cne1: Vec<bool> = cne_pipe.poll()?
+                assert_eq_bool_vec(ce1.view_of(), [true, false])
+                assert_eq_bool_vec(cne1.view_of(), [false, true])
+            }
+            cne_pipe.into_pipe().close()
+            cne_res?
+        }
+        ce_pipe.into_pipe().close()
+        ce_res?
+    }
+    cache.close()
+    cres?
+}
+
+test "cache aggregations track query sum avg std dev and stale extremum removal" {
+    let cache: SourceCache<u32, AggRow> = SourceCache.new()
+    let r0: Result<(), CollectionError> = try {
+        let q_pipe: CacheQueryPipe<u32, AggRow, CacheConnection<u32, AggRow>> = CacheQueryPipe.new(cache.connect()?)
+        let r1: Result<(), CollectionError> = try {
+            let c_pipe: CacheCountPipe<CacheConnection<u32, AggRow>> = CacheCountPipe.new(cache.connect()?)
+            let r2: Result<(), CollectionError> = try {
+                let s_pipe: CacheSumFnPipe<u32, AggRow, i64, CacheConnection<u32, AggRow>> = cache_sum_by_fn(cache.connect()?, agg_row_val_i64, 0i64)
+                let r3: Result<(), CollectionError> = try {
+                    let a_pipe: CacheAvgPipe<u32, CacheConnection<u32, AggRow>, FnMapper<AggRow, f64>> = cache_avg_by_fn(cache.connect()?, agg_row_val_f64, -1.0)
+                    let r4: Result<(), CollectionError> = try {
+                        let sd_pipe: CacheStdDevPipe<u32, CacheConnection<u32, AggRow>, FnMapper<AggRow, f64>> = cache_std_dev_by_fn(cache.connect()?, agg_row_val_f64, -1.0)
+                        let r5: Result<(), CollectionError> = try {
+                            let max_pipe: CacheExtremeFnPipe<u32, AggRow, u32, CacheConnection<u32, AggRow>> = cache_max_by_fn(cache.connect()?, agg_row_val_u32, 0u32)
+                            let r6: Result<(), CollectionError> = try {
+                                let min_pipe: CacheExtremeFnPipe<u32, AggRow, u32, CacheConnection<u32, AggRow>> = cache_min_by_fn(cache.connect()?, agg_row_val_u32, 0u32)
+                                let r7: Result<(), CollectionError> = try {
+                                    let _b1: ChangeSet<CacheChange<u32, AggRow>> = cache.edit { mut u =>
+                                        u.add_or_update_key(1u32, AggRow { id: 1u32, val: 10i32 })
+                                        u.add_or_update_key(2u32, AggRow { id: 2u32, val: 20i32 })
+                                    }?
+                                    let _b2: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 30i32 })?
+                                    let _b3: ChangeSet<CacheChange<u32, AggRow>> = cache.remove_key(2u32)?
+                                    let _b4: ChangeSet<CacheChange<u32, AggRow>> = cache.clear()?
+
+                                    let queries: Vec<CacheQuery<u32, AggRow>> = q_pipe.poll()?
+                                    let counts: Vec<u64> = c_pipe.poll()?
+                                    let sums: Vec<i64> = s_pipe.poll()?
+                                    let avgs: Vec<f64> = a_pipe.poll()?
+                                    let sds: Vec<f64> = sd_pipe.poll()?
+                                    let maxs: Vec<u32> = max_pipe.poll()?
+                                    let mins: Vec<u32> = min_pipe.poll()?
+
+                                    assert queries.len() == 4
+                                    assert queries[0].count() == 2
+                                    assert queries[1].contains_key(1u32)
+                                    assert queries[1].lookup(1u32) is .Some(r) && r.val == 30i32
+                                    assert queries[2].count() == 1
+                                    assert queries[3].is_empty()
+                                    assert_eq_u64_vec(counts.view_of(), [2u64, 1u64, 0u64])
+                                    assert_eq_i64_vec(sums.view_of(), [30i64, 50i64, 30i64, 0i64])
+                                    assert avgs.len() == 4
+                                    assert_eq_f64_exact(avgs[0], 15.0)
+                                    assert_eq_f64_exact(avgs[1], 25.0)
+                                    assert_eq_f64_exact(avgs[2], 30.0)
+                                    assert_eq_f64_exact(avgs[3], -1.0)
+                                    assert sds.len() == 4
+                                    assert_approx_f64(sds[0], std.f64.sqrt(50.0), 1e-9)
+                                    assert_approx_f64(sds[1], std.f64.sqrt(50.0), 1e-9)
+                                    assert_eq_f64_exact(sds[2], -1.0)
+                                    assert_eq_f64_exact(sds[3], -1.0)
+                                    assert_eq_u32_vec(maxs.view_of(), [20u32, 30u32, 0u32])
+                                    assert_eq_u32_vec(mins.view_of(), [10u32, 20u32, 30u32, 0u32])
+                                }
+                                min_pipe.into_pipe().close()
+                                r7?
+                            }
+                            max_pipe.into_pipe().close()
+                            r6?
+                        }
+                        sd_pipe.into_pipe().close()
+                        r5?
+                    }
+                    a_pipe.into_pipe().close()
+                    r4?
+                }
+                s_pipe.into_pipe().close()
+                r3?
+            }
+            c_pipe.into_pipe().close()
+            r2?
+        }
+        q_pipe.into_pipe().close()
+        r1?
+    }
+    cache.close()
+    r0?
+}
+
+test "numeric aggregates recover after non-finite values and large magnitudes" {
+    let poisons: [f64; 3] = [std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN]
+    for p_idx in 0..3 {
+        let poison: f64 = poisons[p_idx]
+        let sum_st: CacheSumState<u32, f64> = CacheSumState.new(0.0)
+        let avg_st: CacheAvgState<u32> = CacheAvgState.new(0.0)
+        let sd_st: CacheStdDevState<u32> = CacheStdDevState.new(0.0)
+        let init: [CacheChange<u32, FloatRow>; 2] = [
+            .Add { key: 1u32, current: FloatRow { id: 1u32, val: 1.0 }, current_index: .Some(0) },
+            .Add { key: 2u32, current: FloatRow { id: 2u32, val: 2.0 }, current_index: .Some(1) },
+        ]
+        let _s0: Option<f64> = sum_st.apply_changes_with(init, { r => r.val })
+        let _a0: Option<f64> = avg_st.apply_changes_with(init, { r => r.val })
+        let before_sd: f64 = sd_st.apply_changes_with(init, { r => r.val }) ?? -99.0
+
+        let add_p: [CacheChange<u32, FloatRow>; 1] = [
+            .Add { key: 3u32, current: FloatRow { id: 3u32, val: poison }, current_index: .Some(2) },
+        ]
+        let bad_sum: f64 = sum_st.apply_changes_with(add_p, { r => r.val }) ?? 0.0
+        assert !std.f64.is_finite(bad_sum)
+        let _ap: Option<f64> = avg_st.apply_changes_with(add_p, { r => r.val })
+        let _sdp: Option<f64> = sd_st.apply_changes_with(add_p, { r => r.val })
+
+        let rem_p: [CacheChange<u32, FloatRow>; 1] = [
+            .Remove { key: 3u32, previous: FloatRow { id: 3u32, val: poison }, previous_index: .Some(2) },
+        ]
+        assert_eq_f64_exact(sum_st.apply_changes_with(rem_p, { r => r.val }) ?? -1.0, 3.0)
+        assert_eq_f64_exact(avg_st.apply_changes_with(rem_p, { r => r.val }) ?? -1.0, 1.5)
+        assert_eq_f64_exact(sd_st.apply_changes_with(rem_p, { r => r.val }) ?? -1.0, before_sd)
+    }
+
+    let larges: [f64; 4] = [1e17, -1e17, 1e9, 3.5e15]
+    let sum_st: ListSumState<f64> = ListSumState.new(0.0)
+    let avg_st: ListAvgState = ListAvgState.new(0.0)
+    let sd_st: ListStdDevState = ListStdDevState.new(0.0)
+    let seed: [ListChange<f64>; 2] = [.Add { index: 0, item: 1.0 }, .Add { index: 1, item: 2.0 }]
+    let _ls0: Option<f64> = sum_st.apply_changes_with(seed, { v => v })
+    let _la0: Option<f64> = avg_st.apply_changes_with(seed, { v => v })
+    let base_sd: f64 = sd_st.apply_changes_with(seed, { v => v }) ?? -1.0
+    for i in 0..4 {
+        let big: f64 = larges[i]
+        let add_b: [ListChange<f64>; 1] = [.Add { index: 2, item: big }]
+        let rem_b: [ListChange<f64>; 1] = [.Remove { index: 2, old: big }]
+        let _s1: Option<f64> = sum_st.apply_changes_with(add_b, { v => v })
+        let _a1: Option<f64> = avg_st.apply_changes_with(add_b, { v => v })
+        let _d1: Option<f64> = sd_st.apply_changes_with(add_b, { v => v })
+        assert_eq_f64_exact(sum_st.apply_changes_with(rem_b, { v => v }) ?? -1.0, 3.0)
+        assert_eq_f64_exact(avg_st.apply_changes_with(rem_b, { v => v }) ?? -1.0, 1.5)
+        assert_eq_f64_exact(sd_st.apply_changes_with(rem_b, { v => v }) ?? -1.0, base_sd)
+    }
+
+    // Overflowing sum is infinite and recovers when one MAX leaves
+    let ov_st: ListSumState<f64> = ListSumState.new(0.0)
+    let ov_add: [ListChange<f64>; 2] = [
+        .Add { index: 0, item: std.f64.MAX },
+        .Add { index: 1, item: std.f64.MAX },
+    ]
+    assert ov_st.apply_changes_with(ov_add, { v => v }) == .Some(std.f64.INFINITY)
+    let ov_rem: [ListChange<f64>; 1] = [.Remove { index: 0, old: std.f64.MAX }]
+    assert ov_st.apply_changes_with(ov_rem, { v => v }) == .Some(std.f64.MAX)
+}
+
+test "nan extremes do not depend on arrival order" {
+    let orders: [[f64; 3]; 3] = [
+        [1.0, std.f64.NAN, 3.0],
+        [std.f64.NAN, 1.0, 3.0],
+        [3.0, 1.0, std.f64.NAN],
+    ]
+    for oi in 0..3 {
+        let cache: SourceCache<u32, FloatRow> = SourceCache.new()
+        let r0: Result<(), CollectionError> = try {
+            let max_p: CacheExtremeFnPipe<u32, FloatRow, f64, CacheConnection<u32, FloatRow>> = cache_max_by_fn(cache.connect()?, float_row_val, 0.0)
+            let r1: Result<(), CollectionError> = try {
+                let min_p: CacheExtremeFnPipe<u32, FloatRow, f64, CacheConnection<u32, FloatRow>> = cache_min_by_fn(cache.connect()?, float_row_val, 0.0)
+                let r2: Result<(), CollectionError> = try {
+                    let nan_key: u32 = 0
+                    for ki in 0..3 {
+                        let v: f64 = orders[oi][ki]
+                        if std.f64.is_nan(v) {
+                            nan_key = ki.to_u32()
+                        }
+                        let _b: ChangeSet<CacheChange<u32, FloatRow>> = cache.add_or_update_key(ki.to_u32(), FloatRow { id: ki.to_u32(), val: v })?
+                    }
+                    let maxs: Vec<f64> = max_p.poll()?
+                    let mins: Vec<f64> = min_p.poll()?
+                    assert std.f64.is_nan(maxs[maxs.len() - 1])
+                    assert_eq_f64_exact(mins[mins.len() - 1], 1.0)
+                    // Refresh emits nothing (NaN equals NaN)
+                    let _rf: ChangeSet<CacheChange<u32, FloatRow>> = cache.refresh_key(0u32)?
+                    assert max_p.poll()?.is_empty()
+                    // Removing NaN restores 3.0
+                    let _rm: ChangeSet<CacheChange<u32, FloatRow>> = cache.remove_key(nan_key)?
+                    let after: Vec<f64> = max_p.poll()?
+                    assert after.len() == 1
+                    assert_eq_f64_exact(after[0], 3.0)
+                }
+                min_p.into_pipe().close()
+                r2?
+            }
+            max_p.into_pipe().close()
+            r1?
+        }
+        cache.close()
+        r0?
+    }
+}
+
+// ---------- Tests: REQ-15 TrueFor ----------
+
+priv struct SignalFactory {
+    sig: Signal<bool>
+}
+
+priv fn make_bool_stream(s: SignalFactory) -> SignalValueStream<bool> {
+    s.sig.values()
+}
+
+@derive(Copy)
+priv struct PassBoolCond {}
+
+impl ItemValuePredicate<AggRow, bool> for PassBoolCond {
+    fn matches_item_value(_s: PassBoolCond, _item: AggRow, value: bool) -> bool {
+        value
+    }
+}
+
+test "true for all and any direct item predicates" {
+    let cache: SourceCache<u32, AggRow> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let all_p: CacheTrueForItemPipe<u32, AggRow, CacheConnection<u32, AggRow>, FnPredicate<AggRow>> = cache_true_for_all_fn(cache.connect()?, row_val_even)
+        let r1: Result<(), CollectionError> = try {
+            let any_p: CacheTrueForItemPipe<u32, AggRow, CacheConnection<u32, AggRow>, FnPredicate<AggRow>> = cache_true_for_any_fn(cache.connect()?, row_val_even)
+            let r2: Result<(), CollectionError> = try {
+                assert_eq_bool_vec(all_p.poll()?.view_of(), [true])
+                assert_eq_bool_vec(any_p.poll()?.view_of(), [false])
+                let _b1: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 2i32 })?
+                let _b2: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(2u32, AggRow { id: 2u32, val: 3i32 })?
+                let _b3: ChangeSet<CacheChange<u32, AggRow>> = cache.remove_key(2u32)?
+                assert_eq_bool_vec(all_p.poll()?.view_of(), [false, true])
+                assert_eq_bool_vec(any_p.poll()?.view_of(), [true])
+            }
+            any_p.into_pipe().close()
+            r2?
+        }
+        all_p.into_pipe().close()
+        r1?
+    }
+    cache.close()
+    cres?
+
+    let list: SourceList<i32> = SourceList.new([2i32, 4i32])
+    let lres: Result<(), CollectionError> = try {
+        let lall: ListTrueForItemPipe<i32, ListConnection<i32>, FnPredicate<i32>> = list_true_for_all_fn(list.connect()?, is_positive_i32)
+        let lr1: Result<(), CollectionError> = try {
+            let lany: ListTrueForItemPipe<i32, ListConnection<i32>, FnPredicate<i32>> = list_true_for_any_fn(list.connect()?, is_positive_i32)
+            let lr2: Result<(), CollectionError> = try {
+                let _l1: ChangeSet<ListChange<i32>> = list.replace(0, -1i32)?
+                let _l2: ChangeSet<ListChange<i32>> = list.clear()?
+                assert_eq_bool_vec(lall.poll()?.view_of(), [true, false, true])
+                assert_eq_bool_vec(lany.poll()?.view_of(), [true, false])
+            }
+            lany.into_pipe().close()
+            lr2?
+        }
+        lall.into_pipe().close()
+        lr1?
+    }
+    list.close()
+    lres?
+}
+
+test "true for observable state machine starts children before evaluating" {
+    let st_all: TrueForState<u32, AggRow, bool> = TrueForState.new(.All)
+    let st_any: TrueForState<u32, AggRow, bool> = TrueForState.new(.Any)
+    let empty_all: Option<bool> = st_all.evaluate_empty_if_needed { _item, v => v }
+    let empty_any: Option<bool> = st_any.evaluate_empty_if_needed { _item, v => v }
+    assert empty_all == .Some(true)
+    assert empty_any == .Some(false)
+
+    // Startup batch with synchronous child emission emits true without false flicker
+    let batch: ChangeSet<CacheChange<u32, AggRow>> = ChangeSet.new([
+        .Add { key: 1u32, current: AggRow { id: 1u32, val: 10i32 }, current_index: .Some(0) },
+        .Add { key: 2u32, current: AggRow { id: 2u32, val: 20i32 }, current_index: .Some(1) },
+    ], 1)
+    st_all.begin_start()
+    let starts: Vec<TrueForStart<u32, AggRow>> = st_all.apply_source(batch)
+    assert starts.len() == 2
+    for start in starts {
+        let mid: Option<bool> = st_all.set_latest_keyed(start.key, start.generation, true, { _item, v => v })
+        assert mid is .None
+    }
+    let settled: Option<bool> = st_all.finish_start_with { _item, v => v }
+    assert settled is .None
+    // Updating item 1 invalidates old generation; stale emission is ignored
+    let upd: ChangeSet<CacheChange<u32, AggRow>> = ChangeSet.new([
+        .Update { key: 1u32, current: AggRow { id: 1u32, val: 11i32 }, previous: AggRow { id: 1u32, val: 10i32 }, current_index: .Some(0), previous_index: .Some(0) },
+    ], 2)
+    let upd_starts: Vec<TrueForStart<u32, AggRow>> = st_all.apply_source(upd)
+    assert upd_starts.len() == 1
+    let stale_res: Option<bool> = st_all.set_latest_keyed(1u32, 1u64, false, { _item, v => v })
+    assert stale_res is .None
+    let new_res: Option<bool> = st_all.set_latest_keyed(1u32, upd_starts[0].generation, false, { _item, v => v })
+    assert new_res == .Some(false)
+}
+
+// ---------- Tests: REQ-16 Expiration (ManualScheduler, zero sleep) ----------
+
+test "exact expiration fires at due time and close cancels armed timers" {
+    let clock: ManualClock = ManualClock.new()
+    let res: Result<(), CollectionError> = try {
+        provide { ManualScheduler(clock.share_state()) } {
+            let list: SourceList<u32> = SourceList.new([1u32, 2u32])
+            let lres: Result<(), CollectionError> = try {
+                let exp: ListExpirePipe<u32, ListConnection<u32>, FnTtlSelector<u32>> = list_expire_after_fn(list.connect()?, target_ttl_u32)
+                let eres: Result<(), CollectionError> = try {
+                    let b0: Vec<ChangeSet<ListChange<u32>>> = exp.poll()?
+                    assert b0.len() == 1
+                    assert clock.pending_count() == 1
+                    let _d0: Vec<u64> = clock.advance_ns(24_000_000u64)
+                    assert exp.poll()?.is_empty()
+                    let due: Vec<u64> = clock.advance_ns(1_000_000u64)
+                    assert due.len() == 1
+                    let b1: Option<ChangeSet<ListChange<u32>>> = exp.on_timer_fired(due[0])
+                    assert b1 is .Some(cs) && cs.changes.len() == 1
+                    assert clock.pending_count() == 0
+                }
+                exp.close().close()
+                eres?
+            }
+            list.close()
+            lres?
+
+            let l2: SourceList<u32> = SourceList.new([1u32])
+            let l2res: Result<(), CollectionError> = try {
+                let e2: ListExpirePipe<u32, ListConnection<u32>, FnTtlSelector<u32>> = list_expire_after_fn(l2.connect()?, target_ttl_u32)
+                let e2res: Result<(), CollectionError> = try {
+                    let _p2: Vec<ChangeSet<ListChange<u32>>> = e2.poll()?
+                    let c2: SourceCache<u32, TtlRow> = SourceCache.new()
+                    let c2res: Result<(), CollectionError> = try {
+                        let _ca: ChangeSet<CacheChange<u32, TtlRow>> = c2.add_or_update_key(1u32, TtlRow { id: 1u32, val: 0u32 })?
+                        let ce2: CacheExpirePipe<u32, TtlRow, CacheConnection<u32, TtlRow>, FnTtlSelector<TtlRow>> = cache_expire_after_fn(c2.connect()?, target_ttl_row)
+                        let ce2res: Result<(), CollectionError> = try {
+                            let _cp2: Vec<ChangeSet<CacheChange<u32, TtlRow>>> = ce2.poll()?
+                            assert clock.pending_count() == 2
+                        }
+                        ce2.close().close()
+                        ce2res?
+                    }
+                    c2.close()
+                    c2res?
+                }
+                e2.close().close()
+                e2res?
+            }
+            l2.close()
+            l2res?
+            assert clock.pending_count() == 0
+            assert clock.advance_ns(100_000_000u64).is_empty()
+        }
+    }
+    clock.close()
+    res?
+}
+
+test "list stream expiry translates later source changes and revives on replace" {
+    let clock: ManualClock = ManualClock.new()
+    let res: Result<(), CollectionError> = try {
+        provide { ManualScheduler(clock.share_state()) } {
+            let list: SourceList<str> = SourceList.new(["a", "b"])
+            let lres: Result<(), CollectionError> = try {
+                let mirror: Vec<str> = []
+                let exp: ListExpirePipe<str, ListConnection<str>, FnTtlSelector<str>> = list_expire_after_fn(list.connect()?, ttl_10ms_str)
+                let eres: Result<(), CollectionError> = try {
+                    for batch in move exp.poll()? {
+                        apply_list_changes(mut mirror, batch.changes.view_of())
+                    }
+                    assert_eq_str_vec(mirror.view_of(), ["a", "b"])
+                    let due: Vec<u64> = clock.advance_ns(10_000_000u64)
+                    for gid in due {
+                        if exp.on_timer_fired(gid) is .Some(cs) {
+                            apply_list_changes(mut mirror, cs.changes.view_of())
+                        }
+                    }
+                    assert_eq_str_vec(mirror.view_of(), ["b"])
+                    let _i: ChangeSet<ListChange<str>> = list.insert(2, "B")?
+                    for batch in move exp.poll()? {
+                        apply_list_changes(mut mirror, batch.changes.view_of())
+                    }
+                    assert_eq_str_vec(mirror.view_of(), ["b", "B"])
+                    let _mv: ChangeSet<ListChange<str>> = list.move_item(0, 2)?
+                    let _rf: ChangeSet<ListChange<str>> = list.refresh(2)?
+                    assert exp.poll()?.is_empty()
+                    assert_eq_str_vec(mirror.view_of(), ["b", "B"])
+                    let _rp: ChangeSet<ListChange<str>> = list.replace(2, "c")?
+                    for batch in move exp.poll()? {
+                        apply_list_changes(mut mirror, batch.changes.view_of())
+                    }
+                    assert_eq_str_vec(mirror.view_of(), ["b", "B", "c"])
+                    let _rm: ChangeSet<ListChange<str>> = list.remove(0)?
+                    for batch in move exp.poll()? {
+                        apply_list_changes(mut mirror, batch.changes.view_of())
+                    }
+                    assert_eq_str_vec(mirror.view_of(), ["B", "c"])
+                }
+                exp.close().close()
+                eres?
+            }
+            list.close()
+            lres?
+        }
+    }
+    clock.close()
+    res?
+}
+
+test "cache stream expiry normalizes changes of expired keys" {
+    let clock: ManualClock = ManualClock.new()
+    let res: Result<(), CollectionError> = try {
+        provide { ManualScheduler(clock.share_state()) } {
+            let cache: SourceCache<u32, TtlRow> = SourceCache.new()
+            let cres: Result<(), CollectionError> = try {
+                let _a: ChangeSet<CacheChange<u32, TtlRow>> = cache.edit { mut u =>
+                    u.add_or_update_key(1u32, TtlRow { id: 1u32, val: 0u32 })
+                    u.add_or_update_key(2u32, TtlRow { id: 2u32, val: 0u32 })
+                    u.add_or_update_key(3u32, TtlRow { id: 3u32, val: 0u32 })
+                }?
+                let items: Map<u32, TtlRow> = Map.new<u32, TtlRow>()
+                let order: KeyOrder<u32> = KeyOrder.new<u32>()
+                let exp: CacheExpirePipe<u32, TtlRow, CacheConnection<u32, TtlRow>, FnTtlSelector<TtlRow>> = cache_expire_after_fn(cache.connect()?, ttl_10ms_row)
+                let eres: Result<(), CollectionError> = try {
+                    for batch in move exp.poll()? {
+                        apply_cache_changes(mut items, mut order, batch.changes.view_of())
+                    }
+                    let due: Vec<u64> = clock.advance_ns(10_000_000u64)
+                    for gid in due {
+                        if exp.on_timer_fired(gid) is .Some(cs) {
+                            apply_cache_changes(mut items, mut order, cs.changes.view_of())
+                        }
+                    }
+                    assert order.len() == 1
+                    assert items.contains(2u32)
+                    let _rf: ChangeSet<CacheChange<u32, TtlRow>> = cache.refresh_key(1u32)?
+                    let _mv: ChangeSet<CacheChange<u32, TtlRow>> = cache.edit { mut u =>
+                        let _ok: bool = u.move_key(3u32, 0)
+                    }?
+                    let _rm: ChangeSet<CacheChange<u32, TtlRow>> = cache.remove_key(1u32)?
+                    assert exp.poll()?.is_empty()
+                    let _rv: ChangeSet<CacheChange<u32, TtlRow>> = cache.add_or_update_key(3u32, TtlRow { id: 3u32, val: 5u32 })?
+                    let revived: Vec<ChangeSet<CacheChange<u32, TtlRow>>> = exp.poll()?
+                    assert revived.len() == 1
+                    assert revived[0].changes[0] is .Add { key: 3u32, .. }
+                    for batch in move revived {
+                        apply_cache_changes(mut items, mut order, batch.changes.view_of())
+                    }
+                    assert order.len() == 2
+                    assert order.get_view(0) == .Some(3u32)
+                    assert order.get_view(1) == .Some(2u32)
+                }
+                exp.close().close()
+                eres?
+            }
+            cache.close()
+            cres?
+        }
+    }
+    clock.close()
+    res?
+}
+
+test "polling expiration fires within one interval despite churn and keeps queue bounded" {
+    let clock: ManualClock = ManualClock.new()
+    let res: Result<(), CollectionError> = try {
+        provide { ManualScheduler(clock.share_state()) } {
+            let list: SourceList<u32> = SourceList.empty()
+            let lres: Result<(), CollectionError> = try {
+                let exp: ListExpirePipe<u32, ListConnection<u32>, FnTtlSelector<u32>> = ListExpirePipe.new(
+                    list.connect()?,
+                    FnTtlSelector.new(target_ttl_u32),
+                    .Some(10_000_000u64),
+                )
+                let eres: Result<(), CollectionError> = try {
+                    let mirror: Vec<u32> = []
+                    let _p0: ChangeSet<ListChange<u32>> = list.push(1u32)?
+                    for batch in move exp.poll()? {
+                        apply_list_changes(mut mirror, batch.changes.view_of())
+                    }
+                    let filler: u32 = 100
+                    while clock.now_ns() < 60_000_000u64 {
+                        let due: Vec<u64> = clock.advance_ns(3_000_000u64)
+                        for gid in due {
+                            if exp.on_timer_fired(gid) is .Some(cs) {
+                                apply_list_changes(mut mirror, cs.changes.view_of())
+                            }
+                        }
+                        let _f: ChangeSet<ListChange<u32>> = list.push(filler)?
+                        filler += 1
+                        for batch in move exp.poll()? {
+                            apply_list_changes(mut mirror, batch.changes.view_of())
+                        }
+                        let now: u64 = clock.now_ns()
+                        if now < 25_000_000u64 {
+                            assert mirror.contains(1u32)
+                        }
+                        if now >= 35_000_000u64 {
+                            assert !mirror.contains(1u32)
+                        }
+                    }
+                }
+                exp.close().close()
+                eres?
+            }
+            list.close()
+            lres?
+        }
+    }
+    clock.close()
+    res?
+
+    // Bounded queue: 2000 updates across 10 live keys keep queue_peak <= 10
+    let st: CacheExpireState<u32, TtlRow> = CacheExpireState.new(.None)
+    for i in 0u32..2000u32 {
+        let k: u32 = i % 10
+        let batch: ChangeSet<CacheChange<u32, TtlRow>> = ChangeSet.new(
+            [.Add { key: k, current: TtlRow { id: k, val: i }, current_index: .None }],
+            i.to_u64() + 1,
+        )
+        let _out: ChangeSet<CacheChange<u32, TtlRow>> = st.apply_source_with(batch, { _r => .Some(3_600_000_000_000u64) }, 0)
+    }
+    assert st.queue_peak() <= 10
+}
+
+test "source expiry removes due items handles catch_up and retries after nested edit" {
+    let cache: SourceCache<u32, TtlRow> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let b1: ChangeSet<CacheChange<u32, TtlRow>> = cache.add_or_update_key(1u32, TtlRow { id: 1u32, val: 0u32 })?
+        let cst: SourceCacheExpireState<u32, TtlRow> = SourceCacheExpireState.new(.None)
+        cst.apply_source_with(b1, { _r => .Some(10_000_000u64) }, 0)
+
+        // Renewal committed without updating mirror triggers catch_up instead of removing stale entry
+        let b2: ChangeSet<CacheChange<u32, TtlRow>> = cache.add_or_update_key(1u32, TtlRow { id: 1u32, val: 1u32 })?
+        let stale_rm: Vec<CacheEntry<u32, TtlRow>> = expire_source_cache(mut cst, cache, 10_000_000u64)?
+        assert stale_rm.is_empty()
+        assert cst.take_catch_up()
+        assert cache.lookup(1u32)?.is_some()
+
+        // Apply renewal at t=5ms -> due at t=15ms
+        cst.apply_source_with(b2, { _r => .Some(10_000_000u64) }, 5_000_000u64)
+        assert expire_source_cache(mut cst, cache, 14_000_000u64)?.is_empty()
+        let removed: Vec<CacheEntry<u32, TtlRow>> = expire_source_cache(mut cst, cache, 15_000_000u64)?
+        assert removed.len() == 1
+        assert removed[0].key == 1u32
+        assert removed[0].value.val == 1u32
+        assert cache.lookup(1u32)?.is_none()
+    }
+    cache.close()
+    cres?
+
+    // SourceList expiry retries cleanly after NestedUpdate inside edit
+    let list: SourceList<u32> = SourceList.new([1u32, 2u32])
+    let lres: Result<(), CollectionError> = try {
+        let conn: ListConnection<u32> = list.connect()?
+        let inner_res: Result<(), CollectionError> = try {
+            let lst: SourceListExpireState<u32> = SourceListExpireState.new(.None)
+            for b in move ChangePipe.poll_changes(mut conn)? {
+                lst.apply_source_with(b, { v => if v == 1 { .Some(10_000_000u64) } else { .None } }, 0)
+            }
+            let nested_err: Result<Vec<u32>, CollectionError> = .Ok([])
+            let _eb: ChangeSet<ListChange<u32>> = list.edit { mut _u =>
+                nested_err = try { expire_source_list(mut lst, list, 10_000_000u64)? }
+            }?
+            assert nested_err is .Err(.NestedUpdate)
+            let rem_l: Vec<u32> = expire_source_list(mut lst, list, 10_000_000u64)?
+            assert_eq_u32_vec(rem_l.view_of(), [1u32])
+            assert_eq_u32_vec(list.items()?.view_of(), [2u32])
+        }
+        conn.close()
+        inner_res?
+    }
+    list.close()
+    lres?
+}
+
+priv fn test_insert_clamped<T>(mut v: Vec<T>, index: u64, move item: T) {
+    let n: u64 = v.len()
+    let at: u64 = if index < n { index } else { n }
+    v.push(move item)
+    loop (i: u64 = n) {
+        if i <= at {
+            break
+        }
+        v.swap(i, i - 1)
+        continue(i - 1)
+    }
+}
+
+test "seeded list expiry matches naive due model" {
+    for seed in 1u64..21u64 {
+        let rng: TestRng = TestRng.new(seed)
+        let st: ListExpireState<u32> = ListExpireState.new(.None)
+        let mirror: Vec<u32> = []
+        let model_val: Vec<u32> = []
+        let model_due: Vec<Option<u64>> = []
+        let now: u64 = 0
+        let next_v: u32 = 1
+        for step in 0u64..25u64 {
+            let list_batch_changes: Vec<ListChange<u32>> = []
+            let op: u64 = rng.next_bound(5)
+            let n: u64 = model_val.len()
+            if op <= 1 || n == 0 {
+                let idx: u64 = rng.next_bound(n + 1)
+                let v: u32 = next_v
+                next_v += 1
+                let due: Option<u64> = match ttl_fuzz(v) {
+                    .Some(t) => .Some(now + t)
+                    .None => .None
+                }
+                test_insert_clamped(mut model_val, idx, move v)
+                test_insert_clamped(mut model_due, idx, move due)
+                list_batch_changes.push(.Add { index: idx, item: v })
+            } else if op == 2 {
+                let idx: u64 = rng.next_bound(n)
+                let v: u32 = next_v
+                next_v += 1
+                let due: Option<u64> = match ttl_fuzz(v) {
+                    .Some(t) => .Some(now + t)
+                    .None => .None
+                }
+                let old: u32 = model_val[idx]
+                model_val[idx] = v
+                model_due[idx] = due
+                list_batch_changes.push(.Replace { index: idx, old, new: v })
+            } else if op == 3 {
+                let idx: u64 = rng.next_bound(n)
+                let old: u32 = model_val.try_remove(idx) ?? 0
+                let _od: Option<Option<u64>> = model_due.try_remove(idx)
+                list_batch_changes.push(.Remove { index: idx, old })
+            } else {
+                let from: u64 = rng.next_bound(n)
+                let to: u64 = rng.next_bound(n)
+                if from != to {
+                    let v: u32 = model_val.try_remove(from) ?? 0
+                    let d: Option<u64> = model_due.try_remove(from) ?? .None
+                    test_insert_clamped(mut model_val, to, move v)
+                    test_insert_clamped(mut model_due, to, move d)
+                    list_batch_changes.push(.Move { from, to, item: v })
+                }
+            }
+            if !list_batch_changes.is_empty() {
+                let out: ChangeSet<ListChange<u32>> = st.apply_source_with(
+                    ChangeSet.new(move list_batch_changes, step + 1),
+                    ttl_fuzz,
+                    now,
+                )
+                apply_list_changes(mut mirror, out.changes.view_of())
+            }
+            now += rng.next_bound(12) * 1_000_000u64
+            if st.expire_due(now) is .Some(exp) {
+                apply_list_changes(mut mirror, exp.changes.view_of())
+            }
+            let expected: Vec<u32> = []
+            for i in 0..model_val.len() {
+                let alive: bool = match model_due[i] {
+                    .Some(d) => d > now
+                    .None => true
+                }
+                if alive {
+                    expected.push(model_val[i])
+                }
+            }
+            assert_eq_u32_vec(mirror.view_of(), expected.view_of())
+        }
+    }
+}
+
+// ---------- Tests: REQ-16 Lifecycle & Async Disposal ----------
+
+@derive(Copy, Eq, Show)
+priv struct EvalRec {
+    key: u32
+    val: u32
+}
+
+priv struct AsyncItem {
+    id: u32
+    should_fail: bool
+    log: Shared<Mutex<Vec<u32>>>
+}
+
+impl FallibleAsyncDisposeItem for AsyncItem {
+    fn try_dispose_async(item: AsyncItem) -> Result<(), ReactiveError> {
+        if item.should_fail {
+            return .Err(.External("finalizer failed"))
+        }
+        Shared.with_mutex(item.log) { mut v => v.push(item.id) }
+        .Ok(())
+    }
+}
+
+impl AsyncDisposeItem for AsyncItem {
+    fn dispose_async(item: AsyncItem) {
+        Shared.with_mutex(item.log) { mut v => v.push(item.id) }
+    }
+}
+
+test "list and cache dispose many keep equal replacements and drain on close" {
+    let list: SourceList<u32> = SourceList.new([1u32, 2u32])
+    let l1: Result<(), CollectionError> = try {
+        let dp: ListDisposePipe<u32, ListConnection<u32>> = ListDisposePipe.new(list.connect()?)
+        let inner: Result<(), CollectionError> = try {
+            let _r0: ChangeSet<ListChange<u32>> = list.replace(0, 1u32)?
+            let _r1: ChangeSet<ListChange<u32>> = list.replace(1, 3u32)?
+            let _b: Vec<ChangeSet<ListChange<u32>>> = dp.poll_collecting { a, b => a == b }?
+            let disposed: Vec<u32> = dp.drain_disposed()
+            assert_eq_u32_vec(disposed.view_of(), [2u32])
+        }
+        let ListDisposePipe { pipe, state, pending_dispose: _pd } = dp
+        let rem: Vec<u32> = state.take_remaining()
+        assert_eq_u32_vec(rem.view_of(), [1u32, 3u32])
+        pipe.close()
+        inner?
+    }
+    list.close()
+    l1?
+
+    // Custom same_item predicate (same id)
+    let rows: SourceList<AggRow> = SourceList.new([AggRow { id: 1u32, val: 10i32 }])
+    let l2: Result<(), CollectionError> = try {
+        let rdp: ListDisposePipe<AggRow, ListConnection<AggRow>> = ListDisposePipe.new(rows.connect()?)
+        let inner: Result<(), CollectionError> = try {
+            let _ra: ChangeSet<ListChange<AggRow>> = rows.replace(0, AggRow { id: 1u32, val: 11i32 })?
+            let _rb: ChangeSet<ListChange<AggRow>> = rows.replace(0, AggRow { id: 2u32, val: 20i32 })?
+            let _rb_out: Vec<ChangeSet<ListChange<AggRow>>> = rdp.poll_collecting { a, b => a.id == b.id }?
+            let rdis: Vec<AggRow> = rdp.drain_disposed()
+            assert rdis.len() == 1
+            assert rdis[0].id == 1u32 && rdis[0].val == 11i32
+        }
+        let ListDisposePipe { pipe: rp, state: rs, pending_dispose: _rpd } = rdp
+        assert rs.take_remaining().len() == 1
+        rp.close()
+        inner?
+    }
+    rows.close()
+    l2?
+
+    // CacheDisposeState tracks updates, removes, clears, and remaining
+    let cache: SourceCache<u32, AggRow> = SourceCache.new()
+    let c1: Result<(), CollectionError> = try {
+        let cdp: CacheDisposePipe<u32, AggRow, CacheConnection<u32, AggRow>> = CacheDisposePipe.new(cache.connect()?)
+        let inner: Result<(), CollectionError> = try {
+            let _c1: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 10i32 })?
+            let _c2: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 10i32 })?
+            let _c3: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 12i32 })?
+            let _c4: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(2u32, AggRow { id: 2u32, val: 20i32 })?
+            let _c5: ChangeSet<CacheChange<u32, AggRow>> = cache.remove_key(2u32)?
+            let _cb: Vec<ChangeSet<CacheChange<u32, AggRow>>> = cdp.poll_deferred { a, b => a == b }?
+            let cdis: Vec<CacheEntry<u32, AggRow>> = cdp.drain_disposed()
+            assert cdis.len() == 2
+            assert cdis[0].key == 1u32 && cdis[0].value.val == 10i32
+            assert cdis[1].key == 2u32 && cdis[1].value.val == 20i32
+        }
+        let CacheDisposePipe { pipe: cp, state: cs, pending_dispose: _cpd } = cdp
+        assert cs.take_remaining().len() == 1
+        cp.close()
+        inner?
+    }
+    cache.close()
+    c1?
+}
+
+test "lifecycle hooks and invoke evaluate run before forwarding refresh only" {
+    let cache: SourceCache<u32, EvalRec> = SourceCache.new()
+    let events: Vec<str> = []
+    let cres: Result<(), CollectionError> = try {
+        let _a: ChangeSet<CacheChange<u32, EvalRec>> = cache.add_or_update_key(1u32, EvalRec { key: 1u32, val: 10u32 })?
+        let _u: ChangeSet<CacheChange<u32, EvalRec>> = cache.add_or_update_key(1u32, EvalRec { key: 1u32, val: 11u32 })?
+        let _r: ChangeSet<CacheChange<u32, EvalRec>> = cache.refresh_key(1u32)?
+        let _rm: ChangeSet<CacheChange<u32, EvalRec>> = cache.remove_key(1u32)?
+
+        let conn: CacheConnection<u32, EvalRec> = cache.connect()?
+        let b1: ChangeSet<CacheChange<u32, EvalRec>> = on_cache_item_added(
+            ChangeSet.new([.Add { key: 1u32, current: EvalRec { key: 1u32, val: 10u32 }, current_index: .Some(0) }], 1),
+            { _r, _k => events.push("add") },
+        )
+        let b2: ChangeSet<CacheChange<u32, EvalRec>> = on_cache_item_updated(
+            ChangeSet.new([.Update { key: 1u32, current: EvalRec { key: 1u32, val: 11u32 }, previous: EvalRec { key: 1u32, val: 10u32 }, current_index: .Some(0), previous_index: .Some(0) }], 2),
+            { _c, _p, _k => events.push("upd") },
+        )
+        let b3: ChangeSet<CacheChange<u32, EvalRec>> = invoke_cache_evaluate_with(
+            ChangeSet.new([.Refresh { key: 1u32, current: EvalRec { key: 1u32, val: 11u32 }, current_index: .Some(0) }], 3),
+            { _c, _k => events.push("eval") },
+        )
+        for ch in b3.changes {
+            if ch is .Refresh { .. } {
+                events.push("seen-refresh")
+            }
+        }
+        let _b4: ChangeSet<CacheChange<u32, EvalRec>> = on_cache_item_removed(
+            ChangeSet.new([.Remove { key: 1u32, previous: EvalRec { key: 1u32, val: 11u32 }, previous_index: .Some(0) }], 4),
+            { _p, _k => events.push("rem") },
+        )
+        let _unused1: u64 = b1.len() + b2.len()
+        assert_eq_str_vec(events.view_of(), ["add", "upd", "eval", "seen-refresh", "rem"])
+        conn.close()
+    }
+    cache.close()
+    cres?
+
+    let list_events: Vec<u32> = []
+    let _lb1: ChangeSet<ListChange<u32>> = on_list_item_added(
+        ChangeSet.new([.AddRange { index: 0, items: [1u32, 2u32] }], 1),
+        { v => list_events.push(v) },
+    )
+    let _lb2: ChangeSet<ListChange<u32>> = on_list_item_refreshed(
+        ChangeSet.new([.Refresh { index: 0, item: 9u32 }], 2),
+        { v => list_events.push(v) },
+    )
+    let _lb3: ChangeSet<ListChange<u32>> = on_list_item_removed(
+        ChangeSet.new([.Clear { old: [9u32, 2u32] }], 3),
+        { v => list_events.push(v) },
+    )
+    assert_eq_u32_vec(list_events.view_of(), [1u32, 2u32, 9u32, 9u32, 2u32])
+}
+
+impl KeyedStreamFactory<u32, AggRow, SignalValueStream<bool>> for SignalFactory {
+    fn make_stream(s: SignalFactory, _item: AggRow, _key: u32) -> SignalValueStream<bool> {
+        make_bool_stream(s)
+    }
+}
+
+priv fn close_bool_stream(move s: SignalValueStream<bool>) {
+    s.close()
+}
+
+priv fn close_signal_factory(move f: SignalFactory) {
+    let SignalFactory { sig } = f
+    sig.close()
+}
+
+test "true for observable Layer B pipe runs with Signal values without flicker" {
+    let valid: Signal<bool> = Signal.new(true)
+    let cache: SourceCache<u32, AggRow> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let _a: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 0i32 })?
+        let pipe: CacheTrueForPipe<u32, AggRow, bool, CacheConnection<u32, AggRow>, SignalValueStream<bool>, SignalFactory, PassBoolCond> = CacheTrueForPipe.all(
+            cache.connect()?,
+            SignalFactory { sig: valid.share() },
+            PassBoolCond {},
+        )
+        let pres: Result<(), CollectionError> = try {
+            let first: Vec<bool> = pipe.poll(close_bool_stream)?
+            assert_eq_bool_vec(first.view_of(), [true])
+            let _b: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(2u32, AggRow { id: 2u32, val: 0i32 })?
+            assert pipe.poll(close_bool_stream)?.is_empty()
+            assert valid.set(false).is_some()
+            let changed: Vec<bool> = pipe.poll(close_bool_stream)?
+            assert_eq_bool_vec(changed.view_of(), [false])
+        }
+        pipe.close(close_bool_stream, close_signal_factory).close()
+        pres?
+    }
+    valid.close()
+    cache.close()
+    cres?
+}
+
+test "seeded cache expiry matches naive due model" {
+    for seed in 1u64..16u64 {
+        let rng: TestRng = TestRng.new(seed + 100)
+        let st: CacheExpireState<u32, TtlRow> = CacheExpireState.new(.None)
+        let items: Map<u32, TtlRow> = Map.new<u32, TtlRow>()
+        let order: KeyOrder<u32> = KeyOrder.new<u32>()
+        let dues: Map<u32, Option<u64>> = Map.new<u32, Option<u64>>()
+        let now: u64 = 0
+        for step in 0u64..25u64 {
+            let k: u32 = rng.next_bound(8).to_u32()
+            let v: u32 = rng.next_bound(15).to_u32()
+            let op: u64 = rng.next_bound(4)
+            let batch_ch: Vec<CacheChange<u32, TtlRow>> = []
+            if op <= 1 {
+                let row: TtlRow = TtlRow { id: k, val: v }
+                let due: Option<u64> = match ttl_fuzz(v) {
+                    .Some(t) => .Some(now + t)
+                    .None => .None
+                }
+                if items.contains(k) {
+                    let prev: TtlRow = items.get_cloned(k) ?? row
+                    let pi: Option<u64> = order.index_of(k)
+                    batch_ch.push(.Update { key: k, current: row, previous: prev, current_index: pi, previous_index: pi })
+                } else {
+                    batch_ch.push(.Add { key: k, current: row, current_index: .Some(order.len()) })
+                }
+                dues.insert(k, due)
+            } else if op == 2 && items.contains(k) {
+                let prev: TtlRow = items.get_cloned(k) ?? TtlRow { id: k, val: 0u32 }
+                batch_ch.push(.Remove { key: k, previous: prev, previous_index: order.index_of(k) })
+                let _rd: Option<Option<u64>> = dues.remove(k)
+            } else if op == 3 && !items.is_empty() {
+                batch_ch.push(.Clear { previous: [] })
+                dues.clear()
+            }
+            if !batch_ch.is_empty() {
+                let out: ChangeSet<CacheChange<u32, TtlRow>> = st.apply_source_with(
+                    ChangeSet.new(move batch_ch, step + 1),
+                    { r => ttl_fuzz(r.val) },
+                    now,
+                )
+                apply_cache_changes(mut items, mut order, out.changes.view_of())
+            }
+            now += rng.next_bound(12) * 1_000_000u64
+            if st.expire_due(now) is .Some(exp) {
+                apply_cache_changes(mut items, mut order, exp.changes.view_of())
+            }
+            // Every live item in mirror must have due > now or None
+            let all_live_valid: bool = true
+            for i in 0..order.len() {
+                if order.get_view(i) is .Some(kv) {
+                    let d_opt: Option<u64> = dues.get_cloned(kv) ?? .None
+                    if d_opt is .Some(d) {
+                        if d <= now {
+                            all_live_valid = false
+                        }
+                    }
+                }
+            }
+            assert all_live_valid
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct EvalItemRec {
+    val: u32
+}
+
+impl EvaluateItem for EvalItemRec {
+    fn evaluate(_item: EvalItemRec) {}
+}
+
+@derive(Copy, Eq, Show)
+priv struct DisposeCopyRec {
+    id: u32
+}
+
+impl DisposeItem for DisposeCopyRec {
+    fn dispose(_item: DisposeCopyRec) {}
+}
+
+@derive(Copy, Eq, Show)
+priv struct AsyncCopyItem {
+    id: u32
+    should_fail: bool
+}
+
+impl FallibleAsyncDisposeItem for AsyncCopyItem {
+    fn try_dispose_async(item: AsyncCopyItem) -> Result<(), ReactiveError> {
+        if item.should_fail {
+            .Err(.External("finalizer failed"))
+        } else {
+            .Ok(())
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NoopBatchAction {}
+
+impl BatchAction<ListChange<u32>> for NoopBatchAction {
+    fn call_batch(mut _s: NoopBatchAction, _batch: ChangeSet<ListChange<u32>>) {}
+}
+
+@derive(Copy)
+priv struct CountChangeAction {
+    count: u64
+}
+
+impl ChangeAction<ListChange<u32>> for CountChangeAction {
+    fn call_change(mut s: CountChangeAction, _change: ListChange<u32>) {
+        s.count += 1
+    }
+}
+
+@derive(Copy)
+priv struct CountItemAction {
+    count: u64
+}
+
+impl ItemChangeAction<u32> for CountItemAction {
+    fn call_item_change(mut s: CountItemAction, _change: ListItemChange<u32>) {
+        s.count += 1
+    }
+}
+
+test "Layer B eval dispose async_dispose and side effect pipes" {
+    let eval_cache: SourceCache<u32, EvalItemRec> = SourceCache.new()
+    let eres: Result<(), CollectionError> = try {
+        let eval_pipe: CacheEvalPipe<CacheChangesPipe<u32, EvalItemRec>> = CacheEvalPipe.new(eval_cache.changes())
+        let inner: Result<(), CollectionError> = try {
+            let _ea: ChangeSet<CacheChange<u32, EvalItemRec>> = eval_cache.add_or_update_key(1u32, EvalItemRec { val: 10u32 })?
+            let _er: ChangeSet<CacheChange<u32, EvalItemRec>> = eval_cache.refresh_key(1u32)?
+            let eval_out: Vec<ChangeSet<CacheChange<u32, EvalItemRec>>> = eval_pipe.poll()?
+            assert eval_out.len() == 2
+        }
+        eval_pipe.into_pipe().close()
+        inner?
+    }
+    eval_cache.close()
+    eres?
+
+    let dlist: SourceList<DisposeCopyRec> = SourceList.new([
+        DisposeCopyRec { id: 1u32 },
+        DisposeCopyRec { id: 2u32 },
+    ])
+    let dres: Result<(), CollectionError> = try {
+        let dpipe: ListDisposePipe<DisposeCopyRec, ListConnection<DisposeCopyRec>> = ListDisposePipe.new(dlist.connect()?)
+        let inner: Result<(), CollectionError> = try {
+            let _dr: ChangeSet<ListChange<DisposeCopyRec>> = dlist.remove(0)?
+            let dp_out: Vec<ChangeSet<ListChange<DisposeCopyRec>>> = dpipe.poll()?
+            assert dp_out.len() == 2
+        }
+        dpipe.close().close()
+        inner?
+    }
+    dlist.close()
+    dres?
+
+    let ares_outer: Result<(), CollectionError> = try {
+        provide { std.tasks.PoolTasks } {
+            let acache: SourceCache<u32, AsyncCopyItem> = SourceCache.new()
+            let inner_a: Result<(), CollectionError> = try {
+                let apipe: CacheAsyncDisposePipe<u32, AsyncCopyItem, CacheConnection<u32, AsyncCopyItem>> = CacheAsyncDisposePipe.new(acache.connect()?, 2)
+                let ap_res: Result<(), CollectionError> = try {
+                    let _aa1: ChangeSet<CacheChange<u32, AsyncCopyItem>> = acache.add_or_update_key(1u32, AsyncCopyItem { id: 1u32, should_fail: false })?
+                    let _aa2: ChangeSet<CacheChange<u32, AsyncCopyItem>> = acache.add_or_update_key(2u32, AsyncCopyItem { id: 2u32, should_fail: true })?
+                    let _aa3: ChangeSet<CacheChange<u32, AsyncCopyItem>> = acache.add_or_update_key(3u32, AsyncCopyItem { id: 3u32, should_fail: false })?
+                    let _ar1: ChangeSet<CacheChange<u32, AsyncCopyItem>> = acache.remove_key(1u32)?
+                    let _ap_out: Vec<ChangeSet<CacheChange<u32, AsyncCopyItem>>> = apipe.poll()?
+                    assert apipe.queued_count() == 1
+                }
+                let (conn, ares) = apipe.close_and_await()
+                conn.close()
+                ap_res?
+                assert ares.succeeded == 2
+                assert ares.failed == 1
+            }
+            acache.close()
+            inner_a?
+        }
+    }
+    ares_outer?
+
+    let slist: SourceList<u32> = SourceList.new([1u32, 2u32])
+    let sres: Result<(), CollectionError> = try {
+        let p1: OnChangesPipe<ListConnection<u32>, NoopBatchAction> = OnChangesPipe.new(slist.connect()?, NoopBatchAction {})
+        let r1: Result<(), CollectionError> = try {
+            let p2: ForEachChangePipe<ListConnection<u32>, CountChangeAction> = ForEachChangePipe.new(slist.connect()?, CountChangeAction { count: 0 })
+            let r2: Result<(), CollectionError> = try {
+                let p3: ForEachItemChangePipe<u32, ListConnection<u32>, CountItemAction> = ForEachItemChangePipe.new(slist.connect()?, CountItemAction { count: 0 })
+                let r3: Result<(), CollectionError> = try {
+                    assert p1.poll()?.len() == 1
+                    assert p2.poll()?.len() == 1
+                    assert p3.poll()?.len() == 1
+                }
+                p3.into_pipe().close()
+                r3?
+            }
+            p2.into_pipe().close()
+            r2?
+        }
+        p1.into_pipe().close()
+        r1?
+    }
+    slist.close()
+    sres?
+}
+
+test "async dispose many runs on PoolTasks and isolates failing finalizers" {
+    provide { std.tasks.PoolTasks } {
+        let entries: Vec<CacheEntry<u32, AsyncCopyItem>> = []
+        for id in 1u32..7u32 {
+            let bad: bool = id == 2 || id == 3 || id == 5
+            entries.push(CacheEntry.new(id, AsyncCopyItem { id, should_fail: bad }))
+        }
+        let res: AsyncDisposeResult = async_dispose_many_fallible(move entries, 4)
+        assert res.succeeded == 3
+        assert res.failed == 3
+    }
+}
+
+// ---------- Tests: REQ-16 Side Effects ----------
+
+test "list side effects expand item changes and tap before forwarding" {
+    let list: SourceList<u32> = SourceList.empty()
+    let lres: Result<(), CollectionError> = try {
+        let seen_order: Vec<str> = []
+        let _b1: ChangeSet<ListChange<u32>> = list.add_range([1u32, 2u32])?
+        let _b2: ChangeSet<ListChange<u32>> = list.replace(1, 3u32)?
+        let _b3: ChangeSet<ListChange<u32>> = list.remove_range(0, 2)?
+
+        let conn: ListConnection<u32> = list.connect()?
+        conn.close()
+        let live: ListChangesPipe<u32> = list.changes()
+        let inner: Result<(), CollectionError> = try {
+            let _c1: ChangeSet<ListChange<u32>> = list.add_range([1u32, 2u32])?
+            let _c2: ChangeSet<ListChange<u32>> = list.replace(1, 3u32)?
+            let _c3: ChangeSet<ListChange<u32>> = list.remove_range(0, 2)?
+
+            let batches: Vec<ChangeSet<ListChange<u32>>> = ChangePipe.poll_changes(mut live)?
+            assert batches.len() == 3
+            let item_changes: Vec<ListItemChange<u32>> = []
+            for batch in move batches {
+                let tapped: ChangeSet<ListChange<u32>> = tap_for_each_item_change(move batch) { ic =>
+                    item_changes.push(ic)
+                    seen_order.push("tap")
+                }
+                seen_order.push("forward")
+                assert !tapped.is_empty()
+            }
+            assert item_changes.len() == 5
+            assert item_changes[0].reason is .Add && item_changes[0].current == 1u32 && item_changes[0].current_index == .Some(0)
+            assert item_changes[1].reason is .Add && item_changes[1].current == 2u32 && item_changes[1].current_index == .Some(1)
+            assert item_changes[2].reason is .Replace && item_changes[2].current == 3u32 && item_changes[2].previous == .Some(2u32)
+            assert item_changes[3].reason is .Remove && item_changes[3].current == 1u32 && item_changes[3].current_index == .Some(0)
+            assert item_changes[4].reason is .Remove && item_changes[4].current == 3u32 && item_changes[4].current_index == .Some(1)
+            assert seen_order[0] == "tap"
+            assert seen_order[seen_order.len() - 1] == "forward"
+
+            let _d1: ChangeSet<ListChange<u32>> = list.add_range([10u32, 20u32])?
+        }
+        let fp: ListFlattenItemChangesPipe<u32, ListChangesPipe<u32>> = ListFlattenItemChangesPipe.new(move live, true)
+        let fp_res: Result<(), CollectionError> = try {
+            inner?
+            let flat: Vec<ListItemChange<u32>> = fp.poll()?
+            assert flat.len() == 2
+            assert flat[0].current_index is .None && flat[0].previous_index is .None
+        }
+        fp.into_pipe().close()
+        fp_res?
+    }
+    list.close()
+    lres?
+}
+
+test "cache side effects flatten changes clone mirror and flatten buffer" {
+    let cache: SourceCache<u32, AggRow> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let live: CacheChangesPipe<u32, AggRow> = cache.changes()
+        let inner_res: Result<(), CollectionError> = try {
+            let _b1: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 10i32 })?
+            let _b2: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(2u32, AggRow { id: 2u32, val: 20i32 })?
+            let _b3: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 11i32 })?
+            let _b4: ChangeSet<CacheChange<u32, AggRow>> = cache.remove_key(2u32)?
+            let _b5: ChangeSet<CacheChange<u32, AggRow>> = cache.clear()?
+
+            let batches: Vec<ChangeSet<CacheChange<u32, AggRow>>> = ChangePipe.poll_changes(mut live)?
+            assert batches.len() == 5
+            let merged: Option<ChangeSet<CacheChange<u32, AggRow>>> = flatten_buffer(batches.view_of())
+            assert merged is .Some(m) && m.changes.len() == 5 && m.version == 5
+
+            let mirror: Vec<AggRow> = []
+            for batch in batches {
+                apply_cache_clone_changes(mut mirror, batch.changes.view_of())
+            }
+            assert mirror.is_empty()
+
+            let _b6: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(9u32, AggRow { id: 9u32, val: 99i32 })?
+        }
+        let fp: CacheFlattenChangesPipe<CacheChangesPipe<u32, AggRow>> = CacheFlattenChangesPipe.new(move live)
+        let fp_res: Result<(), CollectionError> = try {
+            inner_res?
+            let flat: Vec<CacheChange<u32, AggRow>> = fp.poll()?
+            assert flat.len() == 1
+            assert flat[0] is .Add { key: 9u32, .. }
+        }
+        fp.into_pipe().close()
+        fp_res?
+    }
+    cache.close()
+    cres?
+}

@@ -1,0 +1,481 @@
+namespace breactive
+
+/// Tagged running numeric accumulator replacing Rust's TypeId/Any downcast hack.
+@derive(Copy, Eq)
+pub enum NumericAcc {
+    Float { sum: f64, comp: f64 }
+    Signed(i64)
+    Unsigned(u64)
+}
+
+/// Numeric operations for incremental sum_by / avg_by / std_dev_by aggregations.
+/// Floating-point implementations use Neumaier compensated summation.
+pub trait Numeric {
+    fn zero_acc(dummy: Self) -> NumericAcc
+    fn add_to(v: Self, mut acc: NumericAcc)
+    fn sub_from(v: Self, mut acc: NumericAcc)
+    fn finish(dummy: Self, acc: NumericAcc) -> Self
+    fn to_f64(v: Self) -> f64
+}
+
+priv fn neumaier_add(sum: f64, comp: f64, value: f64) -> NumericAcc {
+    let total: f64 = sum + value
+    let next_comp: f64 = if std.f64.is_finite(total) {
+        if std.f64.abs(sum) >= std.f64.abs(value) {
+            comp + ((sum - total) + value)
+        } else {
+            comp + ((value - total) + sum)
+        }
+    } else {
+        comp
+    }
+    .Float { sum: total, comp: next_comp }
+}
+
+priv fn neumaier_finish(acc: NumericAcc) -> f64 {
+    match acc {
+        .Float { sum, comp } => {
+            if !std.f64.is_finite(sum) {
+                sum
+            } else {
+                sum + comp
+            }
+        }
+        .Signed(s) => s.to_f64()
+        .Unsigned(u) => u.to_f64()
+    }
+}
+
+impl Numeric for i32 {
+    fn zero_acc(_dummy: i32) -> NumericAcc {
+        .Signed(0i64)
+    }
+
+    fn add_to(v: i32, mut acc: NumericAcc) {
+        if acc is .Signed(s) {
+            acc = .Signed(s + v.to_i64())
+        }
+    }
+
+    fn sub_from(v: i32, mut acc: NumericAcc) {
+        if acc is .Signed(s) {
+            acc = .Signed(s - v.to_i64())
+        }
+    }
+
+    fn finish(_dummy: i32, acc: NumericAcc) -> i32 {
+        match acc {
+            .Signed(s) => s.to_i32()
+            .Unsigned(u) => u.to_i32()
+            .Float { sum, comp } => (sum + comp).to_i32()
+        }
+    }
+
+    fn to_f64(v: i32) -> f64 {
+        v.to_f64()
+    }
+}
+
+impl Numeric for i64 {
+    fn zero_acc(_dummy: i64) -> NumericAcc {
+        .Signed(0i64)
+    }
+
+    fn add_to(v: i64, mut acc: NumericAcc) {
+        if acc is .Signed(s) {
+            acc = .Signed(s + v)
+        }
+    }
+
+    fn sub_from(v: i64, mut acc: NumericAcc) {
+        if acc is .Signed(s) {
+            acc = .Signed(s - v)
+        }
+    }
+
+    fn finish(_dummy: i64, acc: NumericAcc) -> i64 {
+        match acc {
+            .Signed(s) => s
+            .Unsigned(u) => u.to_i64()
+            .Float { sum, comp } => (sum + comp).to_i64()
+        }
+    }
+
+    fn to_f64(v: i64) -> f64 {
+        v.to_f64()
+    }
+}
+
+impl Numeric for u32 {
+    fn zero_acc(_dummy: u32) -> NumericAcc {
+        .Unsigned(0u64)
+    }
+
+    fn add_to(v: u32, mut acc: NumericAcc) {
+        if acc is .Unsigned(u) {
+            acc = .Unsigned(u + v.to_u64())
+        }
+    }
+
+    fn sub_from(v: u32, mut acc: NumericAcc) {
+        if acc is .Unsigned(u) {
+            acc = .Unsigned(u - v.to_u64())
+        }
+    }
+
+    fn finish(_dummy: u32, acc: NumericAcc) -> u32 {
+        match acc {
+            .Unsigned(u) => u.to_u32()
+            .Signed(s) => s.to_u32()
+            .Float { sum, comp } => (sum + comp).to_u32()
+        }
+    }
+
+    fn to_f64(v: u32) -> f64 {
+        v.to_f64()
+    }
+}
+
+impl Numeric for u64 {
+    fn zero_acc(_dummy: u64) -> NumericAcc {
+        .Unsigned(0u64)
+    }
+
+    fn add_to(v: u64, mut acc: NumericAcc) {
+        if acc is .Unsigned(u) {
+            acc = .Unsigned(u + v)
+        }
+    }
+
+    fn sub_from(v: u64, mut acc: NumericAcc) {
+        if acc is .Unsigned(u) {
+            acc = .Unsigned(u - v)
+        }
+    }
+
+    fn finish(_dummy: u64, acc: NumericAcc) -> u64 {
+        match acc {
+            .Unsigned(u) => u
+            .Signed(s) => s.to_u64()
+            .Float { sum, comp } => (sum + comp).to_u64()
+        }
+    }
+
+    fn to_f64(v: u64) -> f64 {
+        v.to_f64()
+    }
+}
+
+impl Numeric for f32 {
+    fn zero_acc(_dummy: f32) -> NumericAcc {
+        .Float { sum: 0.0, comp: 0.0 }
+    }
+
+    fn add_to(v: f32, mut acc: NumericAcc) {
+        if acc is .Float { sum, comp } {
+            acc = neumaier_add(sum, comp, v.to_f64())
+        }
+    }
+
+    fn sub_from(v: f32, mut acc: NumericAcc) {
+        if acc is .Float { sum, comp } {
+            acc = neumaier_add(sum, comp, 0.0 - v.to_f64())
+        }
+    }
+
+    fn finish(_dummy: f32, acc: NumericAcc) -> f32 {
+        neumaier_finish(acc).to_f32()
+    }
+
+    fn to_f64(v: f32) -> f64 {
+        v.to_f64()
+    }
+}
+
+impl Numeric for f64 {
+    fn zero_acc(_dummy: f64) -> NumericAcc {
+        .Float { sum: 0.0, comp: 0.0 }
+    }
+
+    fn add_to(v: f64, mut acc: NumericAcc) {
+        if acc is .Float { sum, comp } {
+            acc = neumaier_add(sum, comp, v)
+        }
+    }
+
+    fn sub_from(v: f64, mut acc: NumericAcc) {
+        if acc is .Float { sum, comp } {
+            acc = neumaier_add(sum, comp, 0.0 - v)
+        }
+    }
+
+    fn finish(_dummy: f64, acc: NumericAcc) -> f64 {
+        neumaier_finish(acc)
+    }
+
+    fn to_f64(v: f64) -> f64 {
+        v
+    }
+}
+
+/// Magnitude from which a removal recomputes a floating-point total from remaining values (2^53).
+pub const RECOMPUTE_MAGNITUDE: f64 = 9_007_199_254_740_992.0
+
+/// Neumaier-compensated sum tracking infinities and NaNs separately so removing them restores the finite sum.
+@derive(Copy, Eq)
+pub struct FloatSum {
+    priv sum: f64
+    priv compensation: f64
+    priv nan_count: u64
+    priv pos_inf_count: u64
+    priv neg_inf_count: u64
+}
+
+pub fn FloatSum.new() -> FloatSum {
+    FloatSum {
+        sum: 0.0,
+        compensation: 0.0,
+        nan_count: 0,
+        pos_inf_count: 0,
+        neg_inf_count: 0,
+    }
+}
+
+priv fn FloatSum.accumulate(mut s: FloatSum, value: f64) {
+    let total: f64 = s.sum + value
+    if std.f64.is_finite(total) {
+        if std.f64.abs(s.sum) >= std.f64.abs(value) {
+            s.compensation += (s.sum - total) + value
+        } else {
+            s.compensation += (value - total) + s.sum
+        }
+    }
+    s.sum = total
+}
+
+priv fn FloatSum.count_non_finite(mut s: FloatSum, value: f64, adding: bool) -> bool {
+    if std.f64.is_nan(value) {
+        if adding {
+            s.nan_count = std.u64.saturating_add(s.nan_count, 1)
+        } else {
+            s.nan_count = std.u64.saturating_sub(s.nan_count, 1)
+        }
+        true
+    } else if value == std.f64.INFINITY {
+        if adding {
+            s.pos_inf_count = std.u64.saturating_add(s.pos_inf_count, 1)
+        } else {
+            s.pos_inf_count = std.u64.saturating_sub(s.pos_inf_count, 1)
+        }
+        true
+    } else if value == std.f64.NEG_INFINITY {
+        if adding {
+            s.neg_inf_count = std.u64.saturating_add(s.neg_inf_count, 1)
+        } else {
+            s.neg_inf_count = std.u64.saturating_sub(s.neg_inf_count, 1)
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn FloatSum.add(mut s: FloatSum, value: f64) {
+    if !s.count_non_finite(value, true) {
+        s.accumulate(value)
+    }
+}
+
+/// Removes value from the running sum. Returns true when callers must recompute from remaining values.
+pub fn FloatSum.remove(mut s: FloatSum, value: f64) -> bool {
+    if s.count_non_finite(value, false) {
+        return false
+    }
+    if std.f64.abs(value) >= RECOMPUTE_MAGNITUDE || !std.f64.is_finite(s.sum) {
+        return true
+    }
+    s.accumulate(0.0 - value)
+    false
+}
+
+pub fn FloatSum.value(s: FloatSum) -> f64 {
+    if s.nan_count > 0 || (s.pos_inf_count > 0 && s.neg_inf_count > 0) {
+        std.f64.NAN
+    } else if s.pos_inf_count > 0 {
+        std.f64.INFINITY
+    } else if s.neg_inf_count > 0 {
+        std.f64.NEG_INFINITY
+    } else if !std.f64.is_finite(s.sum) {
+        s.sum
+    } else {
+        s.sum + s.compensation
+    }
+}
+
+pub fn FloatSum.reset(mut s: FloatSum) {
+    s.sum = 0.0
+    s.compensation = 0.0
+    s.nan_count = 0
+    s.pos_inf_count = 0
+    s.neg_inf_count = 0
+}
+
+/// Compensated sums of values and squares backing std_dev_by.
+pub struct StdDevTotals {
+    priv sum: FloatSum
+    priv squares: FloatSum
+}
+
+pub fn StdDevTotals.new() -> StdDevTotals {
+    StdDevTotals {
+        sum: FloatSum.new(),
+        squares: FloatSum.new(),
+    }
+}
+
+pub fn StdDevTotals.add(mut t: StdDevTotals, value: f64) {
+    t.sum.add(value)
+    t.squares.add(value * value)
+}
+
+pub fn StdDevTotals.remove(mut t: StdDevTotals, value: f64) -> bool {
+    let rs: bool = t.sum.remove(value)
+    let rq: bool = t.squares.remove(value * value)
+    rs || rq
+}
+
+pub fn StdDevTotals.reset(mut t: StdDevTotals) {
+    t.sum.reset()
+    t.squares.reset()
+}
+
+/// Matches upstream dXn.Reactive std_dev_by formula: sqrt(max(0, sum_sq - sum^2 / n)) * (1 / (n - 1)).
+pub fn std_dev_from_totals(count: u64, sum: f64, sum_squares: f64, fallback_value: f64) -> f64 {
+    if count < 2 {
+        return fallback_value
+    }
+    let count_f: f64 = count.to_f64()
+    let variance_numerator: f64 = std.f64.max(sum_squares - ((sum * sum) / count_f), 0.0)
+    std.f64.sqrt(variance_numerator) * (1.0 / (count_f - 1.0))
+}
+
+pub fn StdDevTotals.std_dev(t: StdDevTotals, count: u64, fallback_value: f64) -> f64 {
+    std_dev_from_totals(count, t.sum.value(), t.squares.value(), fallback_value)
+}
+
+/// Running total for any Numeric type using FloatSum for floating-point types and NumericAcc for integers.
+pub struct RunningTotal {
+    priv acc: NumericAcc
+    priv float_sum: FloatSum
+    priv is_float: bool
+}
+
+pub fn RunningTotal.new<N: Numeric>(dummy: N) -> RunningTotal {
+    let z: NumericAcc = Numeric.zero_acc(dummy)
+    let is_float: bool = z is .Float { .. }
+    RunningTotal {
+        acc: z,
+        float_sum: FloatSum.new(),
+        is_float,
+    }
+}
+
+pub fn RunningTotal.add<N: Numeric>(mut rt: RunningTotal, value: N) {
+    if rt.is_float {
+        rt.float_sum.add(Numeric.to_f64(value))
+    } else {
+        Numeric.add_to(value, mut rt.acc)
+    }
+}
+
+pub fn RunningTotal.remove<N: Numeric>(mut rt: RunningTotal, value: N) -> bool {
+    if rt.is_float {
+        rt.float_sum.remove(Numeric.to_f64(value))
+    } else {
+        Numeric.sub_from(value, mut rt.acc)
+        false
+    }
+}
+
+pub fn RunningTotal.value<N: Numeric>(rt: RunningTotal, dummy: N) -> N {
+    if rt.is_float {
+        let f: f64 = rt.float_sum.value()
+        Numeric.finish(dummy, .Float { sum: f, comp: 0.0 })
+    } else {
+        Numeric.finish(dummy, rt.acc)
+    }
+}
+
+pub fn RunningTotal.reset<N: Numeric>(mut rt: RunningTotal, dummy: N) {
+    rt.acc = Numeric.zero_acc(dummy)
+    rt.float_sum.reset()
+}
+
+/// Total order over f64 where NaN sorts greater than every number and equals itself.
+pub fn total_cmp_f64(left: f64, right: f64) -> Ordering {
+    let left_nan: bool = std.f64.is_nan(left)
+    let right_nan: bool = std.f64.is_nan(right)
+    if left_nan && right_nan {
+        .Equal
+    } else if left_nan {
+        .Greater
+    } else if right_nan {
+        .Less
+    } else if left < right {
+        .Less
+    } else if left > right {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn total_eq_f64(left: f64, right: f64) -> bool {
+    total_cmp_f64(left, right) is .Equal
+}
+
+/// Total order over f32 where NaN sorts greater than every number and equals itself.
+pub fn total_cmp_f32(left: f32, right: f32) -> Ordering {
+    total_cmp_f64(left.to_f64(), right.to_f64())
+}
+
+pub fn total_eq_f32(left: f32, right: f32) -> bool {
+    total_cmp_f32(left, right) is .Equal
+}
+
+/// Total order trait used by min_by/max_by so NaN handling is independent of arrival order.
+pub trait TotalComparable {
+    fn total_cmp(left: Self, right: Self) -> Ordering
+}
+
+impl TotalComparable for i32 {
+    fn total_cmp(left: i32, right: i32) -> Ordering { left.cmp(right) }
+}
+
+impl TotalComparable for i64 {
+    fn total_cmp(left: i64, right: i64) -> Ordering { left.cmp(right) }
+}
+
+impl TotalComparable for u32 {
+    fn total_cmp(left: u32, right: u32) -> Ordering { left.cmp(right) }
+}
+
+impl TotalComparable for u64 {
+    fn total_cmp(left: u64, right: u64) -> Ordering { left.cmp(right) }
+}
+
+impl TotalComparable for f32 {
+    fn total_cmp(left: f32, right: f32) -> Ordering { total_cmp_f32(left, right) }
+}
+
+impl TotalComparable for f64 {
+    fn total_cmp(left: f64, right: f64) -> Ordering { total_cmp_f64(left, right) }
+}
+
+impl TotalComparable for str {
+    fn total_cmp(left: str, right: str) -> Ordering { left.cmp(right) }
+}
+
+pub fn total_eq<T: TotalComparable>(left: T, right: T) -> bool {
+    TotalComparable.total_cmp(left, right) is .Equal
+}

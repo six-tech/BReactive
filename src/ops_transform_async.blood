@@ -1,0 +1,913 @@
+namespace breactive
+
+// ============================================================================
+// Async transform options, outcomes & sequence-based cancellation
+// (Uses Blood std.tasks scope/fork named fns, Channel, CancelSource;
+//  zero panic_as_error, zero Box<dyn Any>, zero Tasks.Deterministic)
+// ============================================================================
+
+/// Options controlling concurrency and refresh behavior on async transforms.
+@derive(Copy, Eq, Show)
+pub struct TransformAsyncOptions {
+    pub maximum_concurrency: Option<u64>
+    pub transform_on_refresh: bool
+}
+
+pub fn TransformAsyncOptions.default_opts() -> TransformAsyncOptions {
+    TransformAsyncOptions {
+        maximum_concurrency: .None,
+        transform_on_refresh: false,
+    }
+}
+
+pub fn TransformAsyncOptions.new(maximum_concurrency: Option<u64>, transform_on_refresh: bool) -> TransformAsyncOptions {
+    TransformAsyncOptions { maximum_concurrency, transform_on_refresh }
+}
+
+/// Normalizes concurrency limit: Some(0) becomes 1; None becomes max(jobs, 1).
+pub fn async_effective_concurrency(maximum_concurrency: Option<u64>, jobs: u64) -> u64 {
+    match maximum_concurrency {
+        .Some(limit) => if limit == 0 { 1 } else { limit }
+        .None => if jobs == 0 { 1 } else { jobs }
+    }
+}
+
+/// Outcome produced by one async transform worker job (typed, zero Box<dyn Any>).
+@derive(Eq, Show)
+pub enum AsyncJobOutcome<O> {
+    Done(O)
+    Cancelled
+    Failed(str)
+}
+
+/// Functor trait executed by bounded std.tasks workers (Portable + Shareable structs).
+/// Traits in Blood are strictly pure; cooperative cancellation checks borrow CancelSource (pure).
+pub trait AsyncTransformTask<T, U> {
+    fn run_task(s: Self, item: T, cancel: std.tasks.CancelSource) -> U from {}
+}
+
+/// Fallible functor trait executed by bounded std.tasks workers.
+pub trait AsyncFallibleTask<T, U, E> {
+    fn try_run_task(s: Self, item: T, cancel: std.tasks.CancelSource) -> Result<U, E> from {}
+}
+
+/// One-to-many functor trait executed by bounded std.tasks workers.
+pub trait AsyncManyTask<T, C> {
+    fn run_many_task(s: Self, item: T, cancel: std.tasks.CancelSource) -> Vec<C> from {}
+}
+
+/// Sequence-numbered cancellation registry mirroring upstream AsyncCancellation<I>.
+/// Superseding a key cancels jobs with earlier sequence numbers; closing cancels all.
+pub struct AsyncCancellation<I> {
+    priv next_sequence: u64
+    priv superseded: Map<I, u64>
+    priv cleared: u64
+    priv closed: bool
+    priv next_token: u64
+}
+
+pub fn AsyncCancellation.new<I>() -> AsyncCancellation<I> {
+    AsyncCancellation {
+        next_sequence: 0,
+        superseded: Map.new<I, u64>(),
+        cleared: 0,
+        closed: false,
+        next_token: 0,
+    }
+}
+
+pub fn AsyncCancellation.next_message<I>(mut c: AsyncCancellation<I>) -> u64 {
+    c.next_sequence = std.u64.saturating_add(c.next_sequence, 1)
+    c.next_sequence
+}
+
+pub fn AsyncCancellation.supersede<I: std.Clone + std.Eq + std.Hash>(
+    mut c: AsyncCancellation<I>,
+    move id: I,
+    sequence: u64,
+) {
+    c.superseded.insert(move id, sequence)
+}
+
+pub fn AsyncCancellation.clear<I>(mut c: AsyncCancellation<I>, sequence: u64) {
+    c.cleared = sequence
+}
+
+pub fn AsyncCancellation.close<I>(mut c: AsyncCancellation<I>) {
+    c.closed = true
+}
+
+pub fn AsyncCancellation.is_closed<I>(c: AsyncCancellation<I>) -> bool {
+    c.closed
+}
+
+pub fn AsyncCancellation.is_superseded<I: std.Eq + std.Hash>(
+    c: AsyncCancellation<I>,
+    id: I,
+    sequence: u64,
+) -> bool {
+    if c.closed || c.cleared > sequence {
+        return true
+    }
+    match c.superseded.get_cloned(id) {
+        .Some(sup) => sup > sequence
+        .None => false
+    }
+}
+
+pub fn AsyncCancellation.processed<I: std.Clone + std.Eq + std.Hash>(
+    mut c: AsyncCancellation<I>,
+    sequence: u64,
+) {
+    let keep_keys: Vec<I> = []
+    let keep_seqs: Vec<u64> = []
+    let all_keys: Vec<I> = c.superseded.keys()
+    for kv in move all_keys {
+        if c.superseded.get_cloned(kv) is .Some(sup) {
+            if sup > sequence {
+                keep_keys.push(move kv)
+                keep_seqs.push(sup)
+            }
+        }
+    }
+    c.superseded.clear()
+    for i in 0..keep_keys.len() {
+        c.superseded.insert(keep_keys[i].clone(), keep_seqs[i])
+    }
+}
+
+// ============================================================================
+// Named worker functions for std.tasks fork { ... } (zero inline closures!)
+// ============================================================================
+
+@derive(Copy)
+priv struct AsyncJobEnvelope<T> {
+    ordinal: u64
+    item: T
+}
+
+priv struct AsyncResultEnvelope<O> {
+    ordinal: u64
+    outcome: AsyncJobOutcome<O>
+}
+
+priv fn op_async_pool_worker<T: std.Portable, U: std.Portable, F: AsyncTransformTask<T, U> + std.Portable>(
+    work_ch: std.sync.Channel<AsyncJobEnvelope<T>>,
+    results_ch: std.sync.Channel<AsyncResultEnvelope<U>>,
+    cancel_ch: std.sync.Channel<std.tasks.CancelSource>,
+    task_ch: std.sync.Channel<F>,
+) needs { std.tasks.Tasks } {
+    let cancel_src: std.tasks.CancelSource = match cancel_ch.try_recv() {
+        .Ok(cs) => move cs
+        .Err(_) => return
+    }
+    let task: F = match task_ch.try_recv() {
+        .Ok(t) => move t
+        .Err(_) => {
+            std.tasks.CancelSource.close(move cancel_src)
+            return
+        }
+    }
+    loop {
+        match work_ch.try_recv() {
+            .Ok(env) => {
+                let outcome: AsyncJobOutcome<U> = if cancel_src.is_cancelled() {
+                    .Cancelled
+                } else {
+                    let tok: std.tasks.CancelToken = cancel_src.token()
+                    if tok.is_cancelled() {
+                        .Cancelled
+                    } else {
+                        let val: U = task.run_task(env.item, cancel_src)
+                        if cancel_src.is_cancelled() {
+                            .Cancelled
+                        } else {
+                            .Done(move val)
+                        }
+                    }
+                }
+                let _sent: std.Result<(), std.sync.SendError<AsyncResultEnvelope<U>>> = results_ch.try_send(
+                    AsyncResultEnvelope { ordinal: env.ordinal, outcome: move outcome }
+                )
+            }
+            .Err(_) => break
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+}
+
+priv fn op_async_fallible_pool_worker<T: std.Portable, U: std.Portable, E: std.Portable, F: AsyncFallibleTask<T, U, E> + std.Portable>(
+    work_ch: std.sync.Channel<AsyncJobEnvelope<T>>,
+    results_ch: std.sync.Channel<AsyncResultEnvelope<Result<U, E>>>,
+    cancel_ch: std.sync.Channel<std.tasks.CancelSource>,
+    task_ch: std.sync.Channel<F>,
+) needs { std.tasks.Tasks } {
+    let cancel_src: std.tasks.CancelSource = match cancel_ch.try_recv() {
+        .Ok(cs) => move cs
+        .Err(_) => return
+    }
+    let task: F = match task_ch.try_recv() {
+        .Ok(t) => move t
+        .Err(_) => {
+            std.tasks.CancelSource.close(move cancel_src)
+            return
+        }
+    }
+    loop {
+        match work_ch.try_recv() {
+            .Ok(env) => {
+                let outcome: AsyncJobOutcome<Result<U, E>> = if cancel_src.is_cancelled() {
+                    .Cancelled
+                } else {
+                    let tok: std.tasks.CancelToken = cancel_src.token()
+                    if tok.is_cancelled() {
+                        .Cancelled
+                    } else {
+                        let res: Result<U, E> = task.try_run_task(env.item, cancel_src)
+                        if cancel_src.is_cancelled() {
+                            .Cancelled
+                        } else {
+                            .Done(move res)
+                        }
+                    }
+                }
+                let _sent: std.Result<(), std.sync.SendError<AsyncResultEnvelope<Result<U, E>>>> = results_ch.try_send(
+                    AsyncResultEnvelope { ordinal: env.ordinal, outcome: move outcome }
+                )
+            }
+            .Err(_) => break
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+}
+
+priv fn op_async_many_pool_worker<T: std.Portable, C: std.Portable, F: AsyncManyTask<T, C> + std.Portable>(
+    work_ch: std.sync.Channel<AsyncJobEnvelope<T>>,
+    results_ch: std.sync.Channel<AsyncResultEnvelope<Vec<C>>>,
+    cancel_ch: std.sync.Channel<std.tasks.CancelSource>,
+    task_ch: std.sync.Channel<F>,
+) needs { std.tasks.Tasks } {
+    let cancel_src: std.tasks.CancelSource = match cancel_ch.try_recv() {
+        .Ok(cs) => move cs
+        .Err(_) => return
+    }
+    let task: F = match task_ch.try_recv() {
+        .Ok(t) => move t
+        .Err(_) => {
+            std.tasks.CancelSource.close(move cancel_src)
+            return
+        }
+    }
+    loop {
+        match work_ch.try_recv() {
+            .Ok(env) => {
+                let outcome: AsyncJobOutcome<Vec<C>> = if cancel_src.is_cancelled() {
+                    .Cancelled
+                } else {
+                    let tok: std.tasks.CancelToken = cancel_src.token()
+                    if tok.is_cancelled() {
+                        .Cancelled
+                    } else {
+                        let res: Vec<C> = task.run_many_task(env.item, cancel_src)
+                        if cancel_src.is_cancelled() {
+                            .Cancelled
+                        } else {
+                            .Done(move res)
+                        }
+                    }
+                }
+                let _sent: std.Result<(), std.sync.SendError<AsyncResultEnvelope<Vec<C>>>> = results_ch.try_send(
+                    AsyncResultEnvelope { ordinal: env.ordinal, outcome: move outcome }
+                )
+            }
+            .Err(_) => break
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+}
+
+/// Runs a batch of jobs concurrently on a bounded pool of min(limit, items.len()) std.tasks workers,
+/// returning outcomes strictly aligned with input ordinal order.
+pub fn run_bounded_async_jobs<T: std.Clone + std.Portable, U: std.Clone + std.Portable, F: AsyncTransformTask<T, U> + std.Clone + std.Portable>(
+    items: [T],
+    cancel_src: std.tasks.CancelSource,
+    maximum_concurrency: Option<u64>,
+    task: F,
+) -> Vec<AsyncJobOutcome<U>> needs { std.tasks.Tasks } {
+    let n: u64 = items.len()
+    if n == 0 {
+        return []
+    }
+    let limit: u64 = async_effective_concurrency(maximum_concurrency, n)
+    let workers: u64 = if limit < n { limit } else { n }
+    let work_ch: std.sync.Channel<AsyncJobEnvelope<T>> = std.sync.Channel.new<AsyncJobEnvelope<T>>(n)
+    let results_ch: std.sync.Channel<AsyncResultEnvelope<U>> = std.sync.Channel.new<AsyncResultEnvelope<U>>(n)
+    let cancel_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(workers)
+    let task_ch: std.sync.Channel<F> = std.sync.Channel.new<F>(workers)
+    for i in 0..n {
+        let _sr: std.Result<(), std.sync.SendError<AsyncJobEnvelope<T>>> = work_ch.try_send(
+            AsyncJobEnvelope { ordinal: i, item: items[i].clone() }
+        )
+    }
+    for _ in 0..workers {
+        match cancel_ch.try_send(cancel_src.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => std.tasks.CancelSource.close(move item)
+            .Err(.Closed { item }) => std.tasks.CancelSource.close(move item)
+        }
+        let _st: std.Result<(), std.sync.SendError<F>> = task_ch.try_send(task.clone())
+    }
+    std.sync.Channel.close(work_ch)
+    std.sync.Channel.close(cancel_ch)
+    std.sync.Channel.close(task_ch)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                op_async_pool_worker(work_ch, results_ch, cancel_ch, task_ch)
+            }
+            handles.push_linear(move h)
+        }
+        std.Vec.drain_with(move handles) { move h => std.tasks.Task.join_ok(move h) }
+    }
+    std.sync.Channel.close_drain(move cancel_ch) { move cs => std.tasks.CancelSource.close(move cs) }
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move task_ch)
+    let ordered: Vec<AsyncJobOutcome<U>> = Vec.with_capacity<AsyncJobOutcome<U>>(n)
+    for _ in 0..n {
+        ordered.push(.Cancelled)
+    }
+    loop {
+        match results_ch.try_recv() {
+            .Ok(env) => {
+                if env.ordinal < n {
+                    ordered[env.ordinal] = move env.outcome
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move results_ch)
+    ordered
+}
+
+/// Runs a batch of fallible jobs concurrently on a bounded pool of std.tasks workers.
+pub fn run_bounded_fallible_jobs<T: std.Clone + std.Portable, U: std.Clone + std.Portable, E: std.Clone + std.Portable, F: AsyncFallibleTask<T, U, E> + std.Clone + std.Portable>(
+    items: [T],
+    cancel_src: std.tasks.CancelSource,
+    maximum_concurrency: Option<u64>,
+    task: F,
+) -> Vec<AsyncJobOutcome<Result<U, E>>> needs { std.tasks.Tasks } {
+    let n: u64 = items.len()
+    if n == 0 {
+        return []
+    }
+    let limit: u64 = async_effective_concurrency(maximum_concurrency, n)
+    let workers: u64 = if limit < n { limit } else { n }
+    let work_ch: std.sync.Channel<AsyncJobEnvelope<T>> = std.sync.Channel.new<AsyncJobEnvelope<T>>(n)
+    let results_ch: std.sync.Channel<AsyncResultEnvelope<Result<U, E>>> = std.sync.Channel.new<AsyncResultEnvelope<Result<U, E>>>(n)
+    let cancel_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(workers)
+    let task_ch: std.sync.Channel<F> = std.sync.Channel.new<F>(workers)
+    for i in 0..n {
+        let _sr: std.Result<(), std.sync.SendError<AsyncJobEnvelope<T>>> = work_ch.try_send(
+            AsyncJobEnvelope { ordinal: i, item: items[i].clone() }
+        )
+    }
+    for _ in 0..workers {
+        match cancel_ch.try_send(cancel_src.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => std.tasks.CancelSource.close(move item)
+            .Err(.Closed { item }) => std.tasks.CancelSource.close(move item)
+        }
+        let _st: std.Result<(), std.sync.SendError<F>> = task_ch.try_send(task.clone())
+    }
+    std.sync.Channel.close(work_ch)
+    std.sync.Channel.close(cancel_ch)
+    std.sync.Channel.close(task_ch)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                op_async_fallible_pool_worker(work_ch, results_ch, cancel_ch, task_ch)
+            }
+            handles.push_linear(move h)
+        }
+        std.Vec.drain_with(move handles) { move h => std.tasks.Task.join_ok(move h) }
+    }
+    std.sync.Channel.close_drain(move cancel_ch) { move cs => std.tasks.CancelSource.close(move cs) }
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move task_ch)
+    let ordered: Vec<AsyncJobOutcome<Result<U, E>>> = Vec.with_capacity<AsyncJobOutcome<Result<U, E>>>(n)
+    for _ in 0..n {
+        ordered.push(.Cancelled)
+    }
+    loop {
+        match results_ch.try_recv() {
+            .Ok(env) => {
+                if env.ordinal < n {
+                    ordered[env.ordinal] = move env.outcome
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move results_ch)
+    ordered
+}
+
+/// Runs a batch of one-to-many jobs concurrently on a bounded pool of std.tasks workers.
+pub fn run_bounded_many_jobs<T: std.Clone + std.Portable, C: std.Clone + std.Portable, F: AsyncManyTask<T, C> + std.Clone + std.Portable>(
+    items: [T],
+    cancel_src: std.tasks.CancelSource,
+    maximum_concurrency: Option<u64>,
+    task: F,
+) -> Vec<AsyncJobOutcome<Vec<C>>> needs { std.tasks.Tasks } {
+    let n: u64 = items.len()
+    if n == 0 {
+        return []
+    }
+    let limit: u64 = async_effective_concurrency(maximum_concurrency, n)
+    let workers: u64 = if limit < n { limit } else { n }
+    let work_ch: std.sync.Channel<AsyncJobEnvelope<T>> = std.sync.Channel.new<AsyncJobEnvelope<T>>(n)
+    let results_ch: std.sync.Channel<AsyncResultEnvelope<Vec<C>>> = std.sync.Channel.new<AsyncResultEnvelope<Vec<C>>>(n)
+    let cancel_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(workers)
+    let task_ch: std.sync.Channel<F> = std.sync.Channel.new<F>(workers)
+    for i in 0..n {
+        let _sr: std.Result<(), std.sync.SendError<AsyncJobEnvelope<T>>> = work_ch.try_send(
+            AsyncJobEnvelope { ordinal: i, item: items[i].clone() }
+        )
+    }
+    for _ in 0..workers {
+        match cancel_ch.try_send(cancel_src.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => std.tasks.CancelSource.close(move item)
+            .Err(.Closed { item }) => std.tasks.CancelSource.close(move item)
+        }
+        let _st: std.Result<(), std.sync.SendError<F>> = task_ch.try_send(task.clone())
+    }
+    std.sync.Channel.close(work_ch)
+    std.sync.Channel.close(cancel_ch)
+    std.sync.Channel.close(task_ch)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let h: std.tasks.Task<(), std.tasks.NoError> = fork {
+                op_async_many_pool_worker(work_ch, results_ch, cancel_ch, task_ch)
+            }
+            handles.push_linear(move h)
+        }
+        std.Vec.drain_with(move handles) { move h => std.tasks.Task.join_ok(move h) }
+    }
+    std.sync.Channel.close_drain(move cancel_ch) { move cs => std.tasks.CancelSource.close(move cs) }
+    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.release(move task_ch)
+    let ordered: Vec<AsyncJobOutcome<Vec<C>>> = Vec.with_capacity<AsyncJobOutcome<Vec<C>>>(n)
+    for _ in 0..n {
+        ordered.push(.Cancelled)
+    }
+    loop {
+        match results_ch.try_recv() {
+            .Ok(env) => {
+                if env.ordinal < n {
+                    ordered[env.ordinal] = move env.outcome
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move results_ch)
+    ordered
+}
+
+// ============================================================================
+// Layer A: Cache & List Async Transform State Machines + OrderedEmitter
+// ============================================================================
+
+/// Incremental cache async transform state machine backed by bounded std.tasks workers
+/// and OrderedEmitter for strictly ordered downstream commit.
+pub struct CacheAsyncTransformState<K, T, U> {
+    priv inner: CacheTransformSafe<K, T, U>
+    priv cancel: AsyncCancellation<K>
+    priv config: TransformAsyncOptions
+}
+
+pub fn CacheAsyncTransformState.new<K, T, U>(config: TransformAsyncOptions) -> CacheAsyncTransformState<K, T, U> {
+    CacheAsyncTransformState {
+        inner: CacheTransformSafe.new<K, T, U>(config.transform_on_refresh),
+        cancel: AsyncCancellation.new<K>(),
+        config,
+    }
+}
+
+pub fn CacheAsyncTransformState.cancel_key<K: std.Clone + std.Eq + std.Hash, T, U>(
+    mut st: CacheAsyncTransformState<K, T, U>,
+    move key: K,
+) {
+    let seq: u64 = st.cancel.next_message()
+    st.cancel.supersede(move key, seq)
+}
+
+pub fn CacheAsyncTransformState.close<K, T, U>(mut st: CacheAsyncTransformState<K, T, U>) {
+    st.cancel.close()
+}
+
+/// Applies one cache batch asynchronously via bounded std.tasks workers, skipping cancelled items.
+pub fn CacheAsyncTransformState.apply_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U: std.Clone + std.Portable + std.Storable, F: AsyncTransformTask<T, U> + std.Clone + std.Portable>(
+    mut st: CacheAsyncTransformState<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    cancel_src: std.tasks.CancelSource,
+    task: F,
+) -> Option<ChangeSet<CacheChange<K, U>>> needs { std.tasks.Tasks } {
+    if st.cancel.is_closed() || cancel_src.is_cancelled() {
+        return .None
+    }
+    let seq: u64 = st.cancel.next_message()
+    let work_items: Vec<T> = []
+    let work_keys: Vec<K> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, .. } => {
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Update { key, current, .. } => {
+                st.cancel.supersede(key.clone(), seq)
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Refresh { key, current, .. } => {
+                if st.config.transform_on_refresh {
+                    st.cancel.supersede(key.clone(), seq)
+                    work_keys.push(key.clone())
+                    work_items.push(current.clone())
+                }
+            }
+            .Remove { key, .. } => {
+                st.cancel.supersede(key.clone(), seq)
+            }
+            .Clear { .. } => {
+                st.cancel.clear(seq)
+            }
+            .Move { .. } => {}
+        }
+    }
+    let outcomes: Vec<AsyncJobOutcome<U>> = run_bounded_async_jobs(
+        work_items.view_of(),
+        cancel_src,
+        st.config.maximum_concurrency,
+        task,
+    )
+    let results_by_ord: Map<u64, Result<U, ()>> = Map.new<u64, Result<U, ()>>()
+    for i in 0..outcomes.len() {
+        if i < work_keys.len() && !st.cancel.is_superseded(work_keys[i], seq) {
+            if outcomes[i] is .Done(val) {
+                results_by_ord.insert(i, .Ok(val.clone()))
+            }
+        }
+    }
+    let (emitted, _errs) = st.inner.apply_precomputed(move batch, move results_by_ord)
+    st.cancel.processed(seq)
+    move emitted
+}
+
+/// Applies one cache batch asynchronously via bounded fallible std.tasks workers,
+/// reporting typed TransformError entries without panics or Box<dyn Any>.
+pub fn CacheAsyncTransformState.apply_batch_safe<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U: std.Clone + std.Portable + std.Storable, E: std.Clone + std.Portable + std.Storable, F: AsyncFallibleTask<T, U, E> + std.Clone + std.Portable>(
+    mut st: CacheAsyncTransformState<K, T, U>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    cancel_src: std.tasks.CancelSource,
+    task: F,
+    on_error: (move TransformError<K, T, E>) -> (),
+) -> Option<ChangeSet<CacheChange<K, U>>> needs { std.tasks.Tasks } {
+    if st.cancel.is_closed() || cancel_src.is_cancelled() {
+        return .None
+    }
+    let seq: u64 = st.cancel.next_message()
+    let work_items: Vec<T> = []
+    let work_keys: Vec<K> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, .. } => {
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Update { key, current, .. } => {
+                st.cancel.supersede(key.clone(), seq)
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Refresh { key, current, .. } => {
+                if st.config.transform_on_refresh {
+                    st.cancel.supersede(key.clone(), seq)
+                    work_keys.push(key.clone())
+                    work_items.push(current.clone())
+                }
+            }
+            .Remove { key, .. } => st.cancel.supersede(key.clone(), seq)
+            .Clear { .. } => st.cancel.clear(seq)
+            .Move { .. } => {}
+        }
+    }
+    let outcomes: Vec<AsyncJobOutcome<Result<U, E>>> = run_bounded_fallible_jobs(
+        work_items.view_of(),
+        cancel_src,
+        st.config.maximum_concurrency,
+        task,
+    )
+    let results_by_ord: Map<u64, Result<U, E>> = Map.new<u64, Result<U, E>>()
+    for i in 0..outcomes.len() {
+        if i < work_keys.len() && !st.cancel.is_superseded(work_keys[i], seq) {
+            if outcomes[i] is .Done(res) {
+                results_by_ord.insert(i, res.clone())
+            }
+        }
+    }
+    let (emitted, errs) = st.inner.apply_precomputed(move batch, move results_by_ord)
+    for err_val in move errs {
+        on_error(move err_val)
+    }
+    st.cancel.processed(seq)
+    move emitted
+}
+
+/// Incremental cache transform_many_async state machine backed by bounded std.tasks workers.
+pub struct CacheAsyncTransformManyState<K, CK, C> {
+    priv inner: CacheTransformMany<K, CK, C>
+    priv cancel: AsyncCancellation<K>
+    priv config: TransformAsyncOptions
+}
+
+pub fn CacheAsyncTransformManyState.new<K, CK, C>(config: TransformAsyncOptions) -> CacheAsyncTransformManyState<K, CK, C> {
+    CacheAsyncTransformManyState {
+        inner: CacheTransformMany.new<K, CK, C>(),
+        cancel: AsyncCancellation.new<K>(),
+        config,
+    }
+}
+
+pub fn CacheAsyncTransformManyState.apply_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, F: AsyncManyTask<T, C> + std.Clone + std.Portable>(
+    mut st: CacheAsyncTransformManyState<K, CK, C>,
+    move batch: ChangeSet<CacheChange<K, T>>,
+    cancel_src: std.tasks.CancelSource,
+    task: F,
+    child_key: C -> CK,
+) -> Option<ChangeSet<CacheChange<CK, C>>> needs { std.tasks.Tasks } {
+    if st.cancel.is_closed() || cancel_src.is_cancelled() {
+        return .None
+    }
+    let seq: u64 = st.cancel.next_message()
+    let work_items: Vec<T> = []
+    let work_keys: Vec<K> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, .. } => {
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Update { key, current, .. } => {
+                st.cancel.supersede(key.clone(), seq)
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Refresh { key, current, .. } => {
+                st.cancel.supersede(key.clone(), seq)
+                work_keys.push(key.clone())
+                work_items.push(current.clone())
+            }
+            .Remove { key, .. } => st.cancel.supersede(key.clone(), seq)
+            .Clear { .. } => st.cancel.clear(seq)
+            .Move { .. } => {}
+        }
+    }
+    let outcomes: Vec<AsyncJobOutcome<Vec<C>>> = run_bounded_many_jobs(
+        work_items.view_of(),
+        cancel_src,
+        st.config.maximum_concurrency,
+        task,
+    )
+    let results_by_ord: Map<u64, Vec<C>> = Map.new<u64, Vec<C>>()
+    for i in 0..outcomes.len() {
+        if i < work_keys.len() && !st.cancel.is_superseded(work_keys[i], seq) {
+            if outcomes[i] is .Done(children) {
+                results_by_ord.insert(i, children.clone())
+            }
+        }
+    }
+    let next_ord: u64 = 0
+    let emitted: Option<ChangeSet<CacheChange<CK, C>>> = st.inner.apply(
+        move batch,
+        { _item =>
+            let ord: u64 = next_ord
+            next_ord += 1
+            results_by_ord.remove(ord) ?? []
+        },
+        child_key,
+    )
+    st.cancel.processed(seq)
+    move emitted
+}
+
+/// Incremental list async transform state machine backed by bounded std.tasks workers.
+pub struct ListAsyncTransformState<U> {
+    priv inner: ListTransformSafe<U>
+    priv cancel: AsyncCancellation<u64>
+    priv config: TransformAsyncOptions
+}
+
+pub fn ListAsyncTransformState.new<U>(config: TransformAsyncOptions) -> ListAsyncTransformState<U> {
+    ListAsyncTransformState {
+        inner: ListTransformSafe.new<U>(config.transform_on_refresh),
+        cancel: AsyncCancellation.new<u64>(),
+        config,
+    }
+}
+
+pub fn ListAsyncTransformState.apply_batch<T: std.Clone + std.Portable + std.Storable, U: std.Clone + std.Portable + std.Storable, F: AsyncTransformTask<T, U> + std.Clone + std.Portable>(
+    mut st: ListAsyncTransformState<U>,
+    batch: ChangeSet<ListChange<T>>,
+    cancel_src: std.tasks.CancelSource,
+    task: F,
+) -> Option<ChangeSet<ListChange<U>>> needs { std.tasks.Tasks } {
+    if st.cancel.is_closed() || cancel_src.is_cancelled() {
+        return .None
+    }
+    let seq: u64 = st.cancel.next_message()
+    let work_items: Vec<T> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { item, .. } => work_items.push(item.clone())
+            .AddRange { items, .. } => {
+                for x in items {
+                    work_items.push(x.clone())
+                }
+            }
+            .Replace { new, .. } => work_items.push(new.clone())
+            .Refresh { item, .. } => {
+                if st.config.transform_on_refresh {
+                    work_items.push(item.clone())
+                }
+            }
+            .Clear { .. } => st.cancel.clear(seq)
+            .Move { .. } | .Remove { .. } | .RemoveRange { .. } => {}
+        }
+    }
+    let outcomes: Vec<AsyncJobOutcome<U>> = run_bounded_async_jobs(
+        work_items.view_of(),
+        cancel_src,
+        st.config.maximum_concurrency,
+        task,
+    )
+    let results_by_ord: Map<u64, U> = Map.new<u64, U>()
+    for i in 0..outcomes.len() {
+        if !st.cancel.is_closed() && !cancel_src.is_cancelled() {
+            if outcomes[i] is .Done(val) {
+                results_by_ord.insert(i, val.clone())
+            }
+        }
+    }
+    let emitted: Option<ChangeSet<ListChange<U>>> = st.inner.apply_precomputed(batch, move results_by_ord)
+    st.cancel.processed(seq)
+    move emitted
+}
+
+// ============================================================================
+// Layer B: Async ChangePipe wrappers using OrderedEmitter + CancelSource
+// ============================================================================
+
+/// Pull-driven async cache transform pipe emitting strictly ordered results via OrderedEmitter.
+pub linear struct CacheAsyncTransformPipe<P, K, T, U, F> {
+    priv upstream: P
+    priv state: CacheAsyncTransformState<K, T, U>
+    priv task: F
+    priv cancel_src: std.tasks.CancelSource
+    priv emitter: OrderedEmitter<ChangeSet<CacheChange<K, U>>>
+    priv output: DeliveryMailbox<ChangeSet<CacheChange<K, U>>>
+}
+
+pub fn CacheAsyncTransformPipe.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Portable, T: std.Portable, U: std.Portable, F: AsyncTransformTask<T, U>>(
+    move upstream: P,
+    move task: F,
+    config: TransformAsyncOptions,
+) -> CacheAsyncTransformPipe<P, K, T, U, F> {
+    let emitter: OrderedEmitter<ChangeSet<CacheChange<K, U>>> = OrderedEmitter.new<ChangeSet<CacheChange<K, U>>>()
+    let output: DeliveryMailbox<ChangeSet<CacheChange<K, U>>> = emitter.subscribe()
+    CacheAsyncTransformPipe {
+        upstream,
+        state: CacheAsyncTransformState.new<K, T, U>(config),
+        task,
+        cancel_src: std.tasks.CancelSource.new(),
+        emitter,
+        output,
+    }
+}
+
+pub fn CacheAsyncTransformPipe.cancel<P: ?Discard, K, T, U, F>(mut s: CacheAsyncTransformPipe<P, K, T, U, F>) {
+    s.cancel_src.cancel()
+    s.state.close()
+}
+
+pub fn CacheAsyncTransformPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Portable, T: std.Portable, U: std.Portable, F>(
+    s: CacheAsyncTransformPipe<P, K, T, U, F>,
+) -> bool {
+    s.output.has_pending() || ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheAsyncTransformPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U: std.Clone + std.Portable + std.Storable, F: AsyncTransformTask<T, U> + std.Clone + std.Portable>(
+    mut s: CacheAsyncTransformPipe<P, K, T, U, F>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> needs { std.tasks.Tasks } fails { CollectionError } {
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move incoming {
+            let cs_opt: Option<ChangeSet<CacheChange<K, U>>> = s.state.apply_batch(
+                move batch,
+                s.cancel_src,
+                s.task.clone(),
+            )
+            s.emitter.push_some(move cs_opt)
+        }
+    }
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    let _n: u64 = s.output.drain_into(mut out)
+    out
+}
+
+pub fn CacheAsyncTransformPipe.close<P: ?Discard, K: std.Portable, T: std.Portable, U: std.Portable, F>(
+    move s: CacheAsyncTransformPipe<P, K, T, U, F>,
+    close_up: (move P) -> (),
+) {
+    let CacheAsyncTransformPipe { upstream, state: _st, task: _t, cancel_src, emitter, output } = s
+    cancel_src.cancel()
+    std.tasks.CancelSource.close(move cancel_src)
+    output.close()
+    emitter.close()
+    close_up(move upstream)
+}
+
+/// Pull-driven async list transform pipe emitting strictly ordered results via OrderedEmitter.
+pub linear struct ListAsyncTransformPipe<P, T, U, F> {
+    priv upstream: P
+    priv state: ListAsyncTransformState<U>
+    priv task: F
+    priv cancel_src: std.tasks.CancelSource
+    priv emitter: OrderedEmitter<ChangeSet<ListChange<U>>>
+    priv output: DeliveryMailbox<ChangeSet<ListChange<U>>>
+}
+
+pub fn ListAsyncTransformPipe.new<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Portable, U: std.Portable, F: AsyncTransformTask<T, U>>(
+    move upstream: P,
+    move task: F,
+    config: TransformAsyncOptions,
+) -> ListAsyncTransformPipe<P, T, U, F> {
+    let emitter: OrderedEmitter<ChangeSet<ListChange<U>>> = OrderedEmitter.new<ChangeSet<ListChange<U>>>()
+    let output: DeliveryMailbox<ChangeSet<ListChange<U>>> = emitter.subscribe()
+    ListAsyncTransformPipe {
+        upstream,
+        state: ListAsyncTransformState.new<U>(config),
+        task,
+        cancel_src: std.tasks.CancelSource.new(),
+        emitter,
+        output,
+    }
+}
+
+pub fn ListAsyncTransformPipe.cancel<P: ?Discard, T, U, F>(mut s: ListAsyncTransformPipe<P, T, U, F>) {
+    s.cancel_src.cancel()
+    s.state.cancel.close()
+}
+
+pub fn ListAsyncTransformPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Portable, U: std.Portable, F>(
+    s: ListAsyncTransformPipe<P, T, U, F>,
+) -> bool {
+    s.output.has_pending() || ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListAsyncTransformPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone + std.Portable + std.Storable, U: std.Clone + std.Portable + std.Storable, F: AsyncTransformTask<T, U> + std.Clone + std.Portable>(
+    mut s: ListAsyncTransformPipe<P, T, U, F>,
+) -> Vec<ChangeSet<ListChange<U>>> needs { std.tasks.Tasks } fails { CollectionError } {
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move incoming {
+            let cs_opt: Option<ChangeSet<ListChange<U>>> = s.state.apply_batch(
+                batch,
+                s.cancel_src,
+                s.task.clone(),
+            )
+            s.emitter.push_some(move cs_opt)
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<U>>> = []
+    let _n: u64 = s.output.drain_into(mut out)
+    out
+}
+
+pub fn ListAsyncTransformPipe.close<P: ?Discard, T: std.Portable, U: std.Portable, F>(
+    move s: ListAsyncTransformPipe<P, T, U, F>,
+    close_up: (move P) -> (),
+) {
+    let ListAsyncTransformPipe { upstream, state: _st, task: _t, cancel_src, emitter, output } = s
+    cancel_src.cancel()
+    std.tasks.CancelSource.close(move cancel_src)
+    output.close()
+    emitter.close()
+    close_up(move upstream)
+}

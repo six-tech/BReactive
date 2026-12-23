@@ -1,0 +1,1311 @@
+namespace breactive
+
+// ============================================================================
+// Test-local types & functors (prefixed Ft / ft_ to avoid sibling collisions)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct FtRow {
+    id: u64
+    value: u64
+}
+
+@derive(Eq, Show)
+priv struct FtParent {
+    id: u64
+    children: Vec<u64>
+}
+
+@derive(Eq, Show)
+priv struct FtKeyedParent {
+    id: u64
+    children: Vec<FtRow>
+}
+
+@derive(Copy, Eq, Show)
+priv struct FtInlineProj {
+    label_id: u64
+    updates: u64
+    last_value: u64
+}
+
+@derive(Copy)
+priv struct FtMinValPred {
+    min_val: u64
+}
+
+impl Predicate<FtRow> for FtMinValPred {
+    fn matches(s: FtMinValPred, item: FtRow) -> bool {
+        item.value >= s.min_val
+    }
+}
+
+@derive(Copy)
+priv struct FtMinValStatePred {}
+
+impl StatePredicate<u64, FtRow> for FtMinValStatePred {
+    fn matches_state(_s: FtMinValStatePred, state: u64, item: FtRow) -> bool {
+        item.value >= state
+    }
+}
+
+@derive(Copy)
+priv struct FtEvenU64Pred {}
+
+impl Predicate<u64> for FtEvenU64Pred {
+    fn matches(_s: FtEvenU64Pred, item: u64) -> bool {
+        item % 2 == 0
+    }
+}
+
+@derive(Copy)
+priv struct FtRowValueMapper {}
+
+impl OwnedMapper<FtRow, u64> for FtRowValueMapper {
+    fn map_owned(_s: FtRowValueMapper, item: FtRow) -> u64 {
+        item.value
+    }
+}
+
+@derive(Copy)
+priv struct FtRowIdMapper {}
+
+impl OwnedMapper<FtRow, u64> for FtRowIdMapper {
+    fn map_owned(_s: FtRowIdMapper, item: FtRow) -> u64 {
+        item.id
+    }
+}
+
+@derive(Copy)
+priv struct FtRowBucketMapper {}
+
+impl OwnedMapper<FtRow, u64> for FtRowBucketMapper {
+    fn map_owned(_s: FtRowBucketMapper, item: FtRow) -> u64 {
+        item.value / 10
+    }
+}
+
+@derive(Copy)
+priv struct FtU64DoubleMapper {}
+
+impl OwnedMapper<u64, u64> for FtU64DoubleMapper {
+    fn map_owned(_s: FtU64DoubleMapper, item: u64) -> u64 {
+        item * 2
+    }
+}
+
+@derive(Copy)
+priv struct FtHalfIfEvenMapper {}
+
+impl OwnedMapper<FtRow, Option<u64>> for FtHalfIfEvenMapper {
+    fn map_owned(_s: FtHalfIfEvenMapper, item: FtRow) -> Option<u64> {
+        if item.value % 2 == 0 { .Some(item.value / 2) } else { .None }
+    }
+}
+
+@derive(Copy)
+priv struct FtSafeRowMapper {}
+
+impl FallibleMapper<FtRow, u64, str> for FtSafeRowMapper {
+    fn try_map(_s: FtSafeRowMapper, item: FtRow) -> Result<u64, str> {
+        if item.value == 13 {
+            .Err("unlucky")
+        } else {
+            .Ok(item.value * 10 + item.id)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FtExpandPairMapper {}
+
+impl OwnedMapper<u64, Vec<u64>> for FtExpandPairMapper {
+    fn map_owned(_s: FtExpandPairMapper, item: u64) -> Vec<u64> {
+        [item * 10, item * 10 + 1]
+    }
+}
+
+@derive(Copy)
+priv struct FtAsyncMulTask {
+    factor: u64
+}
+
+impl AsyncTransformTask<u64, u64> for FtAsyncMulTask {
+    fn run_task(s: FtAsyncMulTask, item: u64, _cancel: std.tasks.CancelSource) -> u64 {
+        item * s.factor
+    }
+}
+
+@derive(Copy)
+priv struct FtAsyncSafeTask {}
+
+impl AsyncFallibleTask<FtRow, u64, str> for FtAsyncSafeTask {
+    fn try_run_task(_s: FtAsyncSafeTask, item: FtRow, _cancel: std.tasks.CancelSource) -> Result<u64, str> {
+        if item.value == 13 {
+            .Err("unlucky")
+        } else {
+            .Ok(item.value * 10)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FtAsyncManyTask {}
+
+impl AsyncManyTask<FtRow, FtRow> for FtAsyncManyTask {
+    fn run_many_task(_s: FtAsyncManyTask, item: FtRow, _cancel: std.tasks.CancelSource) -> Vec<FtRow> {
+        [
+            FtRow { id: item.id * 10, value: item.value },
+            FtRow { id: item.id * 10 + 1, value: item.value + 1 },
+        ]
+    }
+}
+
+priv fn ft_is_even_fn(x: u64) -> bool {
+    x % 2 == 0
+}
+
+priv fn ft_row_ge_10_fn(r: FtRow) -> bool {
+    r.value >= 10
+}
+
+priv fn ft_row_val_fn(r: FtRow) -> u64 {
+    r.value
+}
+
+priv fn ft_u64_double_fn(x: u64) -> u64 {
+    x * 2
+}
+
+priv fn ft_apply_list_batches<T: std.Clone>(mut target: Vec<T>, batches: [ChangeSet<ListChange<T>>]) {
+    for i in 0..batches.len() {
+        apply_list_changes(mut target, batches[i].changes.view_of())
+    }
+}
+
+priv fn ft_apply_cache_batches<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut items: Map<K, T>,
+    mut order: KeyOrder<K>,
+    batches: [ChangeSet<CacheChange<K, T>>],
+) {
+    for i in 0..batches.len() {
+        apply_cache_changes(mut items, mut order, batches[i].changes.view_of())
+    }
+}
+
+// ============================================================================
+// Filter Tests (src/ops_filter.blood)
+// ============================================================================
+
+test "ft: ListFilter Layer A tracks add, add_range, replace flip, refresh flip, move, remove, remove_range, clear" {
+    let f: ListFilter<u64> = ListFilter.with_capacity<u64>(8)
+    let out: Vec<u64> = []
+    if f.apply(ChangeSet.new([.AddRange { index: 0, items: [1, 2, 3, 4, 5, 6] }], 1), { x => x % 2 == 0 }) is .Some(b1) {
+        assert_eq_u64(b1.changes.len(), 1)
+        apply_list_changes(mut out, b1.changes.view_of())
+    }
+    assert out == [2, 4, 6]
+    assert_eq_u64(f.visible_count(), 3)
+
+    // Replace 1 (index 0, hidden) -> 8 (visible at index 0)
+    if f.apply(ChangeSet.new([.Replace { index: 0, old: 1, new: 8 }], 2), { x => x % 2 == 0 }) is .Some(b2) {
+        apply_list_changes(mut out, b2.changes.view_of())
+    }
+    assert out == [8, 2, 4, 6]
+
+    // Refresh index 1 (2 -> 9, flips out)
+    if f.apply(ChangeSet.new([.Refresh { index: 1, item: 9 }], 3), { x => x % 2 == 0 }) is .Some(b3) {
+        apply_list_changes(mut out, b3.changes.view_of())
+    }
+    assert out == [8, 4, 6]
+
+    // Move index 5 (6) to index 0
+    if f.apply(ChangeSet.new([.Move { from: 5, to: 0, item: 6 }], 4), { x => x % 2 == 0 }) is .Some(b4) {
+        apply_list_changes(mut out, b4.changes.view_of())
+    }
+    assert out == [6, 8, 4]
+
+    // RemoveRange covering mixed hidden & visible
+    if f.apply(ChangeSet.new([.RemoveRange { index: 0, old: [6, 8, 9] }], 5), { x => x % 2 == 0 }) is .Some(b5) {
+        apply_list_changes(mut out, b5.changes.view_of())
+    }
+    assert out == [4]
+
+    // Clear
+    if f.apply(ChangeSet.new([.Clear { old: [] }], 6), { x => x % 2 == 0 }) is .Some(b6) {
+        apply_list_changes(mut out, b6.changes.view_of())
+    }
+    assert out.is_empty()
+}
+
+test "ft: ListFilter Layer A apply_into reuses scratch buffer cleanly" {
+    let f: ListFilter<u64> = ListFilter.with_capacity<u64>(4)
+    let c1: u64 = f.apply_into(ChangeSet.new([.Add { index: 0, item: 10 }, .Add { index: 1, item: 3 }], 1), { x => x >= 10 })
+    assert_eq_u64(c1, 1)
+    assert f.emitted_view().len() == 1
+    let c2: u64 = f.apply_into(ChangeSet.new([.Replace { index: 1, old: 3, new: 20 }], 2), { x => x >= 10 })
+    assert_eq_u64(c2, 1)
+    let emitted: [ListChange<u64>] = f.emitted_view()
+    assert emitted[0] == .Add { index: 1, item: 20 }
+    let c3: u64 = f.apply_into(ChangeSet.new([.Replace { index: 0, old: 10, new: 1 }], 3), { x => x >= 10 })
+    assert_eq_u64(c3, 1)
+    assert f.emitted_view()[0] == .Remove { index: 0, old: 10 }
+}
+
+test "ft: CacheFilter Layer A tracks keyed updates, predicate flips, moves, refreshes, and clear" {
+    let f: CacheFilter<u64, FtRow> = CacheFilter.with_capacity<u64, FtRow>(8)
+    let items: Map<u64, FtRow> = Map.new<u64, FtRow>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+    let b1_opt: Option<ChangeSet<CacheChange<u64, FtRow>>> = f.apply(
+        ChangeSet.new([
+            CacheChange.Add { key: 1, current: FtRow { id: 1, value: 5 }, current_index: .Some(0) },
+            CacheChange.Add { key: 2, current: FtRow { id: 2, value: 10 }, current_index: .Some(1) },
+            CacheChange.Add { key: 3, current: FtRow { id: 3, value: 20 }, current_index: .Some(2) },
+        ], 1),
+        { r => r.value >= 10 },
+    )
+    match move b1_opt {
+        .Some(b1) => {
+            assert b1.changes == [
+                CacheChange.Add { key: 2, current: FtRow { id: 2, value: 10 }, current_index: .Some(0) },
+                CacheChange.Add { key: 3, current: FtRow { id: 3, value: 20 }, current_index: .Some(1) },
+            ]
+            apply_cache_changes(mut items, mut order, b1.changes.view_of())
+        }
+        .None => assert false
+    }
+    if f.apply(ChangeSet.new([.Update { key: 1, current: FtRow { id: 1, value: 30 }, previous: FtRow { id: 1, value: 5 }, current_index: .Some(0), previous_index: .Some(0) }], 2), { r => r.value >= 10 }) is .Some(b2) {
+        assert b2.changes == [.Add { key: 1, current: FtRow { id: 1, value: 30 }, current_index: .Some(0) }]
+        apply_cache_changes(mut items, mut order, b2.changes.view_of())
+    }
+    if f.apply(ChangeSet.new([.Update { key: 3, current: FtRow { id: 3, value: 1 }, previous: FtRow { id: 3, value: 20 }, current_index: .Some(2), previous_index: .Some(2) }], 3), { r => r.value >= 10 }) is .Some(b3) {
+        assert b3.changes == [.Remove { key: 3, previous: FtRow { id: 3, value: 20 }, previous_index: .Some(2) }]
+        apply_cache_changes(mut items, mut order, b3.changes.view_of())
+    }
+    assert_eq_u64(order.len(), 2)
+    assert order.to_vec() == [1, 2]
+    if f.apply(ChangeSet.new([.Clear { previous: [] }], 4), { r => r.value >= 10 }) is .Some(b4) {
+        apply_cache_changes(mut items, mut order, b4.changes.view_of())
+    }
+    assert_eq_u64(items.len(), 0)
+}
+
+test "ft: CacheFilter and ListFilter Layer B ChangePipe and from_fn parity" {
+    let list: SourceList<u64> = SourceList.new<u64>([1, 2, 3, 4])
+    let l_res: Result<(), CollectionError> = try {
+        let lp = ListFilterPipe.from_fn(list.connect()?, ft_is_even_fn)
+        let lp_res: Result<(), CollectionError> = try {
+            let lb1: Vec<ChangeSet<ListChange<u64>>> = ListFilterPipe.poll(mut lp)?
+            let lv: Vec<u64> = []
+            ft_apply_list_batches(mut lv, lb1.view_of())
+            assert lv == [2, 4]
+            let _p: ChangeSet<ListChange<u64>> = list.push(6)?
+            let lb2: Vec<ChangeSet<ListChange<u64>>> = ListFilterPipe.poll(mut lp)?
+            ft_apply_list_batches(mut lv, lb2.view_of())
+            assert lv == [2, 4, 6]
+        }
+        ListFilterPipe.close(move lp) { move c => c.close() }
+        lp_res?
+    }
+    list.close()
+    l_res?
+
+    let cache: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let c_res: Result<(), CollectionError> = try {
+        let _c1: ChangeSet<CacheChange<u64, FtRow>> = cache.add_or_update_key(1, FtRow { id: 1, value: 5 })?
+        let _c2: ChangeSet<CacheChange<u64, FtRow>> = cache.add_or_update_key(2, FtRow { id: 2, value: 20 })?
+        let cp: CacheFilterPipe<CacheConnection<u64, FtRow>, u64, FtRow, FnPredicate<FtRow>> = CacheFilterPipe.from_fn(cache.connect()?, ft_row_ge_10_fn)
+        let tp: CacheTransformPipe<CacheFilterPipe<CacheConnection<u64, FtRow>, u64, FtRow, FnPredicate<FtRow>>, u64, FtRow, u64, FnOwnedMapper<FtRow, u64>> = CacheTransformPipe.from_u64_fn(move cp, ft_row_val_fn)
+        let tp_res: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try {
+            CacheTransformPipe.poll(mut tp)?
+        }
+        let CacheTransformPipe { upstream: inner_cp, state: _ts, mapper: _tm } = tp
+        CacheFilterPipe.close(move inner_cp) { move c => c.close() }
+        let cb: Vec<ChangeSet<CacheChange<u64, u64>>> = tp_res?
+        assert_eq_u64(cb.len(), 1)
+        assert cb[0].changes == [CacheChange.Add { key: 2, current: 20, current_index: .Some(0) }]
+    }
+    cache.close()
+    c_res?
+}
+
+test "ft: CacheDynamicFilter and ListDynamicFilter await state and emit only flips" {
+    let cdf: CacheDynamicFilter<u64, FtRow, u64> = CacheDynamicFilter.new<u64, FtRow, u64>()
+    let early = cdf.apply_source(
+        ChangeSet.new([
+            .Add { key: 1, current: FtRow { id: 1, value: 5 }, current_index: .Some(0) },
+            .Add { key: 2, current: FtRow { id: 2, value: 10 }, current_index: .Some(1) },
+            .Add { key: 3, current: FtRow { id: 3, value: 20 }, current_index: .Some(2) },
+        ], 1),
+        { min_v, r => r.value >= min_v },
+    )
+    assert early is .None
+    if cdf.set_state(10, { min_v, r => r.value >= min_v }) is .Some(b1) {
+        assert b1.changes == [
+            .Add { key: 2, current: FtRow { id: 2, value: 10 }, current_index: .Some(0) },
+            .Add { key: 3, current: FtRow { id: 3, value: 20 }, current_index: .Some(1) },
+        ]
+    }
+    if cdf.set_state(15, { min_v, r => r.value >= min_v }) is .Some(b2) {
+        assert b2.changes == [
+            .Remove { key: 2, previous: FtRow { id: 2, value: 10 }, previous_index: .Some(0) },
+        ]
+    }
+
+    let ldf: ListDynamicFilter<u64, u64> = ListDynamicFilter.new<u64, u64>()
+    assert ldf.apply_source(ChangeSet.new([.AddRange { index: 0, items: [1, 5, 10, 15] }], 1), { min_v, x => x >= min_v }) is .None
+    if ldf.set_state(10, { min_v, x => x >= min_v }) is .Some(lb1) {
+        assert lb1.changes == [.AddRange { index: 0, items: [10, 15] }]
+    }
+    if ldf.set_state(12, { min_v, x => x >= min_v }) is .Some(lb2) {
+        assert lb2.changes == [.Remove { index: 0, old: 10 }]
+    }
+}
+
+test "ft: CacheFilterWithStatePipe and CacheFilterDynamicPipe Layer B poll cleanly" {
+    let cache: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let res: Result<(), CollectionError> = try {
+        let _e: ChangeSet<CacheChange<u64, FtRow>> = cache.edit { mut u =>
+            u.add_or_update_key(1, FtRow { id: 1, value: 5 })
+            u.add_or_update_key(2, FtRow { id: 2, value: 12 })
+        }?
+        let state_in: VecValuePipe<u64> = VecValuePipe.from_vec([10u64])
+        let sp = CacheFilterWithStatePipe.new(cache.connect()?, move state_in, FtMinValStatePred {})
+        let sb_res: Result<Vec<ChangeSet<CacheChange<u64, FtRow>>>, CollectionError> = try {
+            CacheFilterWithStatePipe.poll(mut sp)?
+        }
+        let CacheFilterWithStatePipe { upstream: u1, state_stream: _ss, filter: _fl, predicate: _pr } = sp
+        u1.close()
+        let sb: Vec<ChangeSet<CacheChange<u64, FtRow>>> = sb_res?
+        assert_eq_u64(sb.len(), 1)
+        assert sb[0].changes == [CacheChange.Add { key: 2, current: FtRow { id: 2, value: 12 }, current_index: .Some(0) }]
+
+        let pred_in: VecValuePipe<FtMinValPred> = VecValuePipe.from_vec([FtMinValPred { min_val: 10 }])
+        let dp = CacheFilterDynamicPipe.new(cache.connect()?, move pred_in)
+        let db_res: Result<Vec<ChangeSet<CacheChange<u64, FtRow>>>, CollectionError> = try {
+            CacheFilterDynamicPipe.poll(mut dp)?
+        }
+        let CacheFilterDynamicPipe { upstream: u2, predicates: _ps, filter: _df } = dp
+        u2.close()
+        let db: Vec<ChangeSet<CacheChange<u64, FtRow>>> = db_res?
+        assert_eq_u64(db.len(), 1)
+        assert db[0].changes == [CacheChange.Add { key: 2, current: FtRow { id: 2, value: 12 }, current_index: .Some(0) }]
+    }
+    cache.close()
+    res?
+}
+
+test "ft: filter_immutable strips indexes and skips moves" {
+    let c_batch: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+        .Add { key: 1, current: FtRow { id: 1, value: 5 }, current_index: .Some(0) },
+    ], 1)
+    assert filter_immutable_cache_batch(c_batch, { r => r.value >= 10 }, true) is .None
+    let c_batch2: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+        .Add { key: 1, current: FtRow { id: 1, value: 15 }, current_index: .Some(0) },
+        .Move { key: 1, current: FtRow { id: 1, value: 15 }, current_index: 2, previous_index: 0 },
+        .Refresh { key: 1, current: FtRow { id: 1, value: 15 }, current_index: .Some(2) },
+    ], 2)
+    if filter_immutable_cache_batch(c_batch2, { r => r.value >= 10 }, true) is .Some(res) {
+        assert res.changes == [
+            .Add { key: 1, current: FtRow { id: 1, value: 15 }, current_index: .None },
+            .Refresh { key: 1, current: FtRow { id: 1, value: 15 }, current_index: .None },
+        ]
+    }
+    let l_batch: ChangeSet<ListChange<u64>> = ChangeSet.new([
+        .Add { index: 3, item: 10 },
+        .Move { from: 0, to: 1, item: 10 },
+        .Remove { index: 1, old: 3 },
+    ], 1)
+    if filter_immutable_list_batch(l_batch, { x => x >= 10 }, true) is .Some(lres) {
+        assert lres.changes == [.Add { index: 0, item: 10 }]
+    }
+}
+
+test "ft: ignore_cache_updates_when and include_cache_updates_when gate updates" {
+    let batch: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+        .Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) },
+        .Update { key: 1, current: FtRow { id: 1, value: 10 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) },
+        .Update { key: 1, current: FtRow { id: 1, value: 25 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) },
+    ], 1)
+    let ign_opt = ignore_cache_updates_when(batch, { cur, prev => cur.value == prev.value })
+    match move ign_opt {
+        .Some(ign) => assert_eq_u64(ign.changes.len(), 2)
+        .None => assert false
+    }
+    let inc_opt = include_cache_updates_when(batch, { cur, prev => cur.value > prev.value + 10 })
+    match move inc_opt {
+        .Some(inc) => assert_eq_u64(inc.changes.len(), 2)
+        .None => assert false
+    }
+}
+
+test "ft: CacheFilterOnObservable toggles keyed items, resets on update, ignores stale triggers" {
+    let f: CacheFilterOnObservable<u64, FtRow> = CacheFilterOnObservable.new<u64, FtRow>()
+    let gens: Map<u64, u64> = Map.new<u64, u64>()
+    let r0 = f.apply_source(
+        ChangeSet.new([
+            .Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) },
+            .Add { key: 2, current: FtRow { id: 2, value: 20 }, current_index: .Some(1) },
+        ], 1),
+        { k, _item, gen => gens.insert(k, gen) },
+    )
+    assert r0 is .None
+    let g1: u64 = gens.get_cloned(1) ?? 0
+    let g2: u64 = gens.get_cloned(2) ?? 0
+    if f.toggle(2, g2, true) is .Some(t1) {
+        assert t1.changes == [.Add { key: 2, current: FtRow { id: 2, value: 20 }, current_index: .Some(0) }]
+    }
+    if f.toggle(1, g1, true) is .Some(t2) {
+        assert t2.changes == [.Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }]
+    }
+    if f.toggle(2, g2, false) is .Some(t3) {
+        assert t3.changes == [.Remove { key: 2, previous: FtRow { id: 2, value: 20 }, previous_index: .Some(1) }]
+    }
+    let next_g1: u64 = 0
+    if f.apply_source(
+        ChangeSet.new([.Update { key: 1, current: FtRow { id: 1, value: 11 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) }], 2),
+        { k, _item, gen => { if k == 1 { next_g1 = gen } } },
+    ) is .Some(u1) {
+        assert u1.changes == [.Remove { key: 1, previous: FtRow { id: 1, value: 10 }, previous_index: .Some(0) }]
+    }
+    // Old trigger generation is ignored
+    assert f.toggle(1, g1, true) is .None
+    // New generation toggles updated item in
+    if f.toggle(1, next_g1, true) is .Some(t4) {
+        assert t4.changes == [.Add { key: 1, current: FtRow { id: 1, value: 11 }, current_index: .Some(0) }]
+    }
+    if f.apply_source(ChangeSet.new([.Clear { previous: [] }], 3), { _k, _i, _g => {} }) is .Some(c1) {
+        assert c1.changes == [.Clear { previous: [CacheEntry.new(1, FtRow { id: 1, value: 11 })] }]
+    }
+}
+
+test "ft: ListFilterOnObservable toggles items by id and updates visible indexes" {
+    let f: ListFilterOnObservable<u64> = ListFilterOnObservable.new<u64>()
+    let ids: Vec<u64> = []
+    assert f.apply_source(ChangeSet.new([.AddRange { index: 0, items: [10, 20, 30] }], 1), { id, _v => ids.push(id) }) is .None
+    assert_eq_u64(ids.len(), 3)
+    if f.toggle(ids[2], true) is .Some(b1) {
+        assert b1.changes == [.Add { index: 0, item: 30 }]
+    }
+    if f.toggle(ids[0], true) is .Some(b2) {
+        assert b2.changes == [.Add { index: 0, item: 10 }]
+    }
+    if f.toggle(ids[0], false) is .Some(b3) {
+        assert b3.changes == [.Remove { index: 0, old: 10 }]
+    }
+}
+
+test "ft: CacheFilterMap and ListFilterMap Layer A and Layer B replace of_type" {
+    let cfm: CacheFilterMap<u64, FtRow, u64> = CacheFilterMap.new<u64, FtRow, u64>()
+    if cfm.apply(
+        ChangeSet.new([
+            .Add { key: 1, current: FtRow { id: 1, value: 3 }, current_index: .Some(0) },
+            .Add { key: 2, current: FtRow { id: 2, value: 8 }, current_index: .Some(1) },
+        ], 1),
+        { r => if r.value % 2 == 0 { .Some(r.value / 2) } else { .None } },
+    ) is .Some(b1) {
+        assert b1.changes == [.Add { key: 2, current: 4, current_index: .Some(0) }]
+    }
+    if cfm.apply(
+        ChangeSet.new([
+            .Update { key: 2, current: FtRow { id: 2, value: 5 }, previous: FtRow { id: 2, value: 8 }, current_index: .Some(1), previous_index: .Some(1) },
+        ], 2),
+        { r => if r.value % 2 == 0 { .Some(r.value / 2) } else { .None } },
+    ) is .Some(b2) {
+        assert b2.changes == [.Remove { key: 2, previous: 4, previous_index: .Some(0) }]
+    }
+
+    let cache: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let c_res: Result<(), CollectionError> = try {
+        let _a: ChangeSet<CacheChange<u64, FtRow>> = cache.add_or_update_key(1, FtRow { id: 1, value: 10 })?
+        let _b: ChangeSet<CacheChange<u64, FtRow>> = cache.add_or_update_key(2, FtRow { id: 2, value: 7 })?
+        let fmp = CacheFilterMapPipe.new(cache.connect()?, FtHalfIfEvenMapper {})
+        let mb_res: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try {
+            CacheFilterMapPipe.poll(mut fmp)?
+        }
+        let CacheFilterMapPipe { upstream: fu, state: _fs, mapper: _fm } = fmp
+        fu.close()
+        let mb: Vec<ChangeSet<CacheChange<u64, u64>>> = mb_res?
+        assert_eq_u64(mb.len(), 1)
+        assert mb[0].changes == [.Add { key: 1, current: 5, current_index: .Some(0) }]
+    }
+    cache.close()
+    c_res?
+
+    let lfm: ListFilterMap<u64, u64> = ListFilterMap.new<u64, u64>()
+    if lfm.apply(ChangeSet.new([.AddRange { index: 0, items: [1, 4, 3, 6] }], 1), { x => if x % 2 == 0 { .Some(x * 10) } else { .None } }) is .Some(lb1) {
+        assert lb1.changes == [.AddRange { index: 0, items: [40, 60] }]
+    }
+}
+
+// ============================================================================
+// Transform Tests (src/ops_transform.blood)
+// ============================================================================
+
+test "ft: ListTransform Layer A and Layer B transform_on_refresh toggle" {
+    let lt: ListTransform<u64> = ListTransform.with_refresh<u64>(false)
+    let calls: u64 = 0
+    let lt_b1: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.Add { index: 0, item: 5u64 }], 1)
+    if lt.apply(lt_b1, { x => { calls += 1; x * 2 } }) is .Some(b1) {
+        assert b1.changes == [.Add { index: 0, item: 10 }]
+    }
+    let lt_b2: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.Refresh { index: 0, item: 5u64 }], 2)
+    if lt.apply(lt_b2, { x => { calls += 1; x * 2 } }) is .Some(b2) {
+        assert b2.changes == [.Refresh { index: 0, item: 10 }]
+    }
+    assert_eq_u64(calls, 1)
+
+    let list: SourceList<u64> = SourceList.new<u64>([3, 4])
+    let l_res: Result<(), CollectionError> = try {
+        let lp = ListTransformPipe.from_u64_fn(list.connect()?, ft_u64_double_fn)
+        let lb_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try {
+            ListTransformPipe.poll(mut lp)?
+        }
+        let ListTransformPipe { upstream: lu, state: _ls, mapper: _lm } = lp
+        lu.close()
+        let batches: Vec<ChangeSet<ListChange<u64>>> = lb_res?
+        assert batches[0].changes == [.AddRange { index: 0, items: [6, 8] }]
+    }
+    list.close()
+    l_res?
+}
+
+test "ft: ListTransformSafe skips failed items and reports typed errors" {
+    let lt: ListTransformSafe<u64> = ListTransformSafe.new<u64>(false)
+    let errs: Vec<ListTransformError<u64, str>> = []
+    let out: Vec<u64> = []
+    let lts_b1: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.AddRange { index: 0, items: [1u64, 13, 2] }], 1)
+    if lt.apply(
+        lts_b1,
+        { x => if x == 13 { .Err("bad") } else { .Ok(x * 10) } },
+        { move e => errs.push(move e) },
+    ) is .Some(b1) {
+        apply_list_changes(mut out, b1.changes.view_of())
+    }
+    assert out == [10, 20]
+    assert_eq_u64(errs.len(), 1)
+    assert_eq_u64(errs[0].index, 1)
+    assert_eq_str(errs[0].error, "bad")
+}
+
+test "ft: ListTransformMany tracks ordered child ranges" {
+    let tm: ListTransformMany<u64> = ListTransformMany.new<u64>()
+    let p_b1: ChangeSet<ListChange<FtParent>> = ChangeSet.new([
+        ListChange.AddRange { index: 0, items: [FtParent { id: 1, children: [10, 11] }, FtParent { id: 2, children: [20] }] },
+    ], 1)
+    let b1_opt = ListTransformMany.apply(mut tm, p_b1, { p => p.children.clone() })
+    match move b1_opt {
+        .Some(b1) => assert b1.changes == [.AddRange { index: 0, items: [10, 11, 20] }]
+        .None => assert false
+    }
+    let p_b2: ChangeSet<ListChange<FtParent>> = ChangeSet.new([
+        ListChange.Replace { index: 0, old: FtParent { id: 1, children: [10, 11] }, new: FtParent { id: 1, children: [10, 12] } },
+    ], 2)
+    let b2_opt = ListTransformMany.apply(mut tm, p_b2, { p => p.children.clone() })
+    match move b2_opt {
+        .Some(b2) => assert b2.changes == [.Replace { index: 1, old: 11, new: 12 }]
+        .None => assert false
+    }
+    let p_b3: ChangeSet<ListChange<FtParent>> = ChangeSet.new([
+        ListChange.Add { index: 1, item: FtParent { id: 3, children: [15, 16] } },
+    ], 3)
+    let b3_opt = ListTransformMany.apply(mut tm, p_b3, { p => p.children.clone() })
+    match move b3_opt {
+        .Some(b3) => assert b3.changes == [.AddRange { index: 2, items: [15, 16] }]
+        .None => assert false
+    }
+    let p_b4: ChangeSet<ListChange<FtParent>> = ChangeSet.new([
+        ListChange.Move { from: 2, to: 0, item: FtParent { id: 2, children: [20] } },
+    ], 4)
+    let b4_opt = ListTransformMany.apply(mut tm, p_b4, { p => p.children.clone() })
+    match move b4_opt {
+        .Some(b4) => assert b4.changes == [.Remove { index: 4, old: 20 }, .Add { index: 0, item: 20 }]
+        .None => assert false
+    }
+    let p_b5: ChangeSet<ListChange<FtParent>> = ChangeSet.new([
+        ListChange.RemoveRange { index: 1, old: [FtParent { id: 1, children: [10, 12] }, FtParent { id: 3, children: [15, 16] }] },
+    ], 5)
+    let b5_opt = ListTransformMany.apply(mut tm, p_b5, { p => p.children.clone() })
+    match move b5_opt {
+        .Some(b5) => assert b5.changes == [.RemoveRange { index: 1, old: [10, 12, 15, 16] }]
+        .None => assert false
+    }
+}
+
+test "ft: CacheTransform refresh, transform_on_refresh, and force_transform" {
+    let ct: CacheTransform<u64, FtRow, u64> = CacheTransform.with_refresh<u64, FtRow, u64>(false)
+    let calls: u64 = 0
+    let _b1 = ct.apply(ChangeSet.new([.Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }], 1), { r => { calls += 1; r.value } })
+    if ct.apply(ChangeSet.new([.Refresh { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }], 2), { r => { calls += 1; r.value } }) is .Some(b2) {
+        assert b2.changes == [.Refresh { key: 1, current: 10, current_index: .Some(0) }]
+    }
+    assert_eq_u64(calls, 1)
+
+    let ct_ref: CacheTransform<u64, FtRow, u64> = CacheTransform.with_refresh<u64, FtRow, u64>(true)
+    let rc: u64 = 0
+    let _rb1 = ct_ref.apply(ChangeSet.new([.Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }], 1), { _r => { rc += 1; rc } })
+    if ct_ref.apply(ChangeSet.new([.Refresh { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }], 2), { _r => { rc += 1; rc } }) is .Some(rb2) {
+        assert rb2.changes == [.Update { key: 1, current: 2, previous: 1, current_index: .Some(0), previous_index: .Some(0) }]
+    }
+
+    let _fb0 = ct_ref.apply(ChangeSet.new([.Add { key: 2, current: FtRow { id: 2, value: 20 }, current_index: .Some(1) }], 3), { r => r.value })
+    if ct_ref.force_transform({ r, _k => r.value >= 20 }, { r, _p, _k => r.value * 3 }) is .Some(fb1) {
+        assert fb1.changes == [.Update { key: 2, current: 60, previous: 20, current_index: .Some(1), previous_index: .Some(1) }]
+    }
+}
+
+test "ft: CacheTransformInline updates projection in place" {
+    let ci: CacheTransformInline<u64, FtRow, FtInlineProj> = CacheTransformInline.new<u64, FtRow, FtInlineProj>(true)
+    let ci_b1_opt = ci.apply(
+        ChangeSet.new([.Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }], 1),
+        { r => FtInlineProj { label_id: r.id, updates: 0, last_value: r.value } },
+        { mut p, r => { p.updates += 1; p.last_value = r.value } },
+    )
+    match move ci_b1_opt {
+        .Some(b1) => assert b1.changes == [.Add { key: 1, current: FtInlineProj { label_id: 1, updates: 0, last_value: 10 }, current_index: .Some(0) }]
+        .None => assert false
+    }
+    let ci_b2_opt = ci.apply(
+        ChangeSet.new([.Update { key: 1, current: FtRow { id: 1, value: 25 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) }], 2),
+        { r => FtInlineProj { label_id: r.id, updates: 0, last_value: r.value } },
+        { mut p, r => { p.updates += 1; p.last_value = r.value } },
+    )
+    match move ci_b2_opt {
+        .Some(b2) => assert b2.changes == [.Update {
+            key: 1,
+            current: FtInlineProj { label_id: 1, updates: 1, last_value: 25 },
+            previous: FtInlineProj { label_id: 1, updates: 0, last_value: 10 },
+            current_index: .Some(0),
+            previous_index: .Some(0),
+        }]
+        .None => assert false
+    }
+}
+
+test "ft: CacheTransformSafe reports errors, keeps prior projection, recovers" {
+    let cs: CacheTransformSafe<u64, FtRow, u64> = CacheTransformSafe.new<u64, FtRow, u64>(false)
+    let errs: Vec<TransformError<u64, FtRow, str>> = []
+    if cs.apply_with_key(
+        ChangeSet.new([.Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) }], 1),
+        { r, k => if r.value == 13 { .Err("unlucky") } else { .Ok(r.value * 10 + k) } },
+        { move e => errs.push(move e) },
+    ) is .Some(b1) {
+        assert b1.changes == [.Add { key: 1, current: 101, current_index: .Some(0) }]
+    }
+    assert cs.apply_with_key(
+        ChangeSet.new([.Add { key: 2, current: FtRow { id: 2, value: 13 }, current_index: .Some(1) }], 2),
+        { r, k => if r.value == 13 { .Err("unlucky") } else { .Ok(r.value * 10 + k) } },
+        { move e => errs.push(move e) },
+    ) is .None
+    assert cs.apply_with_key(
+        ChangeSet.new([.Update { key: 1, current: FtRow { id: 1, value: 13 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) }], 3),
+        { r, k => if r.value == 13 { .Err("unlucky") } else { .Ok(r.value * 10 + k) } },
+        { move e => errs.push(move e) },
+    ) is .None
+    if cs.apply_with_key(
+        ChangeSet.new([.Update { key: 1, current: FtRow { id: 1, value: 15 }, previous: FtRow { id: 1, value: 13 }, current_index: .Some(0), previous_index: .Some(0) }], 4),
+        { r, k => if r.value == 13 { .Err("unlucky") } else { .Ok(r.value * 10 + k) } },
+        { move e => errs.push(move e) },
+    ) is .Some(b2) {
+        assert b2.changes == [.Update { key: 1, current: 151, previous: 101, current_index: .Some(0), previous_index: .Some(0) }]
+    }
+    if cs.apply_with_key(
+        ChangeSet.new([.Update { key: 2, current: FtRow { id: 2, value: 20 }, previous: FtRow { id: 2, value: 13 }, current_index: .Some(1), previous_index: .Some(1) }], 5),
+        { r, k => if r.value == 13 { .Err("unlucky") } else { .Ok(r.value * 10 + k) } },
+        { move e => errs.push(move e) },
+    ) is .Some(b3) {
+        assert b3.changes == [.Add { key: 2, current: 202, current_index: .Some(1) }]
+    }
+    assert_eq_u64(errs.len(), 2)
+    assert_eq_u64(errs[0].key, 2)
+    assert_eq_u64(errs[1].key, 1)
+}
+
+test "ft: CacheTransformSafePipe and try_transform_cache_batch" {
+    let cache: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let c_res: Result<(), CollectionError> = try {
+        let _e: ChangeSet<CacheChange<u64, FtRow>> = cache.edit { mut u =>
+            u.add_or_update_key(1, FtRow { id: 1, value: 10 })
+            u.add_or_update_key(2, FtRow { id: 2, value: 13 })
+        }?
+        let sp = CacheTransformSafePipe.new(cache.connect()?, FtSafeRowMapper {})
+        let sb_res: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try {
+            CacheTransformSafePipe.poll(mut sp)?
+        }
+        let errs: Vec<TransformError<u64, FtRow, str>> = sp.take_errors()
+        let CacheTransformSafePipe { upstream: su, state: _ss, mapper: _sm, errors: _er } = sp
+        su.close()
+        let sb: Vec<ChangeSet<CacheChange<u64, u64>>> = sb_res?
+        assert_eq_u64(sb.len(), 1)
+        assert sb[0].changes == [.Add { key: 1, current: 101, current_index: .Some(0) }]
+        assert_eq_u64(errs.len(), 1)
+        assert_eq_u64(errs[0].key, 2)
+    }
+    cache.close()
+    c_res?
+
+    let cs: CacheTransformSafe<u64, FtRow, u64> = CacheTransformSafe.new<u64, FtRow, u64>(false)
+    let r_err = try_transform_cache_batch(
+        mut cs,
+        ChangeSet.new([.Add { key: 9, current: FtRow { id: 9, value: 13 }, current_index: .Some(0) }], 1),
+        { r => if r.value == 13 { .Err("bad13") } else { .Ok(r.value) } },
+    )
+    assert r_err is .Err(_)
+}
+
+test "ft: transform_immutable_cache_batch and transform_immutable_list_batch" {
+    let cb: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+        .Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) },
+        .Update { key: 1, current: FtRow { id: 1, value: 11 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) },
+        .Refresh { key: 1, current: FtRow { id: 1, value: 11 }, current_index: .Some(0) },
+        .Remove { key: 1, previous: FtRow { id: 1, value: 11 }, previous_index: .Some(0) },
+    ], 1)
+    let out = transform_immutable_cache_batch(cb, { r => r.value * 10 })
+    assert out.changes == [
+        .Add { key: 1, current: 100, current_index: .Some(0) },
+        .Update { key: 1, current: 110, previous: 100, current_index: .Some(0), previous_index: .Some(0) },
+        .Refresh { key: 1, current: 110, current_index: .Some(0) },
+        .Remove { key: 1, previous: 110, previous_index: .Some(0) },
+    ]
+    let lb_in: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.AddRange { index: 0, items: [1u64, 2, 3] }], 1)
+    let lb = transform_immutable_list_batch(lb_in, { x => x * 2 })
+    assert lb.changes == [.AddRange { index: 0, items: [2, 4, 6] }]
+}
+
+test "ft: CacheTransformMany diffs child sets and resolves shared keys first-parent-wins" {
+    let tm: CacheTransformMany<u64, u64, FtRow> = CacheTransformMany.new<u64, u64, FtRow>()
+    let items: Map<u64, FtRow> = Map.new<u64, FtRow>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+    let ctm_b1: ChangeSet<CacheChange<u64, FtKeyedParent>> = ChangeSet.new([
+        CacheChange.Add { key: 1u64, current: FtKeyedParent { id: 1, children: [FtRow { id: 10, value: 1 }, FtRow { id: 11, value: 2 }] }, current_index: .Some(0) },
+        CacheChange.Add { key: 2u64, current: FtKeyedParent { id: 2, children: [FtRow { id: 10, value: 99 }] }, current_index: .Some(1) },
+    ], 1)
+    if tm.apply(ctm_b1, { p => p.children.clone() }, { c => c.id }) is .Some(b1) {
+        apply_cache_changes(mut items, mut order, b1.changes.view_of())
+    }
+    assert_eq_u64(items.len(), 2)
+    assert items.get_cloned(10) == .Some(FtRow { id: 10, value: 1 })
+    // Move parent 2 ahead of parent 1 -> child 10 flips to 99
+    let ctm_b2: ChangeSet<CacheChange<u64, FtKeyedParent>> = ChangeSet.new([
+        CacheChange.Move { key: 2u64, current: FtKeyedParent { id: 2, children: [FtRow { id: 10, value: 99 }] }, current_index: 0, previous_index: 1 },
+    ], 2)
+    if tm.apply(ctm_b2, { p => p.children.clone() }, { c => c.id }) is .Some(b2) {
+        apply_cache_changes(mut items, mut order, b2.changes.view_of())
+    }
+    assert items.get_cloned(10) == .Some(FtRow { id: 10, value: 99 })
+    // Remove parent 2 -> parent 1 reclaims child 10
+    let ctm_b3: ChangeSet<CacheChange<u64, FtKeyedParent>> = ChangeSet.new([
+        CacheChange.Remove { key: 2u64, previous: FtKeyedParent { id: 2, children: [] }, previous_index: .Some(0) },
+    ], 3)
+    if tm.apply(ctm_b3, { p => p.children.clone() }, { c => c.id }) is .Some(b3) {
+        apply_cache_changes(mut items, mut order, b3.changes.view_of())
+    }
+    assert items.get_cloned(10) == .Some(FtRow { id: 10, value: 1 })
+}
+
+test "ft: CacheAutoRefresh and ListAutoRefresh emit Refresh on trigger" {
+    let cache: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let c_res: Result<(), CollectionError> = try {
+        let _c: ChangeSet<CacheChange<u64, FtRow>> = cache.add_or_update_key(1, FtRow { id: 1, value: 7 })?
+        let trig: VecValuePipe<u64> = VecValuePipe.from_vec([1u64])
+        let ap = CacheAutoRefreshPipe.new(cache.connect()?, move trig)
+        let ap_res: Result<Vec<ChangeSet<CacheChange<u64, FtRow>>>, CollectionError> = try {
+            CacheAutoRefreshPipe.poll(mut ap)?
+        }
+        let CacheAutoRefreshPipe { upstream: cu, trigger: _tr, state: _st, _marker: _m } = ap
+        cu.close()
+        let batches: Vec<ChangeSet<CacheChange<u64, FtRow>>> = ap_res?
+        assert_eq_u64(batches.len(), 2)
+        assert batches[1].changes == [CacheChange.Refresh { key: 1, current: FtRow { id: 1, value: 7 }, current_index: .Some(0) }]
+    }
+    cache.close()
+    c_res?
+
+    let list: SourceList<u64> = SourceList.new<u64>([42])
+    let l_res: Result<(), CollectionError> = try {
+        let ltrig: VecValuePipe<u64> = VecValuePipe.from_vec([1u64])
+        let lap = ListAutoRefreshPipe.new(list.connect()?, move ltrig)
+        let lap_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try {
+            ListAutoRefreshPipe.poll(mut lap)?
+        }
+        let ListAutoRefreshPipe { upstream: lu, trigger: _ltr, state: _lst, _marker: _lm } = lap
+        lu.close()
+        let lb: Vec<ChangeSet<ListChange<u64>>> = lap_res?
+        assert_eq_u64(lb.len(), 2)
+        assert lb[1].changes == [ListChange.Refresh { index: 0, item: 42 }]
+    }
+    list.close()
+    l_res?
+}
+
+// ============================================================================
+// Async Transform Tests (src/ops_transform_async.blood, PoolTasks)
+// ============================================================================
+
+test "ft: async_effective_concurrency and AsyncCancellation sequence rules" {
+    assert_eq_u64(async_effective_concurrency(.Some(0), 8), 1)
+    assert_eq_u64(async_effective_concurrency(.Some(4), 8), 4)
+    assert_eq_u64(async_effective_concurrency(.None, 0), 1)
+    assert_eq_u64(async_effective_concurrency(.None, 5), 5)
+
+    let cancel: AsyncCancellation<u64> = AsyncCancellation.new<u64>()
+    let s1: u64 = cancel.next_message()
+    let s2: u64 = cancel.next_message()
+    cancel.supersede(10, s2)
+    assert_true(cancel.is_superseded(10, s1))
+    assert_false(cancel.is_superseded(10, s2))
+    cancel.processed(s2)
+    assert_false(cancel.is_superseded(10, s2))
+    cancel.close()
+    assert_true(cancel.is_superseded(99, s2))
+}
+
+test "ft: PoolTasks run_bounded_async_jobs enforces concurrency 1 for Some(0) and preserves order" {
+    provide { std.tasks.PoolTasks } {
+        let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let inputs: Vec<u64> = [1, 2, 3, 4, 5, 6]
+        let outcomes: Vec<AsyncJobOutcome<u64>> = run_bounded_async_jobs(inputs.view_of(), cs, .Some(0), FtAsyncMulTask { factor: 2 })
+        assert_eq_u64(outcomes.len(), 6)
+        assert outcomes[0] == .Done(2)
+        assert outcomes[5] == .Done(12)
+        let outcomes_par: Vec<AsyncJobOutcome<u64>> = run_bounded_async_jobs(inputs.view_of(), cs, .Some(3), FtAsyncMulTask { factor: 3 })
+        assert_eq_u64(outcomes_par.len(), 6)
+        assert outcomes_par[0] == .Done(3)
+        assert outcomes_par[5] == .Done(18)
+        cs.cancel()
+        let cancelled: Vec<AsyncJobOutcome<u64>> = run_bounded_async_jobs(inputs.view_of(), cs, .Some(2), FtAsyncMulTask { factor: 2 })
+        assert_eq_u64(cancelled.len(), 6)
+        assert cancelled[0] == .Cancelled
+        assert cancelled[5] == .Cancelled
+        std.tasks.CancelSource.close(move cs)
+    }
+}
+
+test "ft: PoolTasks CacheAsyncTransformPipe and cancellation" {
+    provide { std.tasks.PoolTasks } {
+        let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let c_res: Result<(), CollectionError> = try {
+            let _e: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+                u.add_or_update_key(1, 10)
+                u.add_or_update_key(2, 20)
+                u.add_or_update_key(3, 30)
+            }?
+            let ap = CacheAsyncTransformPipe.new(
+                cache.connect()?,
+                FtAsyncMulTask { factor: 3 },
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let ap_res: Result<(), CollectionError> = try {
+                let batches: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheAsyncTransformPipe.poll(mut ap)?
+                assert_eq_u64(batches.len(), 1)
+                assert_eq_u64(batches[0].changes.len(), 3)
+                assert batches[0].changes[0] == .Add { key: 1, current: 30, current_index: .Some(0) }
+                assert batches[0].changes[2] == .Add { key: 3, current: 90, current_index: .Some(2) }
+                // Cancel further updates
+                ap.cancel()
+                let _u: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(4, 40)?
+                let after: Vec<ChangeSet<CacheChange<u64, u64>>> = CacheAsyncTransformPipe.poll(mut ap)?
+                assert after.is_empty()
+            }
+            CacheAsyncTransformPipe.close(move ap) { move c => c.close() }
+            ap_res?
+        }
+        cache.close()
+        c_res?
+    }
+}
+
+test "ft: PoolTasks CacheAsyncTransformState apply_batch_safe and transform_many_async" {
+    provide { std.tasks.PoolTasks } {
+        let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let st: CacheAsyncTransformState<u64, FtRow, u64> = CacheAsyncTransformState.new<u64, FtRow, u64>(
+            TransformAsyncOptions.new(.Some(2), false),
+        )
+        let errs: Vec<TransformError<u64, FtRow, str>> = []
+        let out_opt = st.apply_batch_safe(
+            ChangeSet.new([
+                .Add { key: 1, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) },
+                .Add { key: 2, current: FtRow { id: 2, value: 13 }, current_index: .Some(1) },
+            ], 1),
+            cs,
+            FtAsyncSafeTask {},
+            { move e => errs.push(move e) },
+        )
+        if out_opt is .Some(b1) {
+            assert b1.changes == [.Add { key: 1, current: 100, current_index: .Some(0) }]
+        }
+        assert_eq_u64(errs.len(), 1)
+        assert_eq_u64(errs[0].key, 2)
+
+        let mst: CacheAsyncTransformManyState<u64, u64, FtRow> = CacheAsyncTransformManyState.new<u64, u64, FtRow>(
+            TransformAsyncOptions.new(.Some(2), false),
+        )
+        let items: Map<u64, FtRow> = Map.new<u64, FtRow>()
+        let order: KeyOrder<u64> = KeyOrder.new<u64>()
+        let am_b1: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+            CacheChange.Add { key: 1u64, current: FtRow { id: 1, value: 10 }, current_index: .Some(0) },
+        ], 1)
+        if mst.apply_batch(
+            am_b1,
+            cs,
+            FtAsyncManyTask {},
+            { c => c.id },
+        ) is .Some(mb1) {
+            apply_cache_changes(mut items, mut order, mb1.changes.view_of())
+        }
+        assert_eq_u64(items.len(), 2)
+        assert items.get_cloned(10) == .Some(FtRow { id: 10, value: 10 })
+        assert items.get_cloned(11) == .Some(FtRow { id: 11, value: 11 })
+        std.tasks.CancelSource.close(move cs)
+    }
+}
+
+test "ft: PoolTasks ListAsyncTransformPipe transforms list items" {
+    provide { std.tasks.PoolTasks } {
+        let list: SourceList<u64> = SourceList.new<u64>([2, 4, 6])
+        let l_res: Result<(), CollectionError> = try {
+            let ap = ListAsyncTransformPipe.new(
+                list.connect()?,
+                FtAsyncMulTask { factor: 5 },
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let ap_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try {
+                ListAsyncTransformPipe.poll(mut ap)?
+            }
+            ListAsyncTransformPipe.close(move ap) { move c => c.close() }
+            let batches: Vec<ChangeSet<ListChange<u64>>> = ap_res?
+            assert_eq_u64(batches.len(), 1)
+            assert batches[0].changes == [.AddRange { index: 0, items: [10, 20, 30] }]
+        }
+        list.close()
+        l_res?
+    }
+}
+
+// ============================================================================
+// Distinct Tests (src/ops_distinct.blood)
+// ============================================================================
+
+test "ft: ListDistinct and CacheDistinct ref-count values cleanly" {
+    let ld: ListDistinct<u64> = ListDistinct.new<u64>()
+    let out: Vec<u64> = []
+    let ld_b1: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.AddRange { index: 0, items: [10u64, 20, 10, 30] }], 1)
+    if ld.apply(ld_b1, { x => x / 10 }) is .Some(b1) {
+        apply_list_changes(mut out, b1.changes.view_of())
+    }
+    assert out == [1, 2, 3]
+    assert_eq_u64(ld.count_of(1), 2)
+    // Remove first 10 -> count drops to 1, nothing emitted
+    let ld_b2: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.Remove { index: 0, old: 10u64 }], 2)
+    assert ld.apply(ld_b2, { x => x / 10 }) is .None
+    assert_eq_u64(ld.count_of(1), 1)
+    // Remove second 10 -> count hits 0, distinct value removed
+    let ld_b3: ChangeSet<ListChange<u64>> = ChangeSet.new([ListChange.Remove { index: 1, old: 10u64 }], 3)
+    if ld.apply(ld_b3, { x => x / 10 }) is .Some(b2) {
+        apply_list_changes(mut out, b2.changes.view_of())
+    }
+    assert out == [2, 3]
+
+    let cd: CacheDistinct<u64, u64> = CacheDistinct.new<u64, u64>()
+    let cout: Vec<u64> = []
+    let cd_b1: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+        CacheChange.Add { key: 1u64, current: FtRow { id: 1, value: 12 }, current_index: .Some(0) },
+        CacheChange.Add { key: 2u64, current: FtRow { id: 2, value: 15 }, current_index: .Some(1) },
+        CacheChange.Add { key: 3u64, current: FtRow { id: 3, value: 25 }, current_index: .Some(2) },
+    ], 1)
+    if cd.apply(cd_b1, { r => r.value / 10 }) is .Some(cb1) {
+        apply_list_changes(mut cout, cb1.changes.view_of())
+    }
+    assert cout == [1, 2]
+    assert_eq_u64(cd.count_of(1), 2)
+    let cd_b2: ChangeSet<CacheChange<u64, FtRow>> = ChangeSet.new([
+        CacheChange.Update { key: 1u64, current: FtRow { id: 1, value: 35 }, previous: FtRow { id: 1, value: 12 }, current_index: .Some(0), previous_index: .Some(0) },
+    ], 2)
+    if cd.apply(cd_b2, { r => r.value / 10 }) is .Some(cb2) {
+        apply_list_changes(mut cout, cb2.changes.view_of())
+    }
+    assert cout == [1, 2, 3]
+}
+
+test "ft: ListDistinctPipe and CacheDistinctPipe Layer B parity" {
+    let cache: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let c_res: Result<(), CollectionError> = try {
+        let _e: ChangeSet<CacheChange<u64, FtRow>> = cache.edit { mut u =>
+            u.add_or_update_key(1, FtRow { id: 1, value: 11 })
+            u.add_or_update_key(2, FtRow { id: 2, value: 19 })
+            u.add_or_update_key(3, FtRow { id: 3, value: 22 })
+        }?
+        let dp = CacheDistinctPipe.new(cache.connect()?, FtRowBucketMapper {})
+        let db_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try {
+            CacheDistinctPipe.poll(mut dp)?
+        }
+        let CacheDistinctPipe { upstream: cu, state: _st, selector: _sel } = dp
+        cu.close()
+        let batches: Vec<ChangeSet<ListChange<u64>>> = db_res?
+        let out: Vec<u64> = []
+        ft_apply_list_batches(mut out, batches.view_of())
+        assert out == [1, 2]
+    }
+    cache.close()
+    c_res?
+}
+
+// ============================================================================
+// Switch & Merge Tests (src/ops_switch_merge.blood)
+// ============================================================================
+
+test "ft: ListSwitchState and CacheSwitchState reject stale generations and dispose" {
+    let ls: ListSwitchState<u64> = ListSwitchState.new<u64>()
+    let (g1, c0) = ls.switch_next()
+    assert c0 is .None
+    assert ls.apply_inner(g1, ChangeSet.new([.AddRange { index: 0, items: [1, 2] }], 1)) is .Some(_)
+    let (g2, c1) = ls.switch_next()
+    assert c1 is .Some(_)
+    // Stale generation g1 is rejected
+    assert ls.apply_inner(g1, ChangeSet.new([.Add { index: 0, item: 999 }], 2)) is .None
+    assert ls.apply_inner(g2, ChangeSet.new([.Add { index: 0, item: 100 }], 3)) is .Some(_)
+    ls.dispose()
+    assert ls.apply_inner(g2, ChangeSet.new([.Add { index: 1, item: 200 }], 4)) is .None
+}
+
+test "ft: ListSourceSwitch and CacheSourceSwitch cleanly switch inner sources" {
+    let s1: SourceList<u64> = SourceList.new<u64>([1, 2])
+    let s2: SourceList<u64> = SourceList.new<u64>([100, 200])
+    let sw: ListSourceSwitch<u64> = ListSourceSwitch.new<u64>()
+    let l_res: Result<(), CollectionError> = try {
+        let out: Vec<u64> = []
+        sw.switch_to(s1)
+        let b1: Vec<ChangeSet<ListChange<u64>>> = sw.poll()?
+        ft_apply_list_batches(mut out, b1.view_of())
+        assert out == [1, 2]
+        sw.switch_to(s2)
+        let _old_edit: ChangeSet<ListChange<u64>> = s1.push(99)?
+        let b2: Vec<ChangeSet<ListChange<u64>>> = sw.poll()?
+        ft_apply_list_batches(mut out, b2.view_of())
+        assert out == [100, 200]
+    }
+    sw.close()
+    s1.close()
+    s2.close()
+    l_res?
+
+    let c1: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let c2: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let csw: CacheSourceSwitch<u64, u64> = CacheSourceSwitch.new<u64, u64>()
+    let c_res: Result<(), CollectionError> = try {
+        let _ca: ChangeSet<CacheChange<u64, u64>> = c1.add_or_update_key(1, 10)?
+        let _cb: ChangeSet<CacheChange<u64, u64>> = c2.add_or_update_key(2, 20)?
+        let items: Map<u64, u64> = Map.new<u64, u64>()
+        let order: KeyOrder<u64> = KeyOrder.new<u64>()
+        csw.switch_to(c1)
+        ft_apply_cache_batches(mut items, mut order, csw.poll()?.view_of())
+        assert order.to_vec() == [1]
+        csw.switch_to(c2)
+        let _stale: ChangeSet<CacheChange<u64, u64>> = c1.add_or_update_key(3, 30)?
+        ft_apply_cache_batches(mut items, mut order, csw.poll()?.view_of())
+        assert order.to_vec() == [2]
+        assert items.get_cloned(2) == .Some(20)
+    }
+    csw.close()
+    c1.close()
+    c2.close()
+    c_res?
+}
+
+test "ft: ListMergeState, CacheMergeState first-wins, and comparator override" {
+    let lm: ListMergeState<u64> = ListMergeState.new<u64>(2)
+    let lout: Vec<u64> = []
+    if lm.apply_from(0, ChangeSet.new([.AddRange { index: 0, items: [1, 2] }], 1)) is .Some(b1) {
+        apply_list_changes(mut lout, b1.changes.view_of())
+    }
+    if lm.apply_from(1, ChangeSet.new([.AddRange { index: 0, items: [10, 20] }], 1)) is .Some(b2) {
+        apply_list_changes(mut lout, b2.changes.view_of())
+    }
+    assert lout == [1, 2, 10, 20]
+
+    let cm: CacheMergeState<u64, u64> = CacheMergeState.new<u64, u64>(2)
+    let items: Map<u64, u64> = Map.new<u64, u64>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+    if cm.apply_from(0, ChangeSet.new([.Add { key: 1, current: 100, current_index: .Some(0) }], 1)) is .Some(cb1) {
+        apply_cache_changes(mut items, mut order, cb1.changes.view_of())
+    }
+    assert cm.apply_from(1, ChangeSet.new([.Add { key: 1, current: 200, current_index: .Some(0) }], 1)) is .None
+    assert items.get_cloned(1) == .Some(100)
+    // Removing from stream 0 lets stream 1 take over
+    if cm.apply_from(0, ChangeSet.new([.Remove { key: 1, previous: 100, previous_index: .Some(0) }], 2)) is .Some(cb2) {
+        apply_cache_changes(mut items, mut order, cb2.changes.view_of())
+    }
+    assert items.get_cloned(1) == .Some(200)
+}
+
+test "ft: merge_list_change_sets and merge_cache_change_sets Layer B" {
+    let l1: SourceList<u64> = SourceList.new<u64>([1, 2])
+    let l2: SourceList<u64> = SourceList.new<u64>([3, 4])
+    let l_res: Result<(), CollectionError> = try {
+        let l_srcs: Vec<SourceList<u64>> = Vec.new_linear<SourceList<u64>>()
+        l_srcs.push_linear(l1.share())
+        l_srcs.push_linear(l2.share())
+        let ml_new_res: Result<ListMergeManyPipe<u64>, CollectionError> = try { merge_list_change_sets(l_srcs.view_of())? }
+        std.Vec.drain_with(move l_srcs) { move s => s.close() }
+        let ml: ListMergeManyPipe<u64> = ml_new_res?
+        let lout: Vec<u64> = []
+        let ml_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try { ml.poll()? }
+        ml.close()
+        ft_apply_list_batches(mut lout, ml_res?.view_of())
+        assert lout == [1, 2, 3, 4]
+    }
+    l1.close()
+    l2.close()
+    l_res?
+
+    let c1: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let c2: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let c_res: Result<(), CollectionError> = try {
+        let _x1: ChangeSet<CacheChange<u64, u64>> = c1.add_or_update_key(1, 10)?
+        let _x2: ChangeSet<CacheChange<u64, u64>> = c2.add_or_update_key(1, 99)?
+        let _x3: ChangeSet<CacheChange<u64, u64>> = c2.add_or_update_key(2, 20)?
+        let c_srcs: Vec<SourceCache<u64, u64>> = Vec.new_linear<SourceCache<u64, u64>>()
+        c_srcs.push_linear(c1.share())
+        c_srcs.push_linear(c2.share())
+        let mc_new_res: Result<CacheMergeManyPipe<u64, u64>, CollectionError> = try { merge_cache_change_sets(c_srcs.view_of())? }
+        std.Vec.drain_with(move c_srcs) { move s => s.close() }
+        let mc: CacheMergeManyPipe<u64, u64> = mc_new_res?
+        let items: Map<u64, u64> = Map.new<u64, u64>()
+        let order: KeyOrder<u64> = KeyOrder.new<u64>()
+        let mc_res: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { mc.poll()? }
+        mc.close()
+        ft_apply_cache_batches(mut items, mut order, mc_res?.view_of())
+        assert items.get_cloned(1) == .Some(10)
+        assert items.get_cloned(2) == .Some(20)
+    }
+    c1.close()
+    c2.close()
+    c_res?
+}
+
+// ============================================================================
+// Populate & ValuePipe Adapter Tests (src/ops_populate.blood)
+// ============================================================================
+
+test "ft: populate_into and populate_from mirror list and cache sources" {
+    let src_l: SourceList<u64> = SourceList.new<u64>([1, 2, 3])
+    let dst_l: SourceList<u64> = SourceList.empty<u64>()
+    let l_res: Result<(), CollectionError> = try {
+        let conn_l: ListConnection<u64> = src_l.connect()?
+        let n_res: Result<u64, CollectionError> = try { populate_list_into(mut conn_l, dst_l)? }
+        conn_l.close()
+        assert_eq_u64(n_res?, 1)
+        assert dst_l.items()? == [1, 2, 3]
+        let vp: VecValuePipe<u64> = VecValuePipe.from_vec([4u64, 5u64])
+        let added_l: u64 = populate_list_from(mut vp, dst_l)?
+        assert_eq_u64(added_l, 2)
+        assert dst_l.items()? == [1, 2, 3, 4, 5]
+    }
+    src_l.close()
+    dst_l.close()
+    l_res?
+
+    let dst_c: SourceCache<u64, FtRow> = SourceCache.new<u64, FtRow>()
+    let c_res: Result<(), CollectionError> = try {
+        let cvp: VecValuePipe<FtRow> = VecValuePipe.from_vec([FtRow { id: 1, value: 10 }, FtRow { id: 2, value: 20 }])
+        let added_c: u64 = populate_cache_from(mut cvp, dst_c) { r => r.id }?
+        assert_eq_u64(added_c, 2)
+        assert dst_c.lookup(2)? == .Some(FtRow { id: 2, value: 20 })
+    }
+    dst_c.close()
+    c_res?
+}
+
+test "ft: ListPopulator and CachePopulator drain batches via retry queue" {
+    let src_l: SourceList<u64> = SourceList.new<u64>([7, 8])
+    let dst_l: SourceList<u64> = SourceList.empty<u64>()
+    let res: Result<(), CollectionError> = try {
+        let pop_l: ListPopulator<u64, ListConnection<u64>> = ListPopulator.new(src_l.connect()?, dst_l)
+        let applied: u64 = pop_l.step_with_errors { _e => {} }
+        assert_eq_u64(applied, 1)
+        assert_eq_u64(pop_l.pending_count(), 0)
+        ListPopulator.close(move pop_l) { move c => c.close() }
+        assert dst_l.items()? == [7, 8]
+    }
+    src_l.close()
+    dst_l.close()
+    res?
+}
+
+test "ft: ValueToListChangeSetPipe and ValueToCacheChangeSetPipe with limit_size_to" {
+    let vp_l: VecValuePipe<u64> = VecValuePipe.from_vec([1u64, 2u64, 3u64, 4u64])
+    let al = ValueToListChangeSetPipe.new(move vp_l, ChangeSetAdapterOptions.limit(2))
+    let lout: Vec<u64> = []
+    let al_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try {
+        ValueToListChangeSetPipe.poll(mut al)?
+    }
+    let ValueToListChangeSetPipe { upstream: _lu, state: _lst } = al
+    ft_apply_list_batches(mut lout, al_res?.view_of())
+    assert lout == [3, 4]
+
+    let vp_c: VecValuePipe<FtRow> = VecValuePipe.from_vec([
+        FtRow { id: 1, value: 10 },
+        FtRow { id: 2, value: 20 },
+        FtRow { id: 3, value: 30 },
+    ])
+    let ac = ValueToCacheChangeSetPipe.new(move vp_c, FtRowIdMapper {}, ChangeSetAdapterOptions.limit(2))
+    let items: Map<u64, FtRow> = Map.new<u64, FtRow>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+    let ac_res: Result<Vec<ChangeSet<CacheChange<u64, FtRow>>>, CollectionError> = try {
+        ValueToCacheChangeSetPipe.poll(mut ac)?
+    }
+    let ValueToCacheChangeSetPipe { upstream: _cu, state: _cst, key_selector: _cks } = ac
+    ft_apply_cache_batches(mut items, mut order, ac_res?.view_of())
+    assert_eq_u64(items.len(), 2)
+    assert order.to_vec() == [2, 3]
+}
+
+// ============================================================================
+// Option Helper Tests (src/ops_option.blood)
+// ============================================================================
+
+test "ft: Option value helpers, collection lookup helpers, and Option ValuePipes" {
+    assert option_convert_some(.Some(5u64), { move x => x * 3 }) == .Some(15)
+    let none_u: Option<u64> = .None
+    assert option_convert_some(none_u, { move x => x * 3 }) == .None
+    assert option_convert_or<u64, u64>(none_u, { move x => x }, { => 42 }) == 42
+    assert option_value_or_result<u64, str>(none_u, { => "missing" }) == .Err("missing")
+
+    let vals: Vec<u64> = [1, 2, 1, 3, 2, 4]
+    let dups: Vec<u64> = duplicates_by(vals.view_of()) { x => x }
+    assert dups == [1, 2, 1, 2]
+    assert first_or_optional(vals.view_of(), { x => x > 2 }) == .Some(3)
+    assert index_of_optional(vals.view_of(), 3) == .Some(ItemWithIndex.new(3, 3))
+    let found_many: Vec<ItemWithIndex<u64>> = index_of_many(vals.view_of(), [1u64])
+    assert found_many == [ItemWithIndex.new(1, 0), ItemWithIndex.new(1, 2)]
+
+    let opt_pipe: VecValuePipe<Option<u64>> = VecValuePipe.from_vec([.Some(1u64), .None, .Some(2u64)])
+    let fs = FilterSomePipe.new(move opt_pipe)
+    let fs_res: Result<Vec<u64>, ReactiveError> = try { FilterSomePipe.poll(mut fs)? }
+    let FilterSomePipe { upstream: _fu1 } = fs
+    assert fs_res? == [1, 2]
+
+    let opt_pipe2: VecValuePipe<Option<u64>> = VecValuePipe.from_vec([.Some(3u64), .None])
+    let ms = MapSomePipe.new(move opt_pipe2, FtU64DoubleMapper {})
+    let ms_res: Result<Vec<Option<u64>>, ReactiveError> = try { MapSomePipe.poll(mut ms)? }
+    let MapSomePipe { upstream: _fu2, mapper: _fm2 } = ms
+    assert ms_res? == [.Some(6), .None]
+
+    let opt_pipe3: VecValuePipe<Option<u64>> = VecValuePipe.from_vec([.Some(3u64), .None])
+    let uo = UnwrapOrPipe.new(move opt_pipe3, 99u64)
+    let uo_res: Result<Vec<u64>, ReactiveError> = try { UnwrapOrPipe.poll(mut uo)? }
+    let UnwrapOrPipe { upstream: _fu3, fallback: _fb3 } = uo
+    assert uo_res? == [3, 99]
+
+    let opt_pipe4: VecValuePipe<Option<u64>> = VecValuePipe.from_vec([.Some(3u64), .None])
+    let ud = UnwrapOrDefaultPipe.new(move opt_pipe4)
+    let ud_res: Result<Vec<u64>, ReactiveError> = try { UnwrapOrDefaultPipe.poll(mut ud)? }
+    let UnwrapOrDefaultPipe { upstream: _fu4 } = ud
+    assert ud_res? == [3, 0]
+
+    let opt_pipe5: VecValuePipe<Option<u64>> = VecValuePipe.from_vec([.Some(3u64), .None])
+    let vr = ValueOrResultPipe.new(move opt_pipe5, "none")
+    let vr_res: Result<Vec<Result<u64, str>>, ReactiveError> = try { ValueOrResultPipe.poll(mut vr)? }
+    let ValueOrResultPipe { upstream: _fu5, error: _fe5 } = vr
+    assert vr_res? == [.Ok(3), .Err("none")]
+}

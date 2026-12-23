@@ -1,0 +1,850 @@
+namespace breactive
+
+/// Status emitted by MonitorStatus / monitor_status (Pending on init, Loaded on first batch).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StreamStatus {
+    Pending
+    Loaded
+}
+
+/// Flattens a sequence of ChangeSets into one ChangeSet carrying the last batch's version,
+/// moving all changes without cloning (Trap 1).
+pub fn flatten_change_sets<C>(move updates: Vec<ChangeSet<C>>) -> Option<ChangeSet<C>> {
+    let last_version: u64 = 0
+    let merged: Vec<C> = []
+    for batch in move updates {
+        last_version = batch.version
+        Vec.append_move(mut merged, move batch.changes)
+    }
+    if merged.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new(move merged, last_version))
+    }
+}
+
+// ============================================================================
+// Layer A: Affine stream control state machines
+// ============================================================================
+
+/// Emits one empty ChangeSet(0) before forwarding every upstream batch.
+@derive(Copy, Eq)
+pub struct StartWithEmpty {
+    priv emitted_initial: bool
+}
+
+pub fn StartWithEmpty.new() -> StartWithEmpty {
+    StartWithEmpty { emitted_initial: false }
+}
+
+pub fn StartWithEmpty.take_initial<C>(mut s: StartWithEmpty) -> Option<ChangeSet<C>> {
+    if s.emitted_initial {
+        return .None
+    }
+    s.emitted_initial = true
+    .Some(ChangeSet.empty<C>(0))
+}
+
+pub fn StartWithEmpty.apply<C>(mut s: StartWithEmpty, move batch: ChangeSet<C>) -> Vec<ChangeSet<C>> {
+    let out: Vec<ChangeSet<C>> = []
+    if !s.emitted_initial {
+        s.emitted_initial = true
+        out.push(ChangeSet.empty<C>(0))
+    }
+    out.push(move batch)
+    out
+}
+
+/// Drops empty ChangeSets (stateless filter).
+pub fn filter_not_empty<C>(move batch: ChangeSet<C>) -> Option<ChangeSet<C>> {
+    if batch.is_empty() {
+        .None
+    } else {
+        .Some(move batch)
+    }
+}
+
+/// Reports loading status: Pending initially, then Loaded once when the first batch arrives.
+@derive(Copy, Eq)
+pub struct MonitorStatus {
+    priv emitted_pending: bool
+    priv loaded: bool
+}
+
+pub fn MonitorStatus.new() -> MonitorStatus {
+    MonitorStatus { emitted_pending: false, loaded: false }
+}
+
+pub fn MonitorStatus.take_initial(mut s: MonitorStatus) -> Option<StreamStatus> {
+    if s.emitted_pending {
+        return .None
+    }
+    s.emitted_pending = true
+    .Some(.Pending)
+}
+
+pub fn MonitorStatus.observe<C>(mut s: MonitorStatus, batch: ChangeSet<C>) -> Option<StreamStatus> {
+    let _empty: bool = batch.is_empty()
+    if s.loaded {
+        return .None
+    }
+    s.loaded = true
+    .Some(.Loaded)
+}
+
+pub fn MonitorStatus.is_loaded(s: MonitorStatus) -> bool {
+    s.loaded
+}
+
+/// Suppresses all batches until the first non-empty batch, then forwards non-empty batches.
+@derive(Copy, Eq)
+pub struct DeferUntilLoaded {
+    priv loaded: bool
+}
+
+pub fn DeferUntilLoaded.new() -> DeferUntilLoaded {
+    DeferUntilLoaded { loaded: false }
+}
+
+pub fn DeferUntilLoaded.is_loaded(s: DeferUntilLoaded) -> bool {
+    s.loaded
+}
+
+pub fn DeferUntilLoaded.apply<C>(mut s: DeferUntilLoaded, move batch: ChangeSet<C>) -> Option<ChangeSet<C>> {
+    if batch.is_empty() {
+        return .None
+    }
+    s.loaded = true
+    .Some(move batch)
+}
+
+/// Drops the first non-empty batch (the connect snapshot) and forwards subsequent non-empty batches.
+@derive(Copy, Eq)
+pub struct SkipInitial {
+    priv loaded: bool
+    priv skipped: bool
+}
+
+pub fn SkipInitial.new() -> SkipInitial {
+    SkipInitial { loaded: false, skipped: false }
+}
+
+pub fn SkipInitial.apply<C>(mut s: SkipInitial, move batch: ChangeSet<C>) -> Option<ChangeSet<C>> {
+    if batch.is_empty() {
+        return .None
+    }
+    if !s.loaded {
+        s.loaded = true
+    }
+    if !s.skipped {
+        s.skipped = true
+        return .None
+    }
+    .Some(move batch)
+}
+
+/// Holds non-empty batches arriving within initial_buffer_ns after the first one,
+/// flushes them merged when fire(task_id) runs, then passes subsequent batches through.
+/// Zero duration behaves like not_empty.
+pub struct BufferInitial<C> {
+    priv window_ns: u64
+    priv buffering: bool
+    priv buffer: Vec<ChangeSet<C>>
+    priv timer: OperatorTimer
+}
+
+pub fn BufferInitial.new<C>(window_ns: u64) -> BufferInitial<C> {
+    BufferInitial {
+        window_ns,
+        buffering: window_ns > 0,
+        buffer: [],
+        timer: OperatorTimer.new(),
+    }
+}
+
+pub fn BufferInitial.is_buffering<C>(s: BufferInitial<C>) -> bool {
+    s.buffering
+}
+
+pub fn BufferInitial.is_armed<C>(s: BufferInitial<C>) -> bool {
+    s.timer.is_armed()
+}
+
+pub fn BufferInitial.pending_handle<C>(s: BufferInitial<C>) -> ScheduledHandle {
+    s.timer.pending_handle()
+}
+
+pub fn BufferInitial.ingest<C>(
+    mut s: BufferInitial<C>,
+    move batch: ChangeSet<C>,
+) -> Option<ChangeSet<C>> needs { Scheduler } {
+    if batch.is_empty() || s.timer.is_closed() {
+        return .None
+    }
+    if !s.buffering {
+        return .Some(move batch)
+    }
+    s.buffer.push(move batch)
+    if s.timer.arm() is .Some(gen) {
+        let handle: ScheduledHandle = Scheduler.schedule_after(s.window_ns, gen)
+        if s.timer.store(gen, handle) is .Some(stale) {
+            let _c: bool = Scheduler.cancel(stale)
+        }
+    }
+    .None
+}
+
+pub fn BufferInitial.fire<C: std.Storable>(mut s: BufferInitial<C>, task_id: u64) -> Option<ChangeSet<C>> {
+    if !s.timer.fire(task_id) {
+        return .None
+    }
+    s.buffering = false
+    let taken: Vec<ChangeSet<C>> = std.mem.take(mut s.buffer)
+    flatten_change_sets(move taken)
+}
+
+pub fn BufferInitial.close<C>(mut s: BufferInitial<C>) needs { Scheduler } {
+    s.buffer.clear()
+    s.buffering = false
+    if s.timer.close() is .Some(prev) {
+        let _c: bool = Scheduler.cancel(prev)
+    }
+}
+
+/// Coalesces non-empty batches into fixed window_ns time windows.
+/// Arms the next window only after end_flush() completes if batches arrived during delivery.
+pub struct BatchTimed<C> {
+    priv window_ns: u64
+    priv buffer: Vec<ChangeSet<C>>
+    priv timer: OperatorTimer
+    priv flushing: bool
+}
+
+pub fn BatchTimed.new<C>(window_ns: u64) -> BatchTimed<C> {
+    BatchTimed {
+        window_ns,
+        buffer: [],
+        timer: OperatorTimer.new(),
+        flushing: false,
+    }
+}
+
+pub fn BatchTimed.is_armed<C>(s: BatchTimed<C>) -> bool {
+    s.timer.is_armed()
+}
+
+pub fn BatchTimed.is_flushing<C>(s: BatchTimed<C>) -> bool {
+    s.flushing
+}
+
+pub fn BatchTimed.buffered_batches<C>(s: BatchTimed<C>) -> u64 {
+    s.buffer.len()
+}
+
+pub fn BatchTimed.ingest<C>(
+    mut s: BatchTimed<C>,
+    move batch: ChangeSet<C>,
+) -> Option<ChangeSet<C>> needs { Scheduler } {
+    if batch.is_empty() || s.timer.is_closed() {
+        return .None
+    }
+    if s.window_ns == 0 {
+        return .Some(move batch)
+    }
+    s.buffer.push(move batch)
+    if s.flushing {
+        return .None
+    }
+    if s.timer.arm() is .Some(gen) {
+        let handle: ScheduledHandle = Scheduler.schedule_after(s.window_ns, gen)
+        if s.timer.store(gen, handle) is .Some(stale) {
+            let _c: bool = Scheduler.cancel(stale)
+        }
+    }
+    .None
+}
+
+/// Fires a scheduled flush for task_id. Caller must call end_flush() after delivering the batch.
+pub fn BatchTimed.fire<C: std.Storable>(mut s: BatchTimed<C>, task_id: u64) -> Option<ChangeSet<C>> {
+    if !s.timer.fire(task_id) {
+        return .None
+    }
+    s.flushing = true
+    let taken: Vec<ChangeSet<C>> = std.mem.take(mut s.buffer)
+    flatten_change_sets(move taken)
+}
+
+/// Ends an in-progress flush, arming the next window if new batches arrived during delivery.
+pub fn BatchTimed.end_flush<C>(mut s: BatchTimed<C>) needs { Scheduler } {
+    s.flushing = false
+    if !s.buffer.is_empty() && !s.timer.is_closed() {
+        if s.timer.arm() is .Some(gen) {
+            let handle: ScheduledHandle = Scheduler.schedule_after(s.window_ns, gen)
+            if s.timer.store(gen, handle) is .Some(stale) {
+                let _c: bool = Scheduler.cancel(stale)
+            }
+        }
+    }
+}
+
+pub fn BatchTimed.close<C>(mut s: BatchTimed<C>) needs { Scheduler } {
+    s.buffer.clear()
+    s.flushing = false
+    if s.timer.close() is .Some(prev) {
+        let _c: bool = Scheduler.cancel(prev)
+    }
+}
+
+/// Accumulates changes until at least threshold changes are buffered, then emits them merged.
+/// A threshold of 0 or 1 passes batches through immediately.
+pub struct BatchCount<C> {
+    priv threshold: u64
+    priv buffer: Vec<C>
+    priv version: u64
+}
+
+pub fn BatchCount.new<C>(threshold: u64) -> BatchCount<C> {
+    BatchCount {
+        threshold,
+        buffer: [],
+        version: 0,
+    }
+}
+
+pub fn BatchCount.buffered_len<C>(s: BatchCount<C>) -> u64 {
+    s.buffer.len()
+}
+
+pub fn BatchCount.apply<C: std.Storable>(mut s: BatchCount<C>, move batch: ChangeSet<C>) -> Option<ChangeSet<C>> {
+    if s.threshold <= 1 {
+        return .Some(move batch)
+    }
+    s.version = batch.version
+    Vec.append_move(mut s.buffer, move batch.changes)
+    if s.buffer.len() >= s.threshold {
+        let taken: Vec<C> = std.mem.take(mut s.buffer)
+        .Some(ChangeSet.new(move taken, s.version))
+    } else {
+        .None
+    }
+}
+
+/// Buffers batches while paused is true and emits them merged when paused becomes false
+/// or when timeout_ns elapses while paused.
+pub struct BatchIf<C> {
+    priv paused: bool
+    priv timeout_ns: u64
+    priv buffer: Vec<C>
+    priv version: u64
+    priv timer: OperatorTimer
+}
+
+pub fn BatchIf.new<C>(initial_paused: bool) -> BatchIf<C> {
+    BatchIf {
+        paused: initial_paused,
+        timeout_ns: 0,
+        buffer: [],
+        version: 0,
+        timer: OperatorTimer.new(),
+    }
+}
+
+pub fn BatchIf.with_timeout<C>(initial_paused: bool, timeout_ns: u64) -> BatchIf<C> {
+    BatchIf {
+        paused: initial_paused,
+        timeout_ns,
+        buffer: [],
+        version: 0,
+        timer: OperatorTimer.new(),
+    }
+}
+
+pub fn BatchIf.is_paused<C>(s: BatchIf<C>) -> bool {
+    s.paused
+}
+
+pub fn BatchIf.is_armed<C>(s: BatchIf<C>) -> bool {
+    s.timer.is_armed()
+}
+
+pub fn BatchIf.buffered_len<C>(s: BatchIf<C>) -> u64 {
+    s.buffer.len()
+}
+
+priv fn batch_if_arm_if_needed<C>(mut s: BatchIf<C>) needs { Scheduler } {
+    if s.timeout_ns == 0 || s.buffer.is_empty() || s.timer.is_closed() {
+        return
+    }
+    if s.timer.arm() is .Some(gen) {
+        let handle: ScheduledHandle = Scheduler.schedule_after(s.timeout_ns, gen)
+        if s.timer.store(gen, handle) is .Some(stale) {
+            let _c: bool = Scheduler.cancel(stale)
+        }
+    }
+}
+
+priv fn batch_if_take<C: std.Storable>(mut s: BatchIf<C>) -> Option<ChangeSet<C>> {
+    if s.buffer.is_empty() {
+        .None
+    } else {
+        let taken: Vec<C> = std.mem.take(mut s.buffer)
+        .Some(ChangeSet.new(move taken, s.version))
+    }
+}
+
+pub fn BatchIf.set_paused<C: std.Storable>(mut s: BatchIf<C>, paused: bool) -> Option<ChangeSet<C>> needs { Scheduler } {
+    if s.timer.is_closed() {
+        return .None
+    }
+    s.paused = paused
+    if s.paused {
+        batch_if_arm_if_needed(mut s)
+        .None
+    } else {
+        if s.timer.disarm() is .Some(prev) {
+            let _c: bool = Scheduler.cancel(prev)
+        }
+        batch_if_take(mut s)
+    }
+}
+
+pub fn BatchIf.ingest<C>(mut s: BatchIf<C>, move batch: ChangeSet<C>) -> Option<ChangeSet<C>> needs { Scheduler } {
+    if s.timer.is_closed() {
+        return .None
+    }
+    if s.paused {
+        s.version = batch.version
+        Vec.append_move(mut s.buffer, move batch.changes)
+        batch_if_arm_if_needed(mut s)
+        .None
+    } else {
+        .Some(move batch)
+    }
+}
+
+pub fn BatchIf.fire<C: std.Storable>(mut s: BatchIf<C>, task_id: u64) -> Option<ChangeSet<C>> {
+    if !s.paused || !s.timer.fire(task_id) {
+        return .None
+    }
+    s.paused = false
+    batch_if_take(mut s)
+}
+
+pub fn BatchIf.close<C>(mut s: BatchIf<C>) needs { Scheduler } {
+    s.buffer.clear()
+    if s.timer.close() is .Some(prev) {
+        let _c: bool = Scheduler.cancel(prev)
+    }
+}
+
+// ============================================================================
+// Layer B: Thin generic ChangePipe wrappers
+// ============================================================================
+
+/// Generic ChangePipe emitting one empty batch before forwarding upstream batches.
+@derive(Copy)
+pub struct StartWithEmptyPipe<P, C> {
+    priv upstream: P
+    priv state: StartWithEmpty
+    priv _tag: u8
+}
+
+pub fn start_with_empty<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> StartWithEmptyPipe<P, C> {
+    StartWithEmptyPipe { upstream: move upstream, state: StartWithEmpty.new(), _tag: 0 }
+}
+
+pub fn StartWithEmptyPipe.into_upstream<P: ?Discard, C>(move s: StartWithEmptyPipe<P, C>) -> P {
+    let StartWithEmptyPipe { upstream, state: _st, _tag: _t } = s
+    move upstream
+}
+
+pub fn StartWithEmptyPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: StartWithEmptyPipe<P, C>) -> bool {
+    !s.state.emitted_initial || ChangePipe.has_pending(s.upstream)
+}
+
+pub fn StartWithEmptyPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: StartWithEmptyPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    let out: Vec<ChangeSet<C>> = []
+    if s.state.take_initial<C>() is .Some(empty) {
+        out.push(move empty)
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+        Vec.append_move(mut out, move batches)
+    }
+    out
+}
+
+impl<P: ChangePipe<C> + ?Discard, C> ChangePipe<C> for StartWithEmptyPipe<P, C> {
+    fn has_pending(s: StartWithEmptyPipe<P, C>) -> bool {
+        !s.state.emitted_initial || ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: StartWithEmptyPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe dropping empty ChangeSets.
+@derive(Copy)
+pub struct NotEmptyPipe<P, C> {
+    priv upstream: P
+    priv _tag: u8
+}
+
+pub fn not_empty<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> NotEmptyPipe<P, C> {
+    NotEmptyPipe { upstream: move upstream, _tag: 0 }
+}
+
+pub fn NotEmptyPipe.into_upstream<P: ?Discard, C>(move s: NotEmptyPipe<P, C>) -> P {
+    let NotEmptyPipe { upstream, _tag: _t } = s
+    move upstream
+}
+
+pub fn NotEmptyPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: NotEmptyPipe<P, C>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn NotEmptyPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: NotEmptyPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        if filter_not_empty(move batch) is .Some(non_empty) {
+            out.push(move non_empty)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<C> + ?Discard, C> ChangePipe<C> for NotEmptyPipe<P, C> {
+    fn has_pending(s: NotEmptyPipe<P, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: NotEmptyPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic wrapper observing StreamStatus.Pending then StreamStatus.Loaded on first batch.
+@derive(Copy)
+pub struct MonitorStatusPipe<P, C> {
+    priv upstream: P
+    priv state: MonitorStatus
+    priv _tag: u8
+}
+
+pub fn monitor_status<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> MonitorStatusPipe<P, C> {
+    MonitorStatusPipe { upstream: move upstream, state: MonitorStatus.new(), _tag: 0 }
+}
+
+pub fn MonitorStatusPipe.into_upstream<P: ?Discard, C>(move s: MonitorStatusPipe<P, C>) -> P {
+    let MonitorStatusPipe { upstream, state: _st, _tag: _t } = s
+    move upstream
+}
+
+pub fn MonitorStatusPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: MonitorStatusPipe<P, C>) -> bool {
+    !s.state.emitted_pending || (!s.state.loaded && ChangePipe.has_pending(s.upstream))
+}
+
+pub fn MonitorStatusPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: MonitorStatusPipe<P, C>) -> Vec<StreamStatus> fails { CollectionError } {
+    let out: Vec<StreamStatus> = []
+    if s.state.take_initial() is .Some(pending) {
+        out.push(pending)
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move batches {
+            if s.state.observe(batch) is .Some(loaded) {
+                out.push(loaded)
+            }
+        }
+    }
+    out
+}
+
+/// Generic ChangePipe suppressing batches until the first non-empty batch.
+@derive(Copy)
+pub struct DeferUntilLoadedPipe<P, C> {
+    priv upstream: P
+    priv state: DeferUntilLoaded
+    priv _tag: u8
+}
+
+pub fn defer_until_loaded<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> DeferUntilLoadedPipe<P, C> {
+    DeferUntilLoadedPipe { upstream: move upstream, state: DeferUntilLoaded.new(), _tag: 0 }
+}
+
+pub fn DeferUntilLoadedPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: DeferUntilLoadedPipe<P, C>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn DeferUntilLoadedPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: DeferUntilLoadedPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        if s.state.apply(move batch) is .Some(b) {
+            out.push(move b)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<C> + ?Discard, C> ChangePipe<C> for DeferUntilLoadedPipe<P, C> {
+    fn has_pending(s: DeferUntilLoadedPipe<P, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: DeferUntilLoadedPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe dropping the first non-empty batch (the connect snapshot).
+@derive(Copy)
+pub struct SkipInitialPipe<P, C> {
+    priv upstream: P
+    priv state: SkipInitial
+    priv _tag: u8
+}
+
+pub fn skip_initial<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> SkipInitialPipe<P, C> {
+    SkipInitialPipe { upstream: move upstream, state: SkipInitial.new(), _tag: 0 }
+}
+
+pub fn SkipInitialPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: SkipInitialPipe<P, C>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn SkipInitialPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: SkipInitialPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        if s.state.apply(move batch) is .Some(b) {
+            out.push(move b)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<C> + ?Discard, C> ChangePipe<C> for SkipInitialPipe<P, C> {
+    fn has_pending(s: SkipInitialPipe<P, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: SkipInitialPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe holding initial batches for window_ns on service Scheduler.
+pub struct BufferInitialPipe<P, C> {
+    priv upstream: P
+    priv state: BufferInitial<C>
+}
+
+pub fn buffer_initial<P: ChangePipe<C> + ?Discard, C>(move upstream: P, window_ns: u64) -> BufferInitialPipe<P, C> {
+    BufferInitialPipe { upstream: move upstream, state: BufferInitial.new<C>(window_ns) }
+}
+
+pub fn BufferInitialPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: BufferInitialPipe<P, C>) -> Vec<ChangeSet<C>> needs { Scheduler } fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        if s.state.ingest(move batch) is .Some(b) {
+            out.push(move b)
+        }
+    }
+    out
+}
+
+pub fn BufferInitialPipe.fire<P: ?Discard, C: std.Storable>(mut s: BufferInitialPipe<P, C>, task_id: u64) -> Option<ChangeSet<C>> {
+    s.state.fire(task_id)
+}
+
+pub fn BufferInitialPipe.is_armed<P: ?Discard, C>(s: BufferInitialPipe<P, C>) -> bool {
+    s.state.is_armed()
+}
+
+pub fn BufferInitialPipe.close<P: ?Discard, C>(mut s: BufferInitialPipe<P, C>) needs { Scheduler } {
+    s.state.close()
+}
+
+/// Generic ChangePipe batching non-empty changes into window_ns windows on service Scheduler.
+pub struct BatchTimedPipe<P, C> {
+    priv upstream: P
+    priv state: BatchTimed<C>
+}
+
+pub fn batch_timed<P: ChangePipe<C> + ?Discard, C>(move upstream: P, window_ns: u64) -> BatchTimedPipe<P, C> {
+    BatchTimedPipe { upstream: move upstream, state: BatchTimed.new<C>(window_ns) }
+}
+
+pub fn BatchTimedPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: BatchTimedPipe<P, C>) -> Vec<ChangeSet<C>> needs { Scheduler } fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        if s.state.ingest(move batch) is .Some(b) {
+            out.push(move b)
+        }
+    }
+    out
+}
+
+pub fn BatchTimedPipe.fire<P: ?Discard, C: std.Storable>(mut s: BatchTimedPipe<P, C>, task_id: u64) -> Option<ChangeSet<C>> {
+    s.state.fire(task_id)
+}
+
+pub fn BatchTimedPipe.end_flush<P: ?Discard, C>(mut s: BatchTimedPipe<P, C>) needs { Scheduler } {
+    s.state.end_flush()
+}
+
+pub fn BatchTimedPipe.is_armed<P: ?Discard, C>(s: BatchTimedPipe<P, C>) -> bool {
+    s.state.is_armed()
+}
+
+pub fn BatchTimedPipe.close<P: ?Discard, C>(mut s: BatchTimedPipe<P, C>) needs { Scheduler } {
+    s.state.close()
+}
+
+/// Generic ChangePipe accumulating changes until at least threshold changes are buffered.
+pub struct BatchCountPipe<P, C> {
+    priv upstream: P
+    priv state: BatchCount<C>
+}
+
+pub fn batch_count<P: ChangePipe<C> + ?Discard, C>(move upstream: P, threshold: u64) -> BatchCountPipe<P, C> {
+    BatchCountPipe { upstream: move upstream, state: BatchCount.new<C>(threshold) }
+}
+
+pub fn BatchCountPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: BatchCountPipe<P, C>) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn BatchCountPipe.poll<P: ChangePipe<C> + ?Discard, C: std.Storable>(mut s: BatchCountPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<C>> = []
+    for batch in move batches {
+        if s.state.apply(move batch) is .Some(b) {
+            out.push(move b)
+        }
+    }
+    out
+}
+
+impl<P: ChangePipe<C> + ?Discard, C: std.Storable> ChangePipe<C> for BatchCountPipe<P, C> {
+    fn has_pending(s: BatchCountPipe<P, C>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: BatchCountPipe<P, C>) -> Vec<ChangeSet<C>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+/// Generic ChangePipe pausing and buffering while pause_pipe emits true,
+/// flushing when false or when optional timeout_ns elapses.
+pub struct BatchIfPipe<P, V, C> {
+    priv upstream: P
+    priv pause_pipe: V
+    priv state: BatchIf<C>
+}
+
+pub fn batch_if<P: ChangePipe<C> + ?Discard, V: ValuePipe<bool> + ?Discard, C>(
+    move upstream: P,
+    move pause_pipe: V,
+    initial_paused: bool,
+) -> BatchIfPipe<P, V, C> {
+    BatchIfPipe {
+        upstream: move upstream,
+        pause_pipe: move pause_pipe,
+        state: BatchIf.new<C>(initial_paused),
+    }
+}
+
+pub fn buffer_if<P: ChangePipe<C> + ?Discard, V: ValuePipe<bool> + ?Discard, C>(
+    move upstream: P,
+    move pause_pipe: V,
+    initial_paused: bool,
+) -> BatchIfPipe<P, V, C> {
+    batch_if(move upstream, move pause_pipe, initial_paused)
+}
+
+pub fn batch_if_with_timeout<P: ChangePipe<C> + ?Discard, V: ValuePipe<bool> + ?Discard, C>(
+    move upstream: P,
+    move pause_pipe: V,
+    initial_paused: bool,
+    timeout_ns: u64,
+) -> BatchIfPipe<P, V, C> {
+    BatchIfPipe {
+        upstream: move upstream,
+        pause_pipe: move pause_pipe,
+        state: BatchIf.with_timeout<C>(initial_paused, timeout_ns),
+    }
+}
+
+pub fn buffer_if_with_timeout<P: ChangePipe<C> + ?Discard, V: ValuePipe<bool> + ?Discard, C>(
+    move upstream: P,
+    move pause_pipe: V,
+    initial_paused: bool,
+    timeout_ns: u64,
+) -> BatchIfPipe<P, V, C> {
+    batch_if_with_timeout(move upstream, move pause_pipe, initial_paused, timeout_ns)
+}
+
+pub fn BatchIfPipe.poll<P: ChangePipe<C> + ?Discard, V: ValuePipe<bool> + ?Discard, C: std.Storable>(
+    mut s: BatchIfPipe<P, V, C>,
+) -> Vec<ChangeSet<C>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<C>> = []
+    if ValuePipe.has_pending(s.pause_pipe) {
+        let flags: Vec<bool> = try { ValuePipe.poll_values(mut s.pause_pipe)? } catch { _ => fail .Disposed }
+        for flag in move flags {
+            if s.state.set_paused(flag) is .Some(flushed) {
+                out.push(move flushed)
+            }
+        }
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move batches {
+            if s.state.ingest(move batch) is .Some(b) {
+                out.push(move b)
+            }
+        }
+    }
+    out
+}
+
+pub fn BatchIfPipe.fire<P: ?Discard, V: ?Discard, C: std.Storable>(mut s: BatchIfPipe<P, V, C>, task_id: u64) -> Option<ChangeSet<C>> {
+    s.state.fire(task_id)
+}
+
+pub fn BatchIfPipe.is_paused<P: ?Discard, V: ?Discard, C>(s: BatchIfPipe<P, V, C>) -> bool {
+    s.state.is_paused()
+}
+
+pub fn BatchIfPipe.is_armed<P: ?Discard, V: ?Discard, C>(s: BatchIfPipe<P, V, C>) -> bool {
+    s.state.is_armed()
+}
+
+pub fn BatchIfPipe.close_into<P: ?Discard, V: ?Discard, C>(move s: BatchIfPipe<P, V, C>) -> (P, V) needs { Scheduler } {
+    let BatchIfPipe { upstream, pause_pipe, state } = s
+    state.close()
+    (move upstream, move pause_pipe)
+}
+
+pub fn BatchIfPipe.close<P: ?Discard, V: ?Discard, C>(mut s: BatchIfPipe<P, V, C>) needs { Scheduler } {
+    s.state.close()
+}
