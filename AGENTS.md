@@ -48,3 +48,17 @@ BReactive is a full port of `dXn.Reactive` (`v1.1.1-1-gfa6b6f7`) to Blood `0.0.1
 - Zero `unsafe`, zero `thread_local!`, zero `rxrust`/`dyn Any` `of_type`, zero unused legacy stubs, zero `TODO`/`FIXME`/`stub`.
 - `blood check`, `blood lint --json` (0 findings), dev + release `blood test --all-reaching` (0 failed, 0 skipped, 0 refused), `blood bench`, and Astro `docs/` build + link check must all pass.
 - Never weaken assertions, widen tolerances, or skip failing tests.
+
+## Releases (BloodyRelease)
+
+`BloodyRelease` is in effect for releases, configured by `bloody-release.toml` (single package `breactive` with `vX.Y.Z` tags; existing `.github/workflows/release.yml` publishes GitHub Releases, so `git_release_enable = false`).
+
+- **Use Conventional Commits** (`feat:`, `fix:`, `perf:`, `feat!:`). **Do not manually bump `package.blood` versions, edit `CHANGELOG.md` release headers, or push `v*.*.*` tags by hand** — let `bloody-release` drive them.
+- **Install CLI:** download `bloody-release-{linux-x86_64,macos-arm64,windows-x86_64.exe}` from https://github.com/six-tech/BloodyRelease/releases/latest (or build from `../BloodyRelease` via `blood build --opt 3 pkg/bloody_cli -o target/bloody-release`).
+- **Standard commands (run from repo root):**
+  - Preview next bump & tags: `bloody-release update --manifest-path package.blood --dry-run -o json`
+  - Apply version bump & `CHANGELOG.md`: `bloody-release update --manifest-path package.blood`
+  - Open/update Release PR: `bloody-release release-pr --manifest-path package.blood --git-token "$GIT_TOKEN"`
+  - Preview/create release tag (`verify_check`, `verify_lint`, `verify_test` enabled): `bloody-release release --manifest-path package.blood --dry-run` (drop `--dry-run` and pass `--git-token "$GIT_TOKEN"` to tag & push)
+  - Explicit version override: `bloody-release set-version <version> --manifest-path package.blood`
+  - Note: a tag pushed with default `GITHUB_TOKEN` will not trigger downstream `.github/workflows/release.yml`; use a PAT or GitHub App token when automating CI tag pushes.

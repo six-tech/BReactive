@@ -1,0 +1,18 @@
+# BloodyRelease configuration for BReactive.
+# Uses single vX.Y.Z tags; existing `.github/workflows/release.yml` publishes GitHub Releases.
+
+[workspace]
+allow_dirty = false
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+git_tag_name = "v{{ version }}"
+git_tag_enable = true
+git_release_enable = false
+pr_name = "chore: release v{{ version }}"
+pr_labels = ["release"]
+verify_check = true
+verify_lint = true
+verify_test = true
+
+[[package]]
+name = "breactive"
