@@ -80,6 +80,23 @@ pub fn price_example() -> u64 fails { breactive.ReactiveError } {
 | **Operator Suites** | `tests/ops_filter_transform_tests.blood`, `tests/ops_sort_page_stream_tests.blood`, `tests/ops_group_join_tree_tests.blood`, `tests/ops_agg_lifecycle_tests.blood` |
 | **Perf, Integration & Docs** | `tests/perf_budget_tests.blood`, `tests/public_api_tests.blood`, `tests/consumer_scenarios_tests.blood`, `tests/doc_examples_tests.blood`, `benches/reactive_benches.blood` |
 
+## Benchmarks
+
+Measured with `blood bench -k bench_ --samples 5 benches/reactive_benches.blood` (`-O3`, Blood `0.0.19 (#bf981923)`, Windows, AMD Ryzen 7 5800X 8-Core, commit `0a5c532`):
+
+| Benchmark | Workload | Median (ns/iter) | p95 (ns/iter) | Peak RSS |
+|---|---|---:|---:|---:|
+| `bench_inner_join_update` | 128-key `CacheJoin` (`.Inner`) single left update via `apply_left_into` | `110.7` | `119.8` | `4.3 MiB` |
+| `bench_delivery_single_sub` | `DeliveryQueue<u64>` single-subscriber `push` + `pop` direct-move path | `131.4` | `164.6` | `4.1 MiB` |
+| `bench_live_group_update` | 128-key `CacheGroup` (8 groups) single-item migration via `apply_into` | `194.8` | `355.6` | `36.5 MiB` |
+| `bench_delivery_fanout_4` | `DeliveryQueue<u64>` 4-subscriber fan-out `push` + 4× `pop` | `291.9` | `544.5` | `4.1 MiB` |
+| `bench_computed_diamond_epoch` | `Computed2` diamond unchanged-epoch `get()` fast path | `327.3` | `337.9` | `4.2 MiB` |
+| `bench_list_edit_diff` | 256-item `diff_list_by_with` (8 changed items, reused `ListDiffWorkspace`) | `385.2` | `418.5` | `4.1 MiB` |
+| `bench_signal_write_read` | `Signal<u64>.set()` + `ReadSignal<u64>.get()` | `482.8` | `486.7` | `4.2 MiB` |
+| `bench_cache_filter_sort_page_pipe` | 128-key `CacheFilter` → `CacheKeyedSort` → `CachePage(0, 16)` single update | `1535.8` | `1605.2` | `4.4 MiB` |
+| `bench_key_order_lookup_remove` | 512-key `KeyOrder<u64>` `index_of` + `remove` + `insert` round-trip | `3471.2` | `3664.4` | `4.1 MiB` |
+| `bench_tree_reparent` | 64-node `CacheTree` single-node reparent via `apply_roots` | `6602.1` | `6796.3` | `4.4 MiB` |
+
 ## Verification & Benchmark Commands
 
 ```sh
