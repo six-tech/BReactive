@@ -1,0 +1,363 @@
+// Probe: Channel-per-sub + single inbox Channel DeliveryQueue (zero block_expand, zero view_escapes, Trap 1 & Trap 3)
+namespace breactive
+
+/// Monotonic identifier for a DeliveryQueue subscriber.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SubscriberId {
+    pub raw: u64
+}
+
+priv linear struct DeliveryEntry<T> {
+    id: u64
+    sink: std.sync.Sink<T>
+    pending: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+priv fn release_entry<T: std.Portable>(move e: DeliveryEntry<T>) {
+    let DeliveryEntry { id: _id, sink, pending } = e
+    std.sync.Sink.release(move sink)
+    Shared.release(move pending)
+}
+
+priv linear struct DeliveryState<T> {
+    inbox: std.sync.Channel<T>
+    entries: Vec<DeliveryEntry<T>>
+    total_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
+    next_id: u64
+}
+
+priv fn release_delivery_state<T: std.Portable>(move st: DeliveryState<T>) {
+    let DeliveryState { inbox, entries, total_pending, next_id: _n } = st
+    std.sync.Channel.release(move inbox)
+    Shared.release(move total_pending)
+    Vec.drain_with(move entries) { move entry =>
+        release_entry(move entry)
+    }
+}
+
+/// Per-subscriber FIFO mailbox receiving items from a DeliveryQueue.
+pub linear struct DeliveryMailbox<T> {
+    priv id: SubscriberId
+    priv channel: std.sync.Channel<T>
+    priv state: Shared<Mutex<DeliveryState<T>>>
+    priv active_subs: Shared<std.sync.CachePadded<Atomic<u64>>>
+    priv total_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
+    priv sub_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+/// FIFO broadcast queue with a single-subscriber zero-clone direct-move fast path (Trap 1)
+/// and O(1) atomic pending/subscriber checks (Trap 3).
+/// No callbacks are ever invoked while holding the internal Mutex.
+pub linear struct DeliveryQueue<T> {
+    priv sink: std.sync.Sink<T>
+    priv state: Shared<Mutex<DeliveryState<T>>>
+    priv active_subs: Shared<std.sync.CachePadded<Atomic<u64>>>
+    priv total_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+pub fn DeliveryQueue.new<T: std.Portable>() -> DeliveryQueue<T> {
+    let inbox: std.sync.Channel<T> = std.sync.Channel.unbounded<T>()
+    let sink: std.sync.Sink<T> = inbox.sink()
+    let total_pending: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let state_pending: Shared<std.sync.CachePadded<Atomic<u64>>> = total_pending.share()
+    let init: DeliveryState<T> = DeliveryState {
+        inbox: move inbox,
+        entries: Vec.new_linear<DeliveryEntry<T>>(),
+        total_pending: move state_pending,
+        next_id: 1,
+    }
+    DeliveryQueue {
+        sink: move sink,
+        state: Shared.new_mutex(move init),
+        active_subs: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+        total_pending: move total_pending,
+    }
+}
+
+pub fn DeliveryQueue.share<T: std.Portable>(q: DeliveryQueue<T>) -> DeliveryQueue<T> {
+    DeliveryQueue {
+        sink: std.sync.Sink.share(q.sink),
+        state: q.state.share(),
+        active_subs: q.active_subs.share(),
+        total_pending: q.total_pending.share(),
+    }
+}
+
+pub fn DeliveryQueue.close<T: std.Portable>(move q: DeliveryQueue<T>) {
+    let DeliveryQueue { sink, state, active_subs, total_pending } = q
+    std.sync.Sink.release(move sink)
+    Shared.release_mutex_with(move state) { move st =>
+        release_delivery_state(move st)
+    }
+    Shared.release(move active_subs)
+    Shared.release(move total_pending)
+}
+
+/// O(1) lock-free check whether any subscriber is currently active.
+pub fn DeliveryQueue.has_subscribers<T: std.Portable>(q: DeliveryQueue<T>) -> bool {
+    q.active_subs.with { p => p.value.load(.Acquire) > 0 }
+}
+
+/// O(1) lock-free active subscriber count.
+pub fn DeliveryQueue.subscriber_count<T: std.Portable>(q: DeliveryQueue<T>) -> u64 {
+    q.active_subs.with { p => p.value.load(.Acquire) }
+}
+
+/// O(1) lock-free check whether any item is queued across any subscriber (Trap 3).
+pub fn DeliveryQueue.has_pending<T: std.Portable>(q: DeliveryQueue<T>) -> bool {
+    q.total_pending.with { p => p.value.load(.Acquire) > 0 }
+}
+
+/// O(1) lock-free total queued item count across all subscribers.
+pub fn DeliveryQueue.pending_count<T: std.Portable>(q: DeliveryQueue<T>) -> u64 {
+    q.total_pending.with { p => p.value.load(.Acquire) }
+}
+
+/// Registers a new FIFO subscriber and returns its linear DeliveryMailbox.
+pub fn DeliveryQueue.subscribe<T: std.Portable>(q: DeliveryQueue<T>) -> DeliveryMailbox<T> {
+    let ch: std.sync.Channel<T> = std.sync.Channel.unbounded<T>()
+    let entry_sink: std.sync.Sink<T> = ch.sink()
+    let sub_pending: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let entry_pending: Shared<std.sync.CachePadded<Atomic<u64>>> = sub_pending.share()
+    let id: u64 = Shared.with_mutex(q.state) { mut st =>
+        let sid: u64 = st.next_id
+        st.next_id += 1
+        sid
+    }
+    let reg_ch: std.sync.Channel<DeliveryEntry<T>> = std.sync.Channel.new<DeliveryEntry<T>>(1)
+    let reg_entry: DeliveryEntry<T> = DeliveryEntry {
+        id,
+        sink: move entry_sink,
+        pending: move entry_pending,
+    }
+    let send_res: std.Result<(), std.sync.SendError<DeliveryEntry<T>>> = reg_ch.try_send(move reg_entry)
+    match move send_res {
+        .Ok(_) => {}
+        .Err(.Full { item }) => release_entry(move item)
+        .Err(.Closed { item }) => release_entry(move item)
+    }
+    let _ok: bool = Shared.with_mutex(q.state) { mut st =>
+        if reg_ch.try_recv() is .Ok(entry) {
+            st.entries.push_linear(move entry)
+            true
+        } else {
+            false
+        }
+    }
+    std.sync.Channel.close_drain(move reg_ch) { move e => release_entry(move e) }
+    let _prev: u64 = q.active_subs.with { p => p.value.fetch_add(1, .AcqRel) }
+    DeliveryMailbox {
+        id: SubscriberId { raw: id },
+        channel: move ch,
+        state: q.state.share(),
+        active_subs: q.active_subs.share(),
+        total_pending: q.total_pending.share(),
+        sub_pending: move sub_pending,
+    }
+}
+
+/// Pushes an item to all active subscribers in strict global FIFO commit order.
+/// Trap 1 fast path: when exactly 1 subscriber is active, moves item directly without cloning.
+/// When N > 1 subscribers are active, clones for subscribers 0..N-1 and moves into subscriber N-1.
+pub fn DeliveryQueue.push<T: std.Clone + std.Portable>(q: DeliveryQueue<T>, move item: T) {
+    if q.active_subs.with({ p => p.value.load(.Acquire) }) == 0 {
+        return
+    }
+    let _sent: std.Result<(), std.sync.SendError<T>> = q.sink.try_send(move item)
+    let _added: u64 = Shared.with_mutex(q.state) { mut st =>
+        let total: u64 = 0
+        let n: u64 = st.entries.len_linear()
+        loop {
+            match st.inbox.try_recv() {
+                .Ok(val) => {
+                    if n == 1 {
+                        if st.entries[0].sink.try_send(move val) is .Ok(_) {
+                            let _pt: u64 = st.total_pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                            let _ps: u64 = st.entries[0].pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                            total += 1
+                        }
+                    } else if n > 1 {
+                        let last: u64 = n - 1
+                        for i in 0..last {
+                            let copy_val: T = val.clone()
+                            if st.entries[i].sink.try_send(move copy_val) is .Ok(_) {
+                                let _pt: u64 = st.total_pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                                let _ps: u64 = st.entries[i].pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                                total += 1
+                            }
+                        }
+                        if st.entries[last].sink.try_send(move val) is .Ok(_) {
+                            let _pt: u64 = st.total_pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                            let _pl: u64 = st.entries[last].pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                            total += 1
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        total
+    }
+
+}
+
+/// Single-subscriber push for non-Clone values: moves item directly without any Clone bound.
+/// Returns false if no subscriber is active, or fails Contended if more than 1 subscriber is active.
+pub fn DeliveryQueue.push_single<T: std.Portable>(q: DeliveryQueue<T>, move item: T) -> bool fails { CollectionError } {
+    if q.active_subs.with({ p => p.value.load(.Acquire) }) == 0 {
+        return false
+    }
+    let _sent: std.Result<(), std.sync.SendError<T>> = q.sink.try_send(move item)
+    let status: u8 = Shared.with_mutex(q.state) { mut st =>
+        let n: u64 = st.entries.len_linear()
+        if n > 1 {
+            let _drop: std.Result<T, std.sync.TryRecvError> = st.inbox.try_recv()
+            return 2u8
+        }
+        if n == 0 {
+            let _drop: std.Result<T, std.sync.TryRecvError> = st.inbox.try_recv()
+            return 0u8
+        }
+        let delivered: u64 = 0
+        loop {
+            match st.inbox.try_recv() {
+                .Ok(val) => {
+                    if st.entries[0].sink.try_send(move val) is .Ok(_) {
+                        let _pt: u64 = st.total_pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                        let _ps: u64 = st.entries[0].pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                        delivered += 1
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        if delivered > 0 { 1u8 } else { 0u8 }
+    }
+    if status == 2 {
+        fail .Contended
+    }
+    if status == 1 {
+        return true
+    }
+    false
+}
+
+/// Returns the subscriber ID of this mailbox.
+pub fn DeliveryMailbox.id<T: std.Portable>(m: DeliveryMailbox<T>) -> SubscriberId {
+    m.id
+}
+
+/// O(1) lock-free check whether this subscriber has queued items (Trap 3).
+pub fn DeliveryMailbox.has_pending<T: std.Portable>(m: DeliveryMailbox<T>) -> bool {
+    m.sub_pending.with { p => p.value.load(.Acquire) > 0 }
+}
+
+/// O(1) lock-free queued item count for this subscriber.
+pub fn DeliveryMailbox.pending_count<T: std.Portable>(m: DeliveryMailbox<T>) -> u64 {
+    m.sub_pending.with { p => p.value.load(.Acquire) }
+}
+
+/// Pops the oldest queued item for this subscriber in FIFO order, returning None if empty or unsubscribed.
+/// Checks atomic pending_count before touching the channel (Trap 3). Lock-free relative to producers.
+pub fn DeliveryMailbox.pop<T: std.Portable>(m: DeliveryMailbox<T>) -> Option<T> {
+    if m.sub_pending.with({ p => p.value.load(.Acquire) }) == 0 {
+        return .None
+    }
+    match m.channel.try_recv() {
+        .Ok(val) => {
+            let _ps: u64 = m.sub_pending.with { p => p.value.fetch_sub(1, .AcqRel) }
+            let _pt: u64 = m.total_pending.with { p => p.value.fetch_sub(1, .AcqRel) }
+            .Some(move val)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Drains all currently queued items for this subscriber into out in FIFO order.
+/// Checks atomic pending_count before touching the channel (Trap 3). Lock-free relative to producers.
+pub fn DeliveryMailbox.drain_into<T: std.Portable>(m: DeliveryMailbox<T>, mut out: Vec<T>) -> u64 {
+    if m.sub_pending.with({ p => p.value.load(.Acquire) }) == 0 {
+        return 0
+    }
+    let count: u64 = m.channel.drain(mut out)
+    if count > 0 {
+        let _ps: u64 = m.sub_pending.with { p => p.value.fetch_sub(count, .AcqRel) }
+        let _pt: u64 = m.total_pending.with { p => p.value.fetch_sub(count, .AcqRel) }
+    }
+    count
+}
+
+/// Drains queued items one by one, invoking handler strictly OUTSIDE the internal Mutex.
+/// Safe for re-entrant push() and unsubscribe() inside handler.
+pub fn DeliveryMailbox.drain_with<T: std.Portable>(m: DeliveryMailbox<T>, handler: (T) -> ()) -> u64 {
+    loop (count: u64 = 0) {
+        if m.pop() is .Some(val) {
+            handler(val)
+            continue(count + 1)
+        }
+        break count
+    }
+}
+
+/// Unsubscribes immediately, dropping any undelivered items for this subscriber. Idempotent.
+pub fn DeliveryMailbox.unsubscribe<T: std.Portable>(m: DeliveryMailbox<T>) -> bool {
+    let sid: u64 = m.id.raw
+    std.sync.Channel.close(m.channel)
+    let drop_ch: std.sync.Channel<DeliveryEntry<T>> = std.sync.Channel.new<DeliveryEntry<T>>(1)
+    let drop_sink: std.sync.Sink<DeliveryEntry<T>> = drop_ch.sink()
+    let removed: bool = Shared.with_mutex(m.state) { mut st =>
+        let n: u64 = st.entries.len_linear()
+        let found: bool = false
+        for i in 0..n {
+            if st.entries[i].id == sid {
+                let last_idx: u64 = n - 1
+                let popped: DeliveryEntry<T> = st.entries.pop_linear() catch {
+                    NotFound { .. } => break
+                }
+                let victim: DeliveryEntry<T> = if i == last_idx {
+                    move popped
+                } else {
+                    std.mem.replace(mut st.entries[i], move popped)
+                }
+                match drop_sink.try_send(move victim) {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) => release_entry(move item)
+                    .Err(.Closed { item }) => release_entry(move item)
+                }
+                found = true
+                break
+            }
+        }
+        found
+    }
+    std.sync.Sink.release(move drop_sink)
+    std.sync.Channel.close_drain(move drop_ch) { move e => release_entry(move e) }
+    if removed {
+        let drained: u64 = 0
+        loop {
+            match m.channel.try_recv() {
+                .Ok(_) => drained += 1
+                .Err(_) => break
+            }
+        }
+        if drained > 0 {
+            let _pt: u64 = m.total_pending.with { p => p.value.fetch_sub(drained, .AcqRel) }
+        }
+        m.sub_pending.with { p => p.value.store(0, .Release) }
+        let _as: u64 = m.active_subs.with { p => p.value.fetch_sub(1, .AcqRel) }
+    }
+    removed
+}
+
+/// Unsubscribes if still active and releases all shared handles owned by this mailbox.
+pub fn DeliveryMailbox.close<T: std.Portable>(move m: DeliveryMailbox<T>) {
+    let _did: bool = m.unsubscribe()
+    let DeliveryMailbox { id: _id, channel, state, active_subs, total_pending, sub_pending } = m
+    std.sync.Channel.release(move channel)
+    Shared.release_mutex_with(move state) { move st =>
+        release_delivery_state(move st)
+    }
+    Shared.release(move active_subs)
+    Shared.release(move total_pending)
+    Shared.release(move sub_pending)
+}

@@ -1,0 +1,10 @@
+.blood/
+todo/
+artifacts-temp/
+*.exe
+*.obj
+*.pdb
+target/
+docs/node_modules/
+docs/dist/
+docs/.astro/

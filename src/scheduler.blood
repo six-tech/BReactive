@@ -1,0 +1,415 @@
+namespace breactive
+
+/// Handle identifying a scheduled task on a Scheduler.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ScheduledHandle {
+    pub id: u64
+}
+
+pub fn ScheduledHandle.none() -> ScheduledHandle {
+    ScheduledHandle { id: 0 }
+}
+
+pub fn ScheduledHandle.is_none(h: ScheduledHandle) -> bool {
+    h.id == 0
+}
+
+pub fn ScheduledHandle.is_valid(h: ScheduledHandle) -> bool {
+    h.id != 0
+}
+
+/// Pluggable monotonic clock and task scheduler service.
+pub shareable service Scheduler {
+    fn now_ns() -> u64
+    fn schedule_after(delay_ns: u64, task_id: u64) -> ScheduledHandle
+    fn cancel(handle: ScheduledHandle) -> bool
+}
+
+@derive(Copy, Eq)
+priv struct TimerEntry {
+    deadline_ns: u64
+    seq: u64
+    handle_id: u64
+    task_id: u64
+}
+
+priv fn entry_before(a: TimerEntry, b: TimerEntry) -> bool {
+    if a.deadline_ns != b.deadline_ns {
+        a.deadline_ns < b.deadline_ns
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv struct TimerHeap {
+    entries: Vec<TimerEntry>
+    next_seq: u64
+    next_handle: u64
+}
+
+priv fn TimerHeap.new() -> TimerHeap {
+    TimerHeap {
+        entries: [],
+        next_seq: 0,
+        next_handle: 1,
+    }
+}
+
+priv fn heap_sift_up(mut entries: Vec<TimerEntry>, start_idx: u64) {
+    loop (idx: u64 = start_idx) {
+        if idx == 0 {
+            break
+        }
+        let parent: u64 = (idx - 1) / 2
+        if entry_before(entries[idx], entries[parent]) {
+            let tmp: TimerEntry = entries[idx]
+            entries[idx] = entries[parent]
+            entries[parent] = tmp
+            continue(parent)
+        }
+        break
+    }
+}
+
+priv fn heap_sift_down(mut entries: Vec<TimerEntry>, start_idx: u64) {
+    let n: u64 = entries.len()
+    loop (idx: u64 = start_idx) {
+        let left: u64 = idx * 2 + 1
+        if left >= n {
+            break
+        }
+        let right: u64 = left + 1
+        let smallest: u64 = if right < n && entry_before(entries[right], entries[left]) {
+            right
+        } else {
+            left
+        }
+        if entry_before(entries[smallest], entries[idx]) {
+            let tmp: TimerEntry = entries[idx]
+            entries[idx] = entries[smallest]
+            entries[smallest] = tmp
+            continue(smallest)
+        }
+        break
+    }
+}
+
+priv fn TimerHeap.push(mut h: TimerHeap, deadline_ns: u64, task_id: u64) -> ScheduledHandle {
+    let handle_id: u64 = h.next_handle
+    h.next_handle += 1
+    let seq: u64 = h.next_seq
+    h.next_seq += 1
+    let entry: TimerEntry = TimerEntry { deadline_ns, seq, handle_id, task_id }
+    let idx: u64 = h.entries.len()
+    h.entries.push(move entry)
+    heap_sift_up(mut h.entries, idx)
+    ScheduledHandle { id: handle_id }
+}
+
+priv fn TimerHeap.peek_deadline(h: TimerHeap) -> Option<u64> {
+    if h.entries.is_empty() {
+        .None
+    } else {
+        .Some(h.entries[0].deadline_ns)
+    }
+}
+
+priv fn TimerHeap.pop_due(mut h: TimerHeap, now_ns: u64) -> Option<TimerEntry> {
+    if h.entries.is_empty() {
+        return .None
+    }
+    if h.entries[0].deadline_ns > now_ns {
+        return .None
+    }
+    let last_idx: u64 = h.entries.len() - 1
+    let top: TimerEntry = h.entries[0]
+    if last_idx == 0 {
+        h.entries.clear()
+        return .Some(top)
+    }
+    h.entries[0] = h.entries[last_idx]
+    h.entries.truncate(last_idx)
+    heap_sift_down(mut h.entries, 0)
+    .Some(top)
+}
+
+priv fn TimerHeap.cancel(mut h: TimerHeap, handle: ScheduledHandle) -> bool {
+    if handle.id == 0 {
+        return false
+    }
+    let n: u64 = h.entries.len()
+    for i in 0..n {
+        if h.entries[i].handle_id == handle.id {
+            let last_idx: u64 = n - 1
+            if i == last_idx {
+                h.entries.truncate(last_idx)
+                return true
+            }
+            let moved: TimerEntry = h.entries[last_idx]
+            h.entries[i] = moved
+            h.entries.truncate(last_idx)
+            if i > 0 && entry_before(h.entries[i], h.entries[(i - 1) / 2]) {
+                heap_sift_up(mut h.entries, i)
+            } else {
+                heap_sift_down(mut h.entries, i)
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn TimerHeap.len(h: TimerHeap) -> u64 {
+    h.entries.len()
+}
+
+pub struct ManualClockState {
+    now_ns: u64
+    heap: TimerHeap
+}
+
+/// Pure deterministic virtual-clock state backing ManualScheduler.
+pub linear struct ManualClock {
+    priv state: Shared<Mutex<ManualClockState>>
+}
+
+pub fn ManualClock.new() -> ManualClock {
+    ManualClock {
+        state: Shared.new_mutex(ManualClockState {
+            now_ns: 0,
+            heap: TimerHeap.new(),
+        })
+    }
+}
+
+pub fn ManualClock.share_state(c: ManualClock) -> Shared<Mutex<ManualClockState>> {
+    c.state.share()
+}
+
+pub fn ManualClock.share(c: ManualClock) -> ManualClock {
+    ManualClock { state: c.state.share() }
+}
+
+pub fn ManualClock.close(move c: ManualClock) {
+    let ManualClock { state } = c
+    Shared.release_mutex(move state)
+}
+
+pub fn ManualClock.now_ns(c: ManualClock) -> u64 {
+    Shared.with_mutex(c.state) { mut s => s.now_ns }
+}
+
+pub fn ManualClock.pending_count(c: ManualClock) -> u64 {
+    Shared.with_mutex(c.state) { mut s => s.heap.len() }
+}
+
+pub fn ManualClock.next_deadline_ns(c: ManualClock) -> Option<u64> {
+    Shared.with_mutex(c.state) { mut s => s.heap.peek_deadline() }
+}
+
+pub fn ManualClock.schedule_after(c: ManualClock, delay_ns: u64, task_id: u64) -> ScheduledHandle {
+    Shared.with_mutex(c.state) { mut s =>
+        let due: u64 = std.u64.saturating_add(s.now_ns, delay_ns)
+        s.heap.push(due, task_id)
+    }
+}
+
+pub fn ManualClock.cancel(c: ManualClock, handle: ScheduledHandle) -> bool {
+    Shared.with_mutex(c.state) { mut s =>
+        s.heap.cancel(handle)
+    }
+}
+
+/// Advances virtual time by delta_ns and returns all due task IDs in (deadline, seq) order.
+pub fn ManualClock.advance_ns(c: ManualClock, delta_ns: u64) -> Vec<u64> {
+    let due_ids: Vec<u64> = []
+    Shared.with_mutex(c.state) { mut s =>
+        let target: u64 = std.u64.saturating_add(s.now_ns, delta_ns)
+        loop {
+            match s.heap.pop_due(target) {
+                .Some(entry) => {
+                    if entry.deadline_ns > s.now_ns {
+                        s.now_ns = entry.deadline_ns
+                    }
+                    due_ids.push(entry.task_id)
+                }
+                .None => {
+                    s.now_ns = target
+                    break
+                }
+            }
+        }
+    }
+    due_ids
+}
+
+/// Returns all task IDs already due at the current virtual time without advancing the clock.
+pub fn ManualClock.run_due(c: ManualClock) -> Vec<u64> {
+    c.advance_ns(0)
+}
+
+/// Deterministic virtual-clock Scheduler layer backed by a caller-owned ManualClock.
+pub layer ManualScheduler(move state: Shared<Mutex<ManualClockState>>): Scheduler {
+    let inner: Shared<Mutex<ManualClockState>> = move state
+    fn now_ns() -> u64 { Shared.with_mutex(inner) { mut s => s.now_ns } }
+    fn schedule_after(delay_ns: u64, task_id: u64) -> ScheduledHandle {
+        Shared.with_mutex(inner) { mut s =>
+            let due: u64 = std.u64.saturating_add(s.now_ns, delay_ns)
+            s.heap.push(due, task_id)
+        }
+    }
+    fn cancel(handle: ScheduledHandle) -> bool {
+        Shared.with_mutex(inner) { mut s => s.heap.cancel(handle) }
+    }
+}
+
+/// Clock-backed state used by TasksScheduler.
+pub linear struct TasksClock {
+    priv heap: Shared<Mutex<TimerHeap>>
+}
+
+pub fn TasksClock.new() -> TasksClock {
+    TasksClock { heap: Shared.new_mutex(TimerHeap.new()) }
+}
+
+pub fn TasksClock.share(c: TasksClock) -> TasksClock {
+    TasksClock { heap: c.heap.share() }
+}
+
+pub fn TasksClock.close(move c: TasksClock) {
+    let TasksClock { heap } = c
+    Shared.release_mutex(move heap)
+}
+
+pub fn TasksClock.pending_count(c: TasksClock) -> u64 {
+    Shared.with_mutex(c.heap) { mut h => h.len() }
+}
+
+pub fn TasksClock.drain_due(c: TasksClock) -> Vec<u64> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let due_ids: Vec<u64> = []
+    Shared.with_mutex(c.heap) { mut h =>
+        loop {
+            match h.pop_due(now) {
+                .Some(entry) => due_ids.push(entry.task_id)
+                .None => break
+            }
+        }
+    }
+    due_ids
+}
+
+/// Live Scheduler layer backed by std.sys.Clock and an internal timer heap.
+pub layer TasksScheduler: Scheduler needs { std.sys.Clock } {
+    let heap: Shared<Mutex<TimerHeap>> = Shared.new_mutex<TimerHeap>(TimerHeap.new())
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn schedule_after(delay_ns: u64, task_id: u64) -> ScheduledHandle {
+        let now: u64 = std.sys.Clock.now()
+        let due: u64 = std.u64.saturating_add(now, delay_ns)
+        Shared.with_mutex(heap) { mut h =>
+            h.push(due, task_id)
+        }
+    }
+    fn cancel(handle: ScheduledHandle) -> bool {
+        Shared.with_mutex(heap) { mut h =>
+            h.cancel(handle)
+        }
+    }
+}
+
+/// Closed lifecycle phase for OperatorTimer (no coupled booleans).
+@derive(Copy, Eq, Show)
+pub enum TimerPhase {
+    Idle
+    Armed
+    Closed
+}
+
+/// Generation-guarded pending timer state for timed reactive operators.
+@derive(Copy, Eq, Show)
+pub struct OperatorTimer {
+    priv generation: u64
+    priv phase: TimerPhase
+    priv pending: ScheduledHandle
+}
+
+pub fn OperatorTimer.new() -> OperatorTimer {
+    OperatorTimer {
+        generation: 0,
+        phase: .Idle,
+        pending: ScheduledHandle.none(),
+    }
+}
+
+pub fn OperatorTimer.is_armed(t: OperatorTimer) -> bool {
+    t.phase is .Armed
+}
+
+pub fn OperatorTimer.is_closed(t: OperatorTimer) -> bool {
+    t.phase is .Closed
+}
+
+pub fn OperatorTimer.pending_handle(t: OperatorTimer) -> ScheduledHandle {
+    t.pending
+}
+
+/// Arms the timer unless already Armed or Closed, returning the generation token to schedule.
+@overflow(wrap)
+pub fn OperatorTimer.arm(mut t: OperatorTimer) -> Option<u64> {
+    if !(t.phase is .Idle) {
+        return .None
+    }
+    t.phase = .Armed
+    t.generation = t.generation + 1
+    .Some(t.generation)
+}
+
+/// Stores the scheduled handle if generation is still current; otherwise returns it to cancel outside the lock.
+pub fn OperatorTimer.store(mut t: OperatorTimer, generation: u64, handle: ScheduledHandle) -> Option<ScheduledHandle> {
+    if (t.phase is .Armed) && t.generation == generation {
+        t.pending = handle
+        .None
+    } else {
+        .Some(handle)
+    }
+}
+
+/// Validates that generation is still current and transitions Armed -> Idle.
+pub fn OperatorTimer.fire(mut t: OperatorTimer, generation: u64) -> bool {
+    if !(t.phase is .Armed) || t.generation != generation {
+        return false
+    }
+    t.phase = .Idle
+    t.pending = ScheduledHandle.none()
+    true
+}
+
+/// Disarms the timer and returns any pending handle to cancel after unlocking.
+@overflow(wrap)
+pub fn OperatorTimer.disarm(mut t: OperatorTimer) -> Option<ScheduledHandle> {
+    t.generation = t.generation + 1
+    let prev: ScheduledHandle = t.pending
+    t.pending = ScheduledHandle.none()
+    if t.phase is .Armed {
+        t.phase = .Idle
+    }
+    if prev.is_valid() {
+        .Some(prev)
+    } else {
+        .None
+    }
+}
+
+/// Permanently closes the timer and returns any pending handle to cancel after unlocking.
+@overflow(wrap)
+pub fn OperatorTimer.close(mut t: OperatorTimer) -> Option<ScheduledHandle> {
+    t.phase = .Closed
+    t.generation = t.generation + 1
+    let prev: ScheduledHandle = t.pending
+    t.pending = ScheduledHandle.none()
+    if prev.is_valid() {
+        .Some(prev)
+    } else {
+        .None
+    }
+}

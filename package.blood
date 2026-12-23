@@ -1,0 +1,11 @@
+/// BReactive -- full port of dXn.Reactive (v1.1.1-1-gfa6b6f7) to the Blood programming language.
+Package {
+    name: "breactive"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock]
+    batches: [
+        Batch { name: "breactive", include: ["src/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*.blood"] }
+    ]
+}

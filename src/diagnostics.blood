@@ -1,0 +1,176 @@
+namespace breactive
+
+/// Change counts for one batch or accumulated across several batches.
+@derive(Copy, Eq, Show)
+pub struct ChangeStatistics {
+    pub index: i64
+    pub adds: u64
+    pub updates: u64
+    pub removes: u64
+    pub refreshes: u64
+    pub moves: u64
+    pub count: u64
+    pub last_updated_ns: u64
+}
+
+pub fn ChangeStatistics.new(
+    index: i64,
+    adds: u64,
+    updates: u64,
+    removes: u64,
+    refreshes: u64,
+    moves: u64,
+    count: u64,
+    last_updated_ns: u64,
+) -> ChangeStatistics {
+    ChangeStatistics {
+        index,
+        adds,
+        updates,
+        removes,
+        refreshes,
+        moves,
+        count,
+        last_updated_ns,
+    }
+}
+
+pub fn ChangeStatistics.empty() -> ChangeStatistics {
+    ChangeStatistics {
+        index: -1,
+        adds: 0,
+        updates: 0,
+        removes: 0,
+        refreshes: 0,
+        moves: 0,
+        count: 0,
+        last_updated_ns: 0,
+    }
+}
+
+/// Per-batch and cumulative statistics summary.
+@derive(Eq, Show)
+pub struct ChangeSummary {
+    pub index: i64
+    pub latest: ChangeStatistics
+    pub overall: ChangeStatistics
+}
+
+pub fn ChangeSummary.empty() -> ChangeSummary {
+    ChangeSummary {
+        index: -1,
+        latest: ChangeStatistics.empty(),
+        overall: ChangeStatistics.empty(),
+    }
+}
+
+pub fn ChangeSummary.combine(previous: ChangeSummary, latest_raw: ChangeStatistics, timestamp_ns: u64) -> ChangeSummary {
+    let next_index: i64 = previous.overall.index + 1
+    let latest: ChangeStatistics = ChangeStatistics {
+        index: next_index,
+        adds: latest_raw.adds,
+        updates: latest_raw.updates,
+        removes: latest_raw.removes,
+        refreshes: latest_raw.refreshes,
+        moves: latest_raw.moves,
+        count: latest_raw.count,
+        last_updated_ns: timestamp_ns,
+    }
+    let overall: ChangeStatistics = ChangeStatistics {
+        index: next_index,
+        adds: previous.overall.adds + latest_raw.adds,
+        updates: previous.overall.updates + latest_raw.updates,
+        removes: previous.overall.removes + latest_raw.removes,
+        refreshes: previous.overall.refreshes + latest_raw.refreshes,
+        moves: previous.overall.moves + latest_raw.moves,
+        count: previous.overall.count + latest_raw.count,
+        last_updated_ns: timestamp_ns,
+    }
+    ChangeSummary {
+        index: next_index,
+        latest,
+        overall,
+    }
+}
+
+/// Point-in-time snapshot of reactive diagnostics counters.
+@derive(Eq, Show)
+pub struct DiagnosticsSnapshot {
+    pub batches: u64
+    pub adds: u64
+    pub updates: u64
+    pub removes: u64
+    pub moves: u64
+    pub refreshes: u64
+    pub startup_buffered: i64
+    pub keyed_hits: u64
+    pub keyed_misses: u64
+}
+
+pub fn DiagnosticsSnapshot.empty() -> DiagnosticsSnapshot {
+    DiagnosticsSnapshot {
+        batches: 0,
+        adds: 0,
+        updates: 0,
+        removes: 0,
+        moves: 0,
+        refreshes: 0,
+        startup_buffered: 0,
+        keyed_hits: 0,
+        keyed_misses: 0,
+    }
+}
+
+/// Pluggable diagnostics service defaulting to zero-cost Diagnostics.Noop.
+pub shareable service Diagnostics default Diagnostics.Noop {
+    fn record_change_batch(adds: u64, updates: u64, removes: u64, moves: u64, refreshes: u64)
+    fn record_startup_buffered(delta: i64)
+    fn record_keyed_delivery(matched: bool)
+    fn snapshot() -> DiagnosticsSnapshot
+}
+
+/// Zero-cost no-op default implementation of Diagnostics.
+pub layer Diagnostics.Noop: Diagnostics {
+    fn record_change_batch(_adds: u64, _updates: u64, _removes: u64, _moves: u64, _refreshes: u64) {}
+    fn record_startup_buffered(_delta: i64) {}
+    fn record_keyed_delivery(_matched: bool) {}
+    fn snapshot() -> DiagnosticsSnapshot {
+        DiagnosticsSnapshot.empty()
+    }
+}
+
+/// Live in-memory diagnostics layer tracking change counts and delivery gauges.
+pub layer Diagnostics.Live: Diagnostics {
+    let state: Shared<Mutex<DiagnosticsSnapshot>> = Shared.new_mutex<DiagnosticsSnapshot>(DiagnosticsSnapshot.empty())
+    fn record_change_batch(adds: u64, updates: u64, removes: u64, moves: u64, refreshes: u64) {
+        Shared.with_mutex(state) { mut snap =>
+            snap.batches += 1
+            snap.adds += adds
+            snap.updates += updates
+            snap.removes += removes
+            snap.moves += moves
+            snap.refreshes += refreshes
+        }
+    }
+    fn record_startup_buffered(delta: i64) {
+        Shared.with_mutex(state) { mut snap =>
+            let next: i64 = snap.startup_buffered + delta
+            assert next >= 0
+            snap.startup_buffered = next
+        }
+    }
+    fn record_keyed_delivery(matched: bool) {
+        Shared.with_mutex(state) { mut snap =>
+            if matched {
+                snap.keyed_hits += 1
+            } else {
+                snap.keyed_misses += 1
+            }
+        }
+    }
+    fn snapshot() -> DiagnosticsSnapshot {
+        Shared.with_mutex(state) { mut snap =>
+            snap.clone()
+        }
+    }
+}

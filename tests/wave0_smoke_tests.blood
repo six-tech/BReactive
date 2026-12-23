@@ -1,0 +1,372 @@
+namespace breactive
+
+priv struct NonCopyItem {
+    values: Vec<u64>
+    tag: u64
+}
+
+priv fn non_copy_even_tag(item: NonCopyItem) -> bool {
+    item.tag % 2 == 0 && item.values.len() > 0
+}
+
+priv fn non_copy_sum(item: NonCopyItem) -> u64 {
+    let acc: u64 = 0
+    for v in item.values {
+        acc += v
+    }
+    acc
+}
+
+
+priv trait SmokePipe<C> {
+    fn has_pending(s: Self) -> bool
+    fn poll_items(mut s: Self) -> Vec<C>
+    fn is_idle(s: Self) -> bool {
+        !s.has_pending()
+    }
+}
+
+priv struct SmokeSource {
+    items: Vec<u64>
+}
+
+impl SmokePipe<u64> for SmokeSource {
+    fn has_pending(s: SmokeSource) -> bool {
+        !s.items.is_empty()
+    }
+    fn poll_items(mut s: SmokeSource) -> Vec<u64> {
+        std.mem.take(mut s.items)
+    }
+}
+
+@derive(Copy)
+priv struct SmokeFilter<P: SmokePipe<u64>, F: Predicate<u64>> {
+    upstream: P
+    pred: F
+}
+
+impl<P: SmokePipe<u64>, F: Predicate<u64>> SmokePipe<u64> for SmokeFilter<P, F> {
+    fn has_pending(s: SmokeFilter<P, F>) -> bool {
+        s.upstream.has_pending()
+    }
+    fn poll_items(mut s: SmokeFilter<P, F>) -> Vec<u64> {
+        let out: Vec<u64> = []
+        let batch: Vec<u64> = s.upstream.poll_items()
+        for item in batch {
+            if s.pred.matches(item) {
+                out.push(item)
+            }
+        }
+        out
+    }
+}
+
+@derive(Copy)
+priv struct SmokeMap<P: SmokePipe<u64>, M: Mapper<u64, u64>> {
+    upstream: P
+    mapper: M
+}
+
+impl<P: SmokePipe<u64>, M: Mapper<u64, u64>> SmokePipe<u64> for SmokeMap<P, M> {
+    fn has_pending(s: SmokeMap<P, M>) -> bool {
+        s.upstream.has_pending()
+    }
+    fn poll_items(mut s: SmokeMap<P, M>) -> Vec<u64> {
+        let out: Vec<u64> = []
+        let batch: Vec<u64> = s.upstream.poll_items()
+        for item in batch {
+            out.push(s.mapper.map(item))
+        }
+        out
+    }
+}
+
+priv fn smoke_double(x: u64) -> u64 { x * 2 }
+priv fn smoke_gt_two(x: u64) -> bool { x > 2 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sum(xs: [u64]) -> u64 {
+    let total: u64 = 0
+    for x in xs {
+        total += x
+    }
+    total
+}
+
+pub fn bench_wave0_smoke(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(1)
+    }
+    acc
+}
+
+test "wave0: fn pointer struct field with borrowed non-Copy T and bounds" {
+    let pred: FnPredicate<NonCopyItem> = FnPredicate.new(non_copy_even_tag)
+    let mapper: FnMapper<NonCopyItem, u64> = FnMapper.new(non_copy_sum)
+    let item: NonCopyItem = NonCopyItem { values: [1, 2, 3], tag: 4 }
+    assert pred.matches(item)
+    assert mapper.map(item) == 6
+    // Verified: fn(...) fails std.Portable (no impl of Portable) in [access].
+    // Verified: fn(...) fails std.Shareable (no impl of Shareable) in [access].
+    // Verified: fn(...) fails std.Storable with type_argument (field func: a closure); Portable & Shareable pass.
+}
+
+test "wave0: 3-layer bounded generic pipe chaining and default trait method" {
+    let src: SmokeSource = SmokeSource { items: [1, 2, 3, 4, 5] }
+    let filt: SmokeFilter<SmokeSource, FnPredicate<u64>> = SmokeFilter {
+        upstream: move src,
+        pred: FnPredicate.new(smoke_gt_two),
+    }
+    let pipe: SmokeMap<SmokeFilter<SmokeSource, FnPredicate<u64>>, FnMapper<u64, u64>> = SmokeMap {
+        upstream: move filt,
+        mapper: FnMapper.new(smoke_double),
+    }
+    assert !pipe.is_idle()
+    let out: Vec<u64> = pipe.poll_items()
+    assert pipe.is_idle()
+    assert out.len() == 3
+    assert_eq_u64(out[0], 6)
+    assert_eq_u64(out[1], 8)
+    assert_eq_u64(out[2], 10)
+}
+
+test "wave0: Mutex.is_held_by_current_task true inside with and false outside" {
+    let m: Mutex<u64> = Mutex.new(10u64)
+    assert !m.is_held_by_current_task()
+    let seen: bool = m.with { mut v =>
+        v += 1
+        m.is_held_by_current_task()
+    }
+    assert seen
+    assert !m.is_held_by_current_task()
+    let final_val: u64 = Mutex.into_inner(move m)
+    assert_eq_u64(final_val, 11)
+}
+
+test "wave0: zero heap alloc budget helper and bench signature" {
+    let xs: [u64; 4] = [1, 2, 3, 4]
+    let total: u64 = zero_alloc_sum(xs)
+    assert_eq_u64(total, 10)
+}
+
+test "wave0: DeliveryQueue 1-sub zero-clone direct move for non-Clone values" {
+    let q: DeliveryQueue<NonCopyItem> = DeliveryQueue.new<NonCopyItem>()
+    assert !q.has_subscribers()
+    assert !q.has_pending()
+    let m1: DeliveryMailbox<NonCopyItem> = q.subscribe()
+    assert q.has_subscribers()
+    assert_eq_u64(q.subscriber_count(), 1)
+    let push_err: bool = false
+    let pushed: bool = q.push_single(NonCopyItem { values: [7, 8], tag: 1 }) catch {
+        CollectionError.Contended => {
+            push_err = true
+            false
+        }
+        CollectionError.Poisoned => {
+            push_err = true
+            false
+        }
+        CollectionError.MissingKey => {
+            push_err = true
+            false
+        }
+        CollectionError.IndexOutOfRange => {
+            push_err = true
+            false
+        }
+        CollectionError.NestedUpdate => {
+            push_err = true
+            false
+        }
+        CollectionError.Disposed => {
+            push_err = true
+            false
+        }
+    }
+    assert !push_err
+    assert pushed
+    assert q.has_pending()
+    assert m1.has_pending()
+    let got: Option<NonCopyItem> = m1.pop()
+    assert !q.has_pending()
+    assert !m1.has_pending()
+    if got is .Some(val) {
+        assert_eq_u64(val.tag, 1)
+        assert_eq_u64(val.values.len(), 2)
+        assert_eq_u64(val.values[0], 7)
+        assert_eq_u64(val.values[1], 8)
+    } else {
+        assert false
+    }
+    DeliveryMailbox.close(move m1)
+    DeliveryQueue.close(move q)
+}
+
+test "wave0: DeliveryQueue push 1-sub fast path and multi-sub FIFO fan-out" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m1: DeliveryMailbox<u64> = q.subscribe()
+    // Warm up queue buffer capacity so subsequent push/pop stays steady-state
+    q.push(10u64)
+    assert_eq_u64(m1.pop() ?? 0, 10)
+    let m2: DeliveryMailbox<u64> = q.subscribe()
+    assert_eq_u64(q.subscriber_count(), 2)
+    q.push(1u64)
+    q.push(2u64)
+    q.push(3u64)
+    assert_eq_u64(q.pending_count(), 6)
+    assert_eq_u64(m1.pending_count(), 3)
+    assert_eq_u64(m2.pending_count(), 3)
+    let out1: Vec<u64> = []
+    let drained1: u64 = m1.drain_into(mut out1)
+    assert_eq_u64(drained1, 3)
+    assert_eq_u64(out1[0], 1)
+    assert_eq_u64(out1[1], 2)
+    assert_eq_u64(out1[2], 3)
+    // Immediate unsubscribe drops m2 queued items and updates atomics
+    assert m2.unsubscribe()
+    assert !m2.unsubscribe()
+    assert_eq_u64(q.subscriber_count(), 1)
+    assert_eq_u64(q.pending_count(), 0)
+    assert m2.pop() is .None
+    q.push(99u64)
+    assert_eq_u64(m1.pop() ?? 0, 99)
+    assert m2.pop() is .None
+    DeliveryMailbox.close(move m2)
+    DeliveryMailbox.close(move m1)
+    DeliveryQueue.close(move q)
+}
+
+test "wave0: DeliveryQueue re-entrant push preserves FIFO without holding locks" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m: DeliveryMailbox<u64> = q.subscribe()
+    let seen: Vec<u64> = []
+    q.push(1u64)
+    let _c1: u64 = m.drain_with { v =>
+        seen.push(v)
+        if v == 1 {
+            q.push(2u64)
+        }
+    }
+    q.push(1u64)
+    let _c2: u64 = m.drain_with { v =>
+        seen.push(v)
+        if v == 1 {
+            q.push(2u64)
+        }
+    }
+    assert_eq_u64(seen.len(), 4)
+    assert_eq_u64(seen[0], 1)
+    assert_eq_u64(seen[1], 2)
+    assert_eq_u64(seen[2], 1)
+    assert_eq_u64(seen[3], 2)
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+}
+
+test "wave0: ManualScheduler virtual clock ordering, cancellation, and OperatorTimer" {
+    let clock: ManualClock = ManualClock.new()
+    let clock_state: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move clock_state) } {
+        assert_eq_u64(Scheduler.now_ns(), 0)
+        let _h1: ScheduledHandle = Scheduler.schedule_after(20, 100)
+        let h2: ScheduledHandle = Scheduler.schedule_after(10, 200)
+        let h3: ScheduledHandle = Scheduler.schedule_after(10, 300)
+        let h4: ScheduledHandle = Scheduler.schedule_after(15, 400)
+        assert_eq_u64(clock.pending_count(), 4)
+        assert Scheduler.cancel(h4)
+        assert !Scheduler.cancel(h4)
+        assert_eq_u64(clock.pending_count(), 3)
+        let early: Vec<u64> = clock.advance_ns(5)
+        assert_eq_u64(early.len(), 0)
+        assert_eq_u64(Scheduler.now_ns(), 5)
+        let due1: Vec<u64> = clock.advance_ns(5)
+        assert_eq_u64(due1.len(), 2)
+        assert_eq_u64(due1[0], 200)
+        assert_eq_u64(due1[1], 300)
+        let _ignore: ScheduledHandle = h2
+        let _ignore3: ScheduledHandle = h3
+        let due2: Vec<u64> = clock.advance_ns(15)
+        assert_eq_u64(due2.len(), 1)
+        assert_eq_u64(due2[0], 100)
+        assert_eq_u64(Scheduler.now_ns(), 25)
+        assert_eq_u64(clock.pending_count(), 0)
+    }
+    ManualClock.close(move clock)
+
+    let timer: OperatorTimer = OperatorTimer.new()
+    assert !timer.is_armed()
+    assert !timer.is_closed()
+    let gen1: u64 = timer.arm() ?? 0
+    assert gen1 == 1
+    assert timer.is_armed()
+    assert timer.arm() is .None
+    assert timer.store(gen1, ScheduledHandle { id: 42 }) is .None
+    assert !timer.fire(99)
+    assert timer.fire(gen1)
+    assert !timer.is_armed()
+    let gen2: u64 = timer.arm() ?? 0
+    assert gen2 == 2
+    assert timer.store(gen2, ScheduledHandle { id: 43 }) is .None
+    let closed_h: Option<ScheduledHandle> = timer.close()
+    assert closed_h is .Some(ScheduledHandle { id: 43 })
+    assert timer.is_closed()
+    assert timer.arm() is .None
+}
+
+test "wave0: TasksScheduler under Clock.Test" {
+    provide { std.sys.Clock.Test, TasksScheduler } {
+        let t0: u64 = Scheduler.now_ns()
+        let h: ScheduledHandle = Scheduler.schedule_after(1000, 7)
+        assert h.is_valid()
+        assert Scheduler.cancel(h)
+        assert_eq_u64(Scheduler.now_ns(), t0)
+    }
+}
+
+test "wave0: Diagnostics default Noop vs Live" {
+    provide { Diagnostics.Noop } {
+        Diagnostics.record_change_batch(1, 2, 3, 4, 5)
+        Diagnostics.record_startup_buffered(2)
+        Diagnostics.record_keyed_delivery(true)
+        let snap: DiagnosticsSnapshot = Diagnostics.snapshot()
+        assert_eq_u64(snap.batches, 0)
+        assert_eq_u64(snap.adds, 0)
+        assert_eq_i64(snap.startup_buffered, 0)
+        assert_eq_u64(snap.keyed_hits, 0)
+    }
+    provide { Diagnostics.Live } {
+        Diagnostics.record_change_batch(1, 2, 3, 4, 5)
+        Diagnostics.record_startup_buffered(3)
+        Diagnostics.record_startup_buffered(-1)
+        Diagnostics.record_keyed_delivery(true)
+        Diagnostics.record_keyed_delivery(false)
+        let snap: DiagnosticsSnapshot = Diagnostics.snapshot()
+        assert_eq_u64(snap.batches, 1)
+        assert_eq_u64(snap.adds, 1)
+        assert_eq_u64(snap.updates, 2)
+        assert_eq_u64(snap.removes, 3)
+        assert_eq_u64(snap.moves, 4)
+        assert_eq_u64(snap.refreshes, 5)
+        assert_eq_i64(snap.startup_buffered, 2)
+        assert_eq_u64(snap.keyed_hits, 1)
+        assert_eq_u64(snap.keyed_misses, 1)
+    }
+}
+test "wave0: DeliveryQueue 1-sub push heap alloc check for >23B str" {
+    let q: DeliveryQueue<str> = DeliveryQueue.new<str>()
+    let m: DeliveryMailbox<str> = q.subscribe()
+    // Warm up inbox and subscriber channel buffers
+    let warm: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    q.push(move warm)
+    let _w: Option<str> = m.pop()
+    let payload: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let before: u64 = std.perf.heap_allocs()
+    q.push(move payload)
+    let got: Option<str> = m.pop()
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert got is .Some(s) && s == "abcdefghijklmnopqrstuvwxyz0123456789"
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+}

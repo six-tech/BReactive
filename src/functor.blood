@@ -1,0 +1,103 @@
+namespace breactive
+
+/// Functor trait testing whether an item matches a predicate.
+pub trait Predicate<T> {
+    fn matches(s: Self, item: T) -> bool
+}
+
+/// Functor trait testing an item against external state.
+pub trait StatePredicate<St, T> {
+    fn matches_state(s: Self, state: St, item: T) -> bool
+}
+
+/// Functor trait transforming an item of type T into type U.
+pub trait Mapper<T, U> {
+    fn map(s: Self, item: T) -> U from { item }
+}
+
+/// Fallible functor trait transforming T into Result<U, E>.
+pub trait FallibleMapper<T, U, E> {
+    fn try_map(s: Self, item: T) -> Result<U, E> from {}
+}
+
+/// Functor trait extracting key K from an item of type T.
+pub trait KeySelector<T, K> {
+    fn key(s: Self, item: T) -> K from { item }
+}
+
+/// Functor trait comparing two items of type T.
+pub trait Comparer<T> {
+    fn cmp_items(s: Self, a: T, b: T) -> Ordering
+}
+
+/// Stateless function-pointer wrapper implementing Predicate<T>.
+/// Copy and affine (single-thread): fn(...) fails Portable, Shareable, and Storable in Blood 0.0.19.
+@derive(Copy)
+pub struct FnPredicate<T> {
+    pub func: fn(T) -> bool
+}
+
+pub fn FnPredicate.new<T>(func: fn(T) -> bool) -> FnPredicate<T> {
+    FnPredicate { func }
+}
+
+impl<T> Predicate<T> for FnPredicate<T> {
+    fn matches(s: FnPredicate<T>, item: T) -> bool {
+        let f: fn(T) -> bool = s.func
+        f(item)
+    }
+}
+
+/// Stateless function-pointer wrapper implementing Mapper<T, U>.
+/// Copy and affine (single-thread): fn(...) fails Portable, Shareable, and Storable in Blood 0.0.19.
+@derive(Copy)
+pub struct FnMapper<T, U> {
+    pub func: fn(T) -> U
+}
+
+pub fn FnMapper.new<T, U>(func: fn(T) -> U) -> FnMapper<T, U> {
+    FnMapper { func }
+}
+
+impl<T, U> Mapper<T, U> for FnMapper<T, U> {
+    fn map(s: FnMapper<T, U>, item: T) -> U {
+        let f: fn(T) -> U = s.func
+        f(item)
+    }
+}
+
+/// Stateless function-pointer wrapper implementing KeySelector<T, K>.
+/// Copy and affine (single-thread): fn(...) fails Portable, Shareable, and Storable in Blood 0.0.19.
+@derive(Copy)
+pub struct FnKeySelector<T, K> {
+    pub func: fn(T) -> K
+}
+
+pub fn FnKeySelector.new<T, K>(func: fn(T) -> K) -> FnKeySelector<T, K> {
+    FnKeySelector { func }
+}
+
+impl<T, K> KeySelector<T, K> for FnKeySelector<T, K> {
+    fn key(s: FnKeySelector<T, K>, item: T) -> K {
+        let f: fn(T) -> K = s.func
+        f(item)
+    }
+}
+
+/// Stateless function-pointer wrapper implementing Comparer<T>.
+/// Copy and affine (single-thread): fn(...) fails Portable, Shareable, and Storable in Blood 0.0.19.
+@derive(Copy)
+pub struct FnComparer<T> {
+    pub func: fn(T, T) -> Ordering
+}
+
+pub fn FnComparer.new<T>(func: fn(T, T) -> Ordering) -> FnComparer<T> {
+    FnComparer { func }
+}
+
+impl<T> Comparer<T> for FnComparer<T> {
+    fn cmp_items(s: FnComparer<T>, a: T, b: T) -> Ordering {
+        let f: fn(T, T) -> Ordering = s.func
+        f(a, b)
+    }
+}

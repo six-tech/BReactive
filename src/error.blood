@@ -1,0 +1,30 @@
+namespace breactive
+
+/// Error type for scalar signals, computed values, streams, and subscriptions.
+@derive(Eq, Show)
+pub enum ReactiveError {
+    Poisoned
+    Cycle
+    Disposed
+    External(str)
+}
+
+/// Error type for command execution.
+@derive(Eq, Show)
+pub enum CommandError {
+    Disabled
+    Cancelled
+    Failed(str)
+    Reactive(ReactiveError)
+}
+
+/// Error type for collection state and change pipeline operations.
+@derive(Copy, Eq, Show)
+pub enum CollectionError {
+    Poisoned
+    MissingKey
+    IndexOutOfRange
+    NestedUpdate
+    Contended
+    Disposed
+}

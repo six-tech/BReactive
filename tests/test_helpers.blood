@@ -1,0 +1,47 @@
+namespace breactive
+
+/// Deterministic xorshift64* PRNG for repeatable tests.
+@derive(Copy)
+pub struct TestRng {
+    priv state: u64
+}
+
+pub fn TestRng.new(seed: u64) -> TestRng {
+    let init: u64 = if seed == 0 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    TestRng { state: init }
+}
+
+@overflow(wrap)
+pub fn TestRng.next_u64(mut rng: TestRng) -> u64 {
+    let x: u64 = rng.state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    rng.state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+pub fn TestRng.next_bound(mut rng: TestRng, bound: u64) -> u64 {
+    assert bound > 0
+    rng.next_u64() % bound
+}
+
+pub fn assert_eq_u64(actual: u64, expected: u64) {
+    assert actual == expected
+}
+
+pub fn assert_eq_i64(actual: i64, expected: i64) {
+    assert actual == expected
+}
+
+pub fn assert_eq_str(actual: str, expected: str) {
+    assert actual == expected
+}
+
+pub fn assert_true(cond: bool) {
+    assert cond
+}
+
+pub fn assert_false(cond: bool) {
+    assert !cond
+}
