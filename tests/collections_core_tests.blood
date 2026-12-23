@@ -211,6 +211,36 @@ test "key_order_ticketed_lookup_and_fenwick_front_removals" {
     assert ord.reindexed_count() == 0
 }
 
+test "key_order_copy_insert_remove_and_fenwick_promotion" {
+    let ord: KeyOrder<u64> = KeyOrder.with_capacity<u64>(64)
+    for i in 0u64..40u64 {
+        let _p: u64 = ord.insert_copy(i, i)
+    }
+    assert ord.len() == 40
+    // Remove and re-insert Copy keys at middle position.
+    assert ord.remove_copy(20) == .Some(20)
+    assert ord.index_of(21) == .Some(20)
+    assert ord.insert_copy(20, 20) == 20
+    assert ord.index_of(20) == .Some(20)
+    assert ord.index_of(21) == .Some(21)
+    // Move forward and backward exercises ticket memmove shifts.
+    assert ord.move_to(5, 30) == 30
+    assert ord.index_of(5) == .Some(30)
+    assert ord.move_to(30, 5) == 5
+    assert ord.index_of(5) == .Some(5)
+    // Remove >16 non-head items to promote inline small_removed to Fenwick tree.
+    for i in 1u64..22u64 {
+        assert ord.remove_copy(i * 1) is .Some(_)
+    }
+    assert ord.len() == 19
+    assert ord.index_of(0) == .Some(0)
+    assert ord.index_of(22) == .Some(1)
+    assert ord.index_of(39) == .Some(18)
+    assert ord.insert_copy(1, 999) == 1
+    assert ord.index_of(999) == .Some(1)
+    assert ord.index_of(22) == .Some(2)
+}
+
 // --- REQ-10: SourceList convenience, coalescing, read, edit, suspension ---
 
 test "source_list_coalescing_convenience_and_noop_edits" {

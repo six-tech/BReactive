@@ -82,20 +82,26 @@ pub fn price_example() -> u64 fails { breactive.ReactiveError } {
 
 ## Benchmarks
 
-Measured with `blood bench -k bench_ --samples 5 benches/reactive_benches.blood` (`-O3`, Blood `0.0.19 (#bf981923)`, Windows, AMD Ryzen 7 5800X 8-Core, commit `0a5c532`):
+Measured with `blood bench -k bench_ --samples 7 benches/reactive_benches.blood` (`-O3`, Blood `0.0.19 (#bf981923)`, Windows, AMD Ryzen 7 5800X 8-Core), alongside equivalent `dXn.Reactive` (`rustc 1.100.0`, `--release`) workloads on the same machine:
 
-| Benchmark | Workload | Median (ns/iter) | p95 (ns/iter) | Peak RSS |
-|---|---|---:|---:|---:|
-| `bench_inner_join_update` | 128-key `CacheJoin` (`.Inner`) single left update via `apply_left_into` | `110.7` | `119.8` | `4.3 MiB` |
-| `bench_delivery_single_sub` | `DeliveryQueue<u64>` single-subscriber `push` + `pop` direct-move path | `131.4` | `164.6` | `4.1 MiB` |
-| `bench_live_group_update` | 128-key `CacheGroup` (8 groups) single-item migration via `apply_into` | `194.8` | `355.6` | `36.5 MiB` |
-| `bench_delivery_fanout_4` | `DeliveryQueue<u64>` 4-subscriber fan-out `push` + 4× `pop` | `291.9` | `544.5` | `4.1 MiB` |
-| `bench_computed_diamond_epoch` | `Computed2` diamond unchanged-epoch `get()` fast path | `327.3` | `337.9` | `4.2 MiB` |
-| `bench_list_edit_diff` | 256-item `diff_list_by_with` (8 changed items, reused `ListDiffWorkspace`) | `385.2` | `418.5` | `4.1 MiB` |
-| `bench_signal_write_read` | `Signal<u64>.set()` + `ReadSignal<u64>.get()` | `482.8` | `486.7` | `4.2 MiB` |
-| `bench_cache_filter_sort_page_pipe` | 128-key `CacheFilter` → `CacheKeyedSort` → `CachePage(0, 16)` single update | `1535.8` | `1605.2` | `4.4 MiB` |
-| `bench_key_order_lookup_remove` | 512-key `KeyOrder<u64>` `index_of` + `remove` + `insert` round-trip | `3471.2` | `3664.4` | `4.1 MiB` |
-| `bench_tree_reparent` | 64-node `CacheTree` single-node reparent via `apply_roots` | `6602.1` | `6796.3` | `4.4 MiB` |
+| Benchmark | Workload | Median (ns/iter) | p95 (ns/iter) | Peak RSS | `dXn.Reactive` Rust (ns/iter) |
+|---|---|---:|---:|---:|---:|
+| `bench_delivery_single_sub` | `DeliveryQueue<u64>` single-subscriber `push` + `pop` direct-move path | `38.42` | `38.88` | `4.2 MiB` | `20.0` (sync callback) |
+| `bench_computed_diamond_epoch` | `Computed2` diamond unchanged-epoch `get()` fast path | `47.22` | `47.31` | `4.2 MiB` | `11.9` |
+| `bench_delivery_fanout_4` | `DeliveryQueue<u64>` 4-subscriber fan-out `push` + 4× `pop` | `83.63` | `88.80` | `4.2 MiB` | `23.2` (sync callbacks) |
+| `bench_signal_write_read` | `Signal<u64>.set()` + `ReadSignal<u64>.get()` | `105.0` | `131.8` | `4.2 MiB` | `9.7` |
+| `bench_inner_join_update` | 128-key `CacheJoin` (`.Inner`) single left update via `apply_left_into` | `106.2` | `114.4` | `4.3 MiB` | `455.3` |
+| `bench_live_group_update` | 128-key `CacheGroup` (8 groups) single-item migration via `apply_into` | `213.2` | `216.7` | `4.4 MiB` | `911.1` |
+| `bench_key_order_lookup_remove` | 512-key `KeyOrder<u64>` `index_of` + `remove_copy` + `insert_copy` | `415.3` | `417.5` | `4.2 MiB` | N/A (`key_order` private) |
+| `bench_list_edit_diff` | 256-item `diff_list_by_with` (8 changed items, reused `ListDiffWorkspace`) | `441.8` | `442.9` | `4.1 MiB` | `696.0` (lock + `Vec` clone) |
+| `bench_cache_filter_sort_page_pipe` | 128-key `CacheFilter` → `CacheKeyedSort` → `CachePage(0, 16)` single update | `1184.5` | `1203.1` | `4.4 MiB` | `1530.6` (full `SourceCache` + delivery) |
+| `bench_tree_reparent` | 64-node `CacheTree` single-node reparent via `apply_roots` | `1474.8` | `1485.6` | `4.4 MiB` | `795.1` (`Arc<TreeNodeInner>`) |
+
+Notes on workload parity:
+- `bench_inner_join_update`, `bench_live_group_update`, `bench_list_edit_diff`, and `bench_cache_filter_sort_page_pipe` exercise BReactive's zero-alloc Layer A state machines directly, whereas the `dXn.Reactive` comparison runs through `SourceList`/`SourceCache` locks and synchronous subscriber callbacks.
+- `bench_delivery_*` compares BReactive's thread-safe bounded Vyukov `Channel(64)` mailbox (`push` + `pop`) against `dXn.Reactive`'s synchronous inline callbacks.
+- `bench_tree_reparent` rebuilds, compares, and clones a pure zero-`Arc` uniquely-owned 64-node flat subtree arena on every reparent, whereas `dXn.Reactive` moves one `Arc<TreeNodeInner>` pointer inside `OnceLock<SourceCache>`.
+- `bench_signal_write_read` and `bench_computed_diamond_epoch` reflect Blood `0.0.19`'s safe-code `Shared.with_mutex` constraint (generic `T` values transfer via pre-allocated cap-1 Vyukov `Channel(1)` handles without `unsafe` or internal `std.rt.*` bypasses).
 
 ## Verification & Benchmark Commands
 
@@ -109,7 +115,7 @@ blood test --all-reaching
 blood test --release --all-reaching
 
 # Hot-path benchmarks (-O3)
-blood bench -k bench_ --samples 5 benches/reactive_benches.blood
+blood bench -k bench_ --samples 7 benches/reactive_benches.blood
 
 # Build & link-check Astro documentation site
 pnpm --dir docs install --frozen-lockfile

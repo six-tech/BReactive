@@ -118,11 +118,12 @@ pub fn SourceLock.with_lock_blocking<S: std.Portable, R: ?Discard>(
     }
     Shared.with_mutex(lock.state, body)
 }
-/// Helper returning an owned clone decoupled from the source's borrow region (Blood 0.0.19).
+/// Helper returning an owned clone decoupled from the source's borrow region (zero heap allocs).
 pub fn clone_detached<T: std.Clone + std.Storable>(x: T) -> T from {} {
-    let tmp: Vec<T> = [x.clone()]
-    tmp.pop() catch {
-        NotFound { .. } => x.clone()
+    let tmp: Option<T> = .Some(x.clone())
+    match move tmp {
+        .Some(v) => v
+        .None => x.clone()
     }
 }
 

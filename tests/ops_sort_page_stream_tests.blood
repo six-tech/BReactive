@@ -1180,3 +1180,53 @@ test "cache_ref_count_key_order_snapshot_and_teardown" {
     assert_true((hub.phase() catch { e => { CacheRefCountHub.close(move hub); fail e } }) == .Idle)
     CacheRefCountHub.close(move hub)
 }
+
+test "cache_filter_sort_page_apply_slice_into_same_window_paths" {
+    let filt: CacheFilter<u64, SortRow> = CacheFilter.with_capacity<u64, SortRow>(16)
+    let sorter: CacheKeyedSort<u64, SortRow> = CacheKeyedSort.new<u64, SortRow>()
+    sorter.reserve(16)
+    let pager: CachePage<u64, SortRow> = CachePage.with_request<u64, SortRow>(PageRequest.new(0, 3))
+    pager.reserve(16, 4)
+
+    let init: Vec<CacheChange<u64, SortRow>> = []
+    for i in 0u64..8u64 {
+        init.push(.Add { key: i, current: SortRow { id: i, val: i * 10 }, current_index: .Some(i) })
+    }
+    let sort_buf: Vec<CacheChange<u64, SortRow>> = []
+    let page_buf: Vec<CacheChange<u64, SortRow>> = []
+    let _f0: u64 = filt.apply_slice_into(init.view_of(), 1) { r => r.val % 20 == 0 }
+    let _s0: bool = sorter.apply_keyed_slice_into(filt.emitted_view(), 1, cmp_row_val_asc, mut sort_buf)
+    let _p0: Option<PageResponse> = pager.apply_slice_into(sort_buf.view_of(), 1, mut page_buf)
+    assert_eq_u64(pager.window_keys().len(), 3)
+
+    // In-window update emits Update on page 0.
+    let u_in: Vec<CacheChange<u64, SortRow>> = [
+        .Update { key: 0, current: SortRow { id: 0, val: 2 }, previous: SortRow { id: 0, val: 0 }, current_index: .Some(0), previous_index: .Some(0) },
+    ]
+    sort_buf.clear()
+    page_buf.clear()
+    let _s1: bool = sorter.apply_keyed_slice_into(u_in.view_of(), 2, cmp_row_val_asc, mut sort_buf)
+    let _p1: Option<PageResponse> = pager.apply_slice_into(sort_buf.view_of(), 2, mut page_buf)
+    assert_eq_u64(page_buf.len(), 1)
+    assert_true(page_buf[0] is .Update { key: 0, .. })
+
+    // Out-of-window update emits 0 changes on page 0.
+    let u_out: Vec<CacheChange<u64, SortRow>> = [
+        .Update { key: 6, current: SortRow { id: 6, val: 62 }, previous: SortRow { id: 6, val: 60 }, current_index: .Some(6), previous_index: .Some(6) },
+    ]
+    page_buf.clear()
+    let _p2: Option<PageResponse> = pager.apply_slice_into(u_out.view_of(), 3, mut page_buf)
+    assert_eq_u64(page_buf.len(), 0)
+
+    // Batch >4 items takes full window scan fallback.
+    let u_many: Vec<CacheChange<u64, SortRow>> = [
+        .Update { key: 0, current: SortRow { id: 0, val: 4 }, previous: SortRow { id: 0, val: 2 }, current_index: .Some(0), previous_index: .Some(0) },
+        .Update { key: 2, current: SortRow { id: 2, val: 24 }, previous: SortRow { id: 2, val: 20 }, current_index: .Some(2), previous_index: .Some(2) },
+        .Update { key: 4, current: SortRow { id: 4, val: 44 }, previous: SortRow { id: 4, val: 40 }, current_index: .Some(4), previous_index: .Some(4) },
+        .Update { key: 6, current: SortRow { id: 6, val: 64 }, previous: SortRow { id: 6, val: 62 }, current_index: .Some(6), previous_index: .Some(6) },
+        .Refresh { key: 0, current: SortRow { id: 0, val: 4 }, current_index: .Some(0) },
+    ]
+    page_buf.clear()
+    let _p3: Option<PageResponse> = pager.apply_slice_into(u_many.view_of(), 4, mut page_buf)
+    assert_true(page_buf.len() >= 1)
+}

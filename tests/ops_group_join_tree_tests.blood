@@ -1773,3 +1773,20 @@ test "deterministic seeded fuzzer verifies CacheGroup and CacheJoin invariants" 
         assert_eq_u64(j.len(), expected_count)
     }
 }
+
+test "layer A CacheGroup clear_dirty_pending drains pending member queues" {
+    let grp: CacheGroup<u64, GjtRow, u64> = CacheGroup.with_capacity<u64, GjtRow, u64>(8)
+    let out: Vec<CacheChange<u64, LiveCacheGroup<u64, GjtRow, u64>>> = []
+    let _n1: u64 = grp.apply_into(
+        ChangeSet.new([
+            .Add { key: 1, current: GjtRow { id: 1, group: 10, value: 1 }, current_index: .Some(0) },
+            .Add { key: 2, current: GjtRow { id: 2, group: 10, value: 2 }, current_index: .Some(1) },
+        ], 1),
+        mut out,
+        gjt_row_group_fn,
+    )
+    assert_eq_u64(grp.group_count(), 1)
+    grp.clear_dirty_pending()
+    let drained: Vec<GroupMemberBatch<u64, CacheChange<u64, GjtRow>>> = grp.drain_member_batches()
+    assert_eq_u64(drained.len(), 0)
+}

@@ -1236,6 +1236,18 @@ pub fn CacheGroup.drain_member_into<K: std.Storable, T: std.Storable, GK: std.Eq
     count
 }
 
+/// Clears accumulated pending member change buffers across all dirty groups while retaining Vec capacity.
+pub fn CacheGroup.clear_dirty_pending<K, T, GK>(mut g: CacheGroup<K, T, GK>) {
+    for i in 0..g.dirty_slots.len() {
+        let slot_idx: u64 = g.dirty_slots[i]
+        if slot_idx < g.slots.len() {
+            g.slots[slot_idx].pending.clear()
+            g.slots[slot_idx].is_dirty = false
+        }
+    }
+    g.dirty_slots.clear()
+}
+
 /// Drains all dirty groups' member change batches.
 pub fn CacheGroup.drain_member_batches<K: std.Storable, T: std.Storable, GK: std.Clone>(
     mut g: CacheGroup<K, T, GK>,

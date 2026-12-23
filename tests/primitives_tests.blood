@@ -684,3 +684,29 @@ test "primitives: DeliveryQueue concurrent push_single with one sub delivers all
         DeliveryQueue.close(move q)
     }
 }
+
+test "primitives: DeliveryQueue ring to overflow preserves strict FIFO past 64 items" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m: DeliveryMailbox<u64> = q.subscribe()
+    for i in 1u64..101u64 {
+        q.push(i)
+    }
+    assert_eq_u64(q.pending_count(), 100)
+    assert_eq_u64(m.pending_count(), 100)
+    let out: Vec<u64> = []
+    assert_eq_u64(m.drain_into(mut out), 100)
+    for i in 0u64..100u64 {
+        assert_eq_u64(out[i], i + 1)
+    }
+    assert_eq_u64(q.pending_count(), 0)
+    // Subsequent items continue in strict FIFO order after overflow activation.
+    for i in 101u64..116u64 {
+        q.push(i)
+    }
+    for i in 101u64..116u64 {
+        assert_eq_u64(m.pop() ?? 0, i)
+    }
+    assert_eq_u64(q.pending_count(), 0)
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+}

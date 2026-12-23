@@ -627,19 +627,40 @@ priv fn op_filter_cache_apply_change<K: std.Clone + std.Eq + std.Hash + std.Stor
         }
         .Update { key, current, current_index, .. } => {
             let prev_filt_idx: Option<u64> = st.filtered_order.index_of(key)
-            let had_prev: bool = st.filtered.contains(key)
             let prev_filt_opt: Option<T> = st.filtered.get_cloned(key)
+            let had_prev: bool = prev_filt_opt.is_some()
             st.items.insert(key.clone(), current.clone())
-            if current_index is .Some(idx) {
-                op_filter_insert_cache_key(mut st.order, key.clone(), .Some(idx))
-            } else if !st.order.contains_key(key) {
-                let _p: u64 = st.order.push(key.clone())
+            let order_unchanged: bool = match current_index {
+                .Some(idx) => {
+                    match st.order.index_of(key) {
+                        .Some(cur_idx) if cur_idx == idx => true
+                        _ => {
+                            op_filter_insert_cache_key(mut st.order, key.clone(), .Some(idx))
+                            false
+                        }
+                    }
+                }
+                .None => {
+                    if st.order.contains_key(key) {
+                        true
+                    } else {
+                        let _p: u64 = st.order.push(key.clone())
+                        false
+                    }
+                }
             }
             let inc: bool = pred(current)
             if had_prev && inc {
-                let next_idx: Option<u64> = op_filter_visible_index_for_key(st.order, st.filtered.len(), st.filtered_order, key)
-                if next_idx is .Some(ni) {
-                    op_filter_move_cache_key(mut st.filtered_order, key, ni)
+                let next_idx: Option<u64> = if order_unchanged && prev_filt_idx.is_some() {
+                    prev_filt_idx
+                } else {
+                    let ni_opt: Option<u64> = op_filter_visible_index_for_key(st.order, st.filtered.len(), st.filtered_order, key)
+                    if ni_opt is .Some(ni) {
+                        if prev_filt_idx != .Some(ni) {
+                            op_filter_move_cache_key(mut st.filtered_order, key, ni)
+                        }
+                    }
+                    ni_opt
                 }
                 st.filtered.insert(key.clone(), current.clone())
                 if prev_filt_opt is .Some(pf) {
@@ -823,6 +844,29 @@ priv fn op_filter_cache_apply_change<K: std.Clone + std.Eq + std.Hash + std.Stor
             }
         }
     }
+}
+
+/// Applies a borrowed slice of keyed changes into internal scratch buffer without allocating (Trap 2).
+pub fn CacheFilter.apply_slice_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheFilter<K, T>,
+    changes: [CacheChange<K, T>],
+    version: u64,
+    pred: T -> bool,
+) -> u64 {
+    if st.filtered_order_stale {
+        st.filtered_order_stale = false
+        op_filter_rebuild_filtered_order(st.order, st.filtered, mut st.filtered_order)
+    }
+    st.scratch.clear()
+    for ch in changes {
+        op_filter_cache_apply_change(mut st, ch.clone(), pred)
+    }
+    if version > st.version {
+        st.version = version
+    } else if !st.scratch.is_empty() {
+        st.version = std.u64.saturating_add(st.version, 1)
+    }
+    st.scratch.len()
 }
 
 /// Applies batch into internal scratch buffer without allocating on steady-state updates (Trap 2).

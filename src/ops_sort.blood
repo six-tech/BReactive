@@ -123,7 +123,7 @@ priv fn cache_insert_pos<K: std.Eq + std.Hash, T>(
     item: T,
     cmp: (T, T) -> Ordering,
 ) -> u64 {
-    let key_pos: u64 = order.index_of(key) ?? std.u64.MAX
+    let key_pos_opt: Option<u64> = .None
     loop (lo: u64 = 0, hi: u64 = sorted.len()) {
         if lo >= hi {
             break lo
@@ -134,8 +134,16 @@ priv fn cache_insert_pos<K: std.Eq + std.Hash, T>(
             .Less => true
             .Greater => false
             .Equal => {
+                let kp: u64 = match key_pos_opt {
+                    .Some(p) => p
+                    .None => {
+                        let p: u64 = order.index_of(key) ?? std.u64.MAX
+                        key_pos_opt = .Some(p)
+                        p
+                    }
+                }
                 let mid_pos: u64 = order.index_of(sorted[mid].key) ?? std.u64.MAX
-                key_pos < mid_pos
+                kp < mid_pos
             }
         }
         if before {
@@ -771,17 +779,15 @@ priv fn cache_sort_bulk_reset_keyed<K: std.Clone + std.Eq + std.Hash + std.Stora
     }
 }
 
-/// Applies a keyed change batch incrementally into caller-provided out buffer (Trap 2).
-/// Reuses internal scratch buffers and KeyOrder.move_to so steady-state updates perform
-/// zero heap allocations once pre-warmed with reserve().
-pub fn CacheKeyedSort.apply_keyed_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+/// Applies a borrowed slice of keyed changes incrementally into caller-provided out buffer (Trap 2).
+pub fn CacheKeyedSort.apply_keyed_slice_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut s: CacheKeyedSort<K, T>,
-    batch: ChangeSet<CacheChange<K, T>>,
+    sc: [CacheChange<K, T>],
+    version: u64,
     cmp: (T, T) -> Ordering,
     mut out: Vec<CacheChange<K, T>>,
 ) -> bool {
     let before: u64 = out.len()
-    let sc: [CacheChange<K, T>] = batch.changes.view_of()
     if cache_sort_is_large_add_only(s, sc) {
         cache_sort_bulk_load_keyed(mut s, sc, cmp, mut out)
     } else if s.config.reset_threshold > 0 && sc.len() >= s.config.reset_threshold {
@@ -819,10 +825,17 @@ pub fn CacheKeyedSort.apply_keyed_into<K: std.Clone + std.Eq + std.Hash + std.St
                 .Update { key, current, current_index, .. } => {
                     let prev_idx_opt: Option<u64> = s.sorted_keys.index_of(key)
                     s.items.insert(key.clone(), current.clone())
-                    if current_index is .Some(ci) {
-                        insert_order_key(mut s.order, key.clone(), .Some(ci))
-                    } else if !s.order.contains_key(key) {
-                        let _p: u64 = s.order.push(key.clone())
+                    match current_index {
+                        .Some(ci) => {
+                            if s.order.index_of(key) != .Some(ci) {
+                                insert_order_key(mut s.order, key.clone(), .Some(ci))
+                            }
+                        }
+                        .None => {
+                            if !s.order.contains_key(key) {
+                                let _p: u64 = s.order.push(key.clone())
+                            }
+                        }
                     }
                     match prev_idx_opt {
                         .Some(prev_idx) => {
@@ -975,14 +988,26 @@ pub fn CacheKeyedSort.apply_keyed_into<K: std.Clone + std.Eq + std.Hash + std.St
         }
     }
     if out.len() > before {
-        s.version = next_sort_version(s.version, .Some(batch.version))
+        s.version = next_sort_version(s.version, .Some(version))
         true
     } else {
-        if batch.version > s.version {
-            s.version = batch.version
+        if version > s.version {
+            s.version = version
         }
         false
     }
+}
+
+/// Applies a keyed change batch incrementally into caller-provided out buffer (Trap 2).
+/// Reuses internal scratch buffers and KeyOrder.move_to so steady-state updates perform
+/// zero heap allocations once pre-warmed with reserve().
+pub fn CacheKeyedSort.apply_keyed_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    cmp: (T, T) -> Ordering,
+    mut out: Vec<CacheChange<K, T>>,
+) -> bool {
+    s.apply_keyed_slice_into(batch.changes.view_of(), batch.version, cmp, mut out)
 }
 
 /// Applies a keyed batch incrementally, returning a keyed ChangeSet if anything changed.

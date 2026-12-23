@@ -162,8 +162,8 @@ pub fn bench_key_order_lookup_remove(mut b: std.perf.Bencher) -> u64 {
         let k: u64 = step % count
         if order.index_of(k) is .Some(idx) {
             acc = acc.wrapping_add(idx)
-            if order.remove(k) is .Some(rm_idx) {
-                let _ins: u64 = order.insert(rm_idx, k)
+            if order.remove_copy(k) is .Some(rm_idx) {
+                let _ins: u64 = order.insert_copy(rm_idx, k)
             }
         }
         step = step.wrapping_add(1)
@@ -214,9 +214,9 @@ pub fn bench_cache_filter_sort_page_pipe(mut b: std.perf.Bencher) -> u64 {
     let _s0: bool = sorter.apply_keyed_into(f_seed, bench_cmp_row, mut sort_out)
     let s_seed: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move sort_out, 1)
     let _p0: Option<PageResponse> = pager.apply_into(s_seed, mut page_out)
-    let step_filt_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(8)
     let step_sort_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(8)
     let step_page_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(16)
+    let single_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
 
     let step: u64 = 1
     let acc: u64 = 0
@@ -224,26 +224,19 @@ pub fn bench_cache_filter_sort_page_pipe(mut b: std.perf.Bencher) -> u64 {
         let key: u64 = step % count
         let prev_score: u64 = (step.wrapping_sub(1)) * 2
         let next_score: u64 = step * 2
-        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
-        single.push(.Update {
+        single_buf.clear()
+        single_buf.push(.Update {
             key,
             current: BenchRow { id: key, group: key % 8, score: next_score },
             previous: BenchRow { id: key, group: key % 8, score: prev_score },
             current_index: .Some(key),
             previous_index: .Some(key),
         })
-        let src_batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move single, step + 1)
-        let _fn1: u64 = filt.apply_into(move src_batch, bench_even_row)
-        step_filt_buf.clear()
-        for ch in filt.emitted_view() {
-            step_filt_buf.push(ch.clone())
-        }
-        let fb: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(std.mem.take(mut step_filt_buf), step + 1)
+        let _fn1: u64 = filt.apply_slice_into(single_buf.view_of(), step + 1, bench_even_row)
         step_sort_buf.clear()
-        let _s1: bool = sorter.apply_keyed_into(fb, bench_cmp_row, mut step_sort_buf)
-        let sb: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(std.mem.take(mut step_sort_buf), step + 1)
+        let _s1: bool = sorter.apply_keyed_slice_into(filt.emitted_view(), step + 1, bench_cmp_row, mut step_sort_buf)
         step_page_buf.clear()
-        let _p1: Option<PageResponse> = pager.apply_into(sb, mut step_page_buf)
+        let _p1: Option<PageResponse> = pager.apply_slice_into(step_sort_buf.view_of(), step + 1, mut step_page_buf)
         acc = acc.wrapping_add(step_page_buf.len())
         step = step.wrapping_add(1)
     }
@@ -257,6 +250,7 @@ pub fn bench_live_group_update(mut b: std.perf.Bencher) -> u64 {
         Vec.with_capacity<CacheChange<u64, LiveCacheGroup<u64, BenchRow, u64>>>(16)
     let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
     let _g0: u64 = grp.apply_into(move init_batch, mut out, bench_group_key)
+    grp.clear_dirty_pending()
     grp.reserve_scratch(count * 2)
     out.clear()
 
@@ -275,6 +269,7 @@ pub fn bench_live_group_update(mut b: std.perf.Bencher) -> u64 {
         let batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move single, step + 1)
         out.clear()
         let emitted: u64 = grp.apply_into(move batch, mut out, bench_group_key)
+        grp.clear_dirty_pending()
         acc = acc.wrapping_add(emitted)
         step = step.wrapping_add(1)
     }

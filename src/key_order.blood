@@ -11,47 +11,10 @@ priv fn isolate_lowest_one(x: u64) -> u64 {
     x & (0u64 - x)
 }
 
-/// Fenwick tree tracking table positions removed since the last reindex.
-priv struct RemovedPositions {
-    counts: Vec<u32>
-}
-
-priv fn RemovedPositions.new(slots: u64) -> RemovedPositions {
-    let n: u64 = slots + 1
-    let counts: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        counts.push(0u32)
-    }
-    RemovedPositions { counts }
-}
-
-priv fn RemovedPositions.insert(mut r: RemovedPositions, position: u64) {
-    let n: u64 = r.counts.len()
-    loop (idx: u64 = position + 1) {
-        if idx >= n {
-            break
-        }
-        r.counts[idx] = r.counts[idx] + 1u32
-        let step: u64 = isolate_lowest_one(idx)
-        continue(idx + step)
-    }
-}
-
-priv fn RemovedPositions.before(r: RemovedPositions, position: u64) -> u64 {
-    let max_idx: u64 = r.counts.len() - 1
-    let start: u64 = if position < max_idx { position } else { max_idx }
-    loop (idx: u64 = start, count: u64 = 0) {
-        if idx == 0 {
-            break count
-        }
-        let next_count: u64 = count + r.counts[idx].to_u64()
-        let next_idx: u64 = idx & (idx - 1)
-        continue(next_idx, next_count)
-    }
-}
+// Fenwick tree helpers: inline small_removed + reusable removed_counts live on KeyOrder.
 
 /// Keys in order with O(1) key-to-position lookup and amortized O(log n) front-to-back removals.
-/// Uses a ticketed index table plus a lazy Fenwick tree (RemovedPositions).
+/// Uses a ticketed index table plus a small inline removal buffer that promotes lazily to a Fenwick tree.
 pub struct KeyOrder<K> {
     priv keys: Vec<K>
     priv tickets: Vec<u64>
@@ -59,7 +22,9 @@ pub struct KeyOrder<K> {
     priv positions: Vec<u64>
     priv ticket_of: Map<K, u64>
     priv free: Vec<u64>
-    priv removed: Option<RemovedPositions>
+    priv small_removed: Vec<u64>
+    priv removed_counts: Vec<u32>
+    priv removed_active: bool
     priv reindexed_count: u64
 }
 
@@ -71,7 +36,9 @@ pub fn KeyOrder.new<K>() -> KeyOrder<K> {
         positions: [],
         ticket_of: Map.new<K, u64>(),
         free: [],
-        removed: .None,
+        small_removed: [],
+        removed_counts: [],
+        removed_active: false,
         reindexed_count: 0,
     }
 }
@@ -84,7 +51,9 @@ pub fn KeyOrder.with_capacity<K>(cap: u64) -> KeyOrder<K> {
         positions: Vec.with_capacity<u64>(cap),
         ticket_of: Map.with_capacity<K, u64>(cap),
         free: [],
-        removed: .None,
+        small_removed: [],
+        removed_counts: [],
+        removed_active: false,
         reindexed_count: 0,
     }
 }
@@ -118,9 +87,42 @@ pub fn KeyOrder.reset_reindexed_count<K>(mut order: KeyOrder<K>) {
     order.reindexed_count = 0
 }
 
+priv fn fenwick_insert(mut counts: Vec<u32>, position: u64) {
+    let n: u64 = counts.len()
+    loop (idx: u64 = position + 1) {
+        if idx >= n {
+            break
+        }
+        counts[idx] = counts[idx] + 1u32
+        let step: u64 = isolate_lowest_one(idx)
+        continue(idx + step)
+    }
+}
+
+priv fn fenwick_before(counts: [u32], position: u64) -> u64 {
+    let max_idx: u64 = counts.len() - 1
+    let start: u64 = if position < max_idx { position } else { max_idx }
+    loop (idx: u64 = start, count: u64 = 0) {
+        if idx == 0 {
+            break count
+        }
+        let next_count: u64 = count + counts[idx].to_u64()
+        let next_idx: u64 = idx & (idx - 1)
+        continue(next_idx, next_count)
+    }
+}
+
 priv fn current_position<K>(order: KeyOrder<K>, stale: u64) -> u64 {
-    if order.removed is .Some(rem) {
-        stale - rem.before(stale)
+    if order.removed_active {
+        stale - fenwick_before(order.removed_counts.view_of(), stale)
+    } else if !order.small_removed.is_empty() {
+        let count: u64 = 0
+        for r in order.small_removed {
+            if r < stale {
+                count += 1
+            }
+        }
+        stale - count
     } else {
         stale
     }
@@ -180,11 +182,26 @@ priv fn reindex_range<K>(mut order: KeyOrder<K>, start: u64, end_idx: u64) {
 }
 
 priv fn settle_order<K>(mut order: KeyOrder<K>) {
+    let had_head: bool = order.head > 0
     reclaim_head(mut order)
-    if order.removed is .Some(_) {
-        order.removed = .None
+    if order.removed_active || had_head {
+        order.removed_active = false
+        order.removed_counts.clear()
+        order.small_removed.clear()
         let n: u64 = order.keys.len()
         reindex_range(mut order, 0, n)
+    } else if !order.small_removed.is_empty() {
+        let min_stale: u64 = order.small_removed[0]
+        for i in 1..order.small_removed.len() {
+            let s: u64 = order.small_removed[i]
+            if s < min_stale {
+                min_stale = s
+            }
+        }
+        order.small_removed.clear()
+        let n: u64 = order.keys.len()
+        let start: u64 = if min_stale < n { min_stale } else { n }
+        reindex_range(mut order, start, n)
     }
 }
 
@@ -195,7 +212,9 @@ pub fn KeyOrder.clear<K>(mut order: KeyOrder<K>) {
     order.positions.clear()
     order.ticket_of.clear()
     order.free.clear()
-    order.removed = .None
+    order.small_removed.clear()
+    order.removed_counts.clear()
+    order.removed_active = false
 }
 
 /// Moves the key at from to to (clamped to the last position); returns the new position.
@@ -213,7 +232,9 @@ pub fn KeyOrder.move_to<K: std.Eq + std.Hash>(mut order: KeyOrder<K>, from: u64,
     if from < dst {
         for i in from..dst {
             order.keys.swap(i, i + 1)
-            order.tickets.swap(i, i + 1)
+        }
+        if (try { order.tickets.remove_copy(from)? }).ok() is .Some(t) {
+            let _ok: bool = try { order.tickets.insert_copy(dst, t)?; true } catch { NotFound { .. } => false }
         }
         reindex_range(mut order, from, dst + 1)
     } else {
@@ -222,8 +243,10 @@ pub fn KeyOrder.move_to<K: std.Eq + std.Hash>(mut order: KeyOrder<K>, from: u64,
                 break
             }
             order.keys.swap(i, i - 1)
-            order.tickets.swap(i, i - 1)
             continue(i - 1)
+        }
+        if (try { order.tickets.remove_copy(from)? }).ok() is .Some(t) {
+            let _ok: bool = try { order.tickets.insert_copy(dst, t)?; true } catch { NotFound { .. } => false }
         }
         reindex_range(mut order, dst, from + 1)
     }
@@ -248,10 +271,78 @@ pub fn KeyOrder.insert<K: std.Clone + std.Eq + std.Hash>(mut order: KeyOrder<K>,
     }
     order.ticket_of.insert(key.clone(), ticket)
     let _ok_k: bool = try { order.keys.insert(pos, move key)?; true } catch { NotFound { .. } => false }
-    let _ok_t: bool = try { order.tickets.insert(pos, ticket)?; true } catch { NotFound { .. } => false }
+    let _ok_t: bool = try { order.tickets.insert_copy(pos, ticket)?; true } catch { NotFound { .. } => false }
     let after_len: u64 = order.keys.len()
     reindex_range(mut order, pos, after_len)
     pos
+}
+
+/// Places a Copy key at index (clamped) using memmove-backed shifts; returns its position.
+pub fn KeyOrder.insert_copy<K: std.Copy + std.Eq + std.Hash>(mut order: KeyOrder<K>, index: u64, move key: K) -> u64 {
+    if order.index_of(key) is .Some(existing) {
+        return order.move_to(existing, index)
+    }
+    settle_order(mut order)
+    let n: u64 = order.keys.len()
+    let pos: u64 = if index < n { index } else { n }
+    let ticket: u64 = match order.free.try_pop() {
+        .Some(t) => t
+        .None => {
+            let t: u64 = order.positions.len()
+            order.positions.push(0)
+            t
+        }
+    }
+    order.ticket_of.insert(key, ticket)
+    let _ok_k: bool = try { order.keys.insert_copy(pos, key)?; true } catch { NotFound { .. } => false }
+    let _ok_t: bool = try { order.tickets.insert_copy(pos, ticket)?; true } catch { NotFound { .. } => false }
+    let after_len: u64 = order.keys.len()
+    reindex_range(mut order, pos, after_len)
+    pos
+}
+
+/// Removes a Copy key using memmove-backed shifts and returns its former position, or None if absent.
+pub fn KeyOrder.remove_copy<K: std.Copy + std.Eq + std.Hash>(mut order: KeyOrder<K>, key: K) -> Option<u64> {
+    let .Some(ticket) = order.ticket_of.remove(key) else {
+        return .None
+    }
+    let stale: u64 = order.positions[ticket]
+    let index: u64 = current_position(order, stale)
+    order.free.push(ticket)
+    if order.ticket_of.is_empty() {
+        order.clear()
+        return .Some(index)
+    }
+    if index == 0 {
+        order.head += 1
+        if order.head * 2 > order.keys.len() {
+            reclaim_head(mut order)
+        }
+    } else {
+        let slot: u64 = order.head + index
+        let _rk: Option<K> = (try { order.keys.remove_copy(slot)? }).ok()
+        let _rt: Option<u64> = (try { order.tickets.remove_copy(slot)? }).ok()
+    }
+    let slots: u64 = order.positions.len()
+    if order.removed_active {
+        fenwick_insert(mut order.removed_counts, stale)
+    } else if order.small_removed.len() < 16 {
+        order.small_removed.push(stale)
+    } else {
+        let need: u64 = slots + 1
+        order.removed_counts.clear()
+        order.removed_counts.reserve(need)
+        for _ in 0..need {
+            order.removed_counts.push(0u32)
+        }
+        for i in 0..order.small_removed.len() {
+            fenwick_insert(mut order.removed_counts, order.small_removed[i])
+        }
+        order.small_removed.clear()
+        fenwick_insert(mut order.removed_counts, stale)
+        order.removed_active = true
+    }
+    .Some(index)
 }
 
 /// Appends key (moving it to the end when already present) and returns its position.
@@ -279,15 +370,27 @@ pub fn KeyOrder.remove<K: std.Eq + std.Hash>(mut order: KeyOrder<K>, key: K) -> 
     } else {
         let slot: u64 = order.head + index
         let _rk: Option<K> = order.keys.try_remove(slot)
-        let _rt: Option<u64> = order.tickets.try_remove(slot)
+        let _rt: Option<u64> = (try { order.tickets.remove_copy(slot)? }).ok()
     }
-    let slots: u64 = order.len() + 1
-    let mut_rem: RemovedPositions = match std.mem.take(mut order.removed) {
-        .Some(r) => move r
-        .None => RemovedPositions.new(slots)
+    let slots: u64 = order.positions.len()
+    if order.removed_active {
+        fenwick_insert(mut order.removed_counts, stale)
+    } else if order.small_removed.len() < 16 {
+        order.small_removed.push(stale)
+    } else {
+        let need: u64 = slots + 1
+        order.removed_counts.clear()
+        order.removed_counts.reserve(need)
+        for _ in 0..need {
+            order.removed_counts.push(0u32)
+        }
+        for i in 0..order.small_removed.len() {
+            fenwick_insert(mut order.removed_counts, order.small_removed[i])
+        }
+        order.small_removed.clear()
+        fenwick_insert(mut order.removed_counts, stale)
+        order.removed_active = true
     }
-    mut_rem.insert(stale)
-    order.removed = .Some(move mut_rem)
     .Some(index)
 }
 

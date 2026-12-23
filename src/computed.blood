@@ -341,22 +341,13 @@ priv fn read_output_checked<T: std.Clone + std.Portable + std.Storable>(
     output: Signal<T>,
     stack: Vec<u64>,
 ) -> VersionedValue<T> fails { ReactiveError } {
-    let ro: ReadSignal<T> = output.read_only()
-    let res: Result<VersionedValue<T>, ReactiveError> = try { ro.read_versioned_checked(stack)? }
-    ReadSignal.close(move ro)
-    match res {
-        .Ok(vv) => vv
-        .Err(e) => fail e
-    }
+    output.read_versioned_checked_direct(stack)?
 }
 
 priv fn read_output_value<T: std.Clone + std.Portable + std.Storable>(
     output: Signal<T>,
 ) -> VersionedValue<T> {
-    let ro: ReadSignal<T> = output.read_only()
-    let vv: VersionedValue<T> = ro.read_versioned_value()
-    ReadSignal.close(move ro)
-    vv
+    output.read_versioned_direct()
 }
 
 pub fn Computed1.close<S1: std.Portable, T: std.Portable, F>(move c: Computed1<S1, T, F>) {
@@ -371,6 +362,9 @@ pub fn Computed1.close<S1: std.Portable, T: std.Portable, F>(move c: Computed1<S
 pub fn Computed1.get<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
     c: Computed1<S1, T, F>,
 ) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_value(c.output).value
+    }
     let stack: Vec<u64> = []
     let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
     vv.value
@@ -705,6 +699,9 @@ pub fn Computed2.values<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard
 pub fn Computed2.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
     c: Computed2<SrcA, SrcB, A, B, T, F>,
 ) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_value(c.output).value
+    }
     let stack: Vec<u64> = []
     let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
     vv.value
@@ -867,6 +864,9 @@ pub fn Computed3.changes<SrcA: ?Discard, SrcB: ?Discard, SrcC: ?Discard, A: ?Dis
 pub fn Computed3.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
     c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>,
 ) -> T fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_value(c.output).value
+    }
     let stack: Vec<u64> = []
     let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
     vv.value

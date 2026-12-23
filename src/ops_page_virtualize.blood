@@ -576,6 +576,120 @@ pub fn CachePage.last_response<K, T>(s: CachePage<K, T>) -> Option<PageResponse>
     s.last_response
 }
 
+priv fn update_one_window_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq>(
+    window_keys: [K],
+    mut cur_items: Map<K, T>,
+    all_items: Map<K, T>,
+    ck: K,
+    mut out: Vec<CacheChange<K, T>>,
+) {
+    if !cur_items.contains(ck) {
+        return
+    }
+    let n: u64 = window_keys.len()
+    let found_idx: Option<u64> = for idx in 0..n {
+        if window_keys[idx] == ck {
+            break .Some(idx)
+        }
+    } else { .None }
+    let .Some(idx) = found_idx else {
+        return
+    }
+    if all_items.get_cloned(ck) is .Some(next_val) {
+        let changed_prev: Option<T> = match cur_items.get_cloned(ck) {
+            .Some(cur_val) => {
+                if cur_val != next_val {
+                    .Some(move cur_val)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if changed_prev is .Some(prev_owned) {
+            let owned_k: K = clone_detached(ck)
+            cur_items.insert(owned_k.clone(), next_val.clone())
+            out.push(.Update {
+                key: move owned_k,
+                current: move next_val,
+                previous: move prev_owned,
+                current_index: .Some(idx),
+                previous_index: .Some(idx),
+            })
+        }
+    }
+}
+
+priv fn update_same_window_for_changes<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq>(
+    window_keys: [K],
+    mut cur_items: Map<K, T>,
+    all_items: Map<K, T>,
+    changes: [CacheChange<K, T>],
+    mut out: Vec<CacheChange<K, T>>,
+) {
+    if changes.len() > 4 {
+        update_same_window_values(window_keys, mut cur_items, all_items, mut out)
+        return
+    }
+    for ch in changes {
+        match ch {
+            .Add { key, .. } => update_one_window_key(window_keys, mut cur_items, all_items, key, mut out)
+            .Update { key, .. } => update_one_window_key(window_keys, mut cur_items, all_items, key, mut out)
+            .Refresh { key, .. } => update_one_window_key(window_keys, mut cur_items, all_items, key, mut out)
+            .Move { key, .. } => update_one_window_key(window_keys, mut cur_items, all_items, key, mut out)
+            _ => {
+                update_same_window_values(window_keys, mut cur_items, all_items, mut out)
+                return
+            }
+        }
+    }
+}
+
+priv fn cache_page_recompute_into_changes<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePage<K, T>,
+    source_version: Option<u64>,
+    changes: [CacheChange<K, T>],
+    mut out: Vec<CacheChange<K, T>>,
+) -> Option<PageResponse> {
+    let .Some(req) = s.request else {
+        return .None
+    }
+    if !s.loaded {
+        return .None
+    }
+    let before: u64 = out.len()
+    let win_len: u64 = if keys_match_window(s.order, req.start_index(), req.end_index(), s.window_keys.view_of()) {
+        update_same_window_for_changes(s.window_keys.view_of(), mut s.window_items, s.all, changes, mut out)
+        s.window_keys.len()
+    } else {
+        copy_key_window(s.order, req.start_index(), req.end_index(), mut s.scratch_next_keys)
+        diff_key_window_into(
+            mut s.window_keys,
+            mut s.window_items,
+            s.scratch_next_keys.view_of(),
+            s.all,
+            mut s.scratch_next_set,
+            mut s.scratch_removed,
+            mut out,
+        )
+        let n: u64 = s.scratch_next_keys.len()
+        s.scratch_next_keys.clear()
+        n
+    }
+    let resp: PageResponse = PageResponse.compute(
+        win_len,
+        req.page,
+        s.order.len(),
+        req.size,
+    )
+    if out.len() == before && s.last_response == .Some(resp) {
+        return .None
+    }
+    s.last_response = .Some(resp)
+    s.version = next_window_version(s.version, source_version)
+    .Some(resp)
+}
+
 priv fn cache_page_recompute_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut s: CachePage<K, T>,
     source_version: Option<u64>,
@@ -636,15 +750,25 @@ pub fn CachePage.set_request<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
     }
 }
 
+/// Applies a borrowed slice of keyed changes into caller-provided out buffer (zero steady-state allocs).
+pub fn CachePage.apply_slice_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut s: CachePage<K, T>,
+    changes: [CacheChange<K, T>],
+    version: u64,
+    mut out: Vec<CacheChange<K, T>>,
+) -> Option<PageResponse> {
+    apply_cache_changes(mut s.all, mut s.order, changes)
+    s.loaded = true
+    cache_page_recompute_into_changes(mut s, .Some(version), changes, mut out)
+}
+
 /// Applies a keyed batch into caller-provided out buffer (zero steady-state allocs).
 pub fn CachePage.apply_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut s: CachePage<K, T>,
     batch: ChangeSet<CacheChange<K, T>>,
     mut out: Vec<CacheChange<K, T>>,
 ) -> Option<PageResponse> {
-    apply_cache_changes(mut s.all, mut s.order, batch.changes.view_of())
-    s.loaded = true
-    cache_page_recompute_into(mut s, .Some(batch.version), mut out)
+    s.apply_slice_into(batch.changes.view_of(), batch.version, mut out)
 }
 
 pub fn CachePage.apply_keyed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
