@@ -1,0 +1,172 @@
+namespace breactive
+
+@derive(Eq, Hash, Show)
+priv struct DocPerson {
+    id: u64
+    name: str
+    score: u64
+}
+
+priv fn doc_person_id(p: DocPerson) -> u64 { p.id }
+priv fn doc_person_score(p: DocPerson) -> u64 { p.score }
+priv fn doc_ge_50(x: u64) -> bool { x >= 50 }
+priv fn doc_desc(a: u64, b: u64) -> Ordering { b.cmp(a) }
+priv fn doc_noop_ok() -> Result<(), CommandError> { .Ok(()) }
+
+@derive(Copy)
+priv struct DocMultiply {}
+
+impl Combiner2<u64, u64, u64> for DocMultiply {
+    fn combine(s: DocMultiply, a: u64, b: u64) -> u64 {
+        let _s: DocMultiply = s
+        a * b
+    }
+}
+
+@derive(Copy)
+priv struct DocScoreAtLeast {
+    min_score: u64
+}
+
+impl Predicate<DocPerson> for DocScoreAtLeast {
+    fn matches(s: DocScoreAtLeast, item: DocPerson) -> bool {
+        item.score >= s.min_score
+    }
+}
+
+@derive(Copy)
+priv struct DocByScoreAsc {}
+
+impl Comparer<DocPerson> for DocByScoreAsc {
+    fn cmp_items(s: DocByScoreAsc, a: DocPerson, b: DocPerson) -> Ordering {
+        let _s: DocByScoreAsc = s
+        a.score.cmp(b.score)
+    }
+}
+
+test "doc example: README & index.md signals and computed" {
+    let price: Signal<u64> = Signal.new(1250u64)
+    let qty: Signal<u64> = Signal.new(4u64)
+    let total: Computed2<ReadSignal<u64>, ReadSignal<u64>, u64, u64, u64, DocMultiply> =
+        Computed2.from_signals(price.read_only(), qty.read_only(), DocMultiply {})
+    let t1: Result<u64, ReactiveError> = try { total.get()? }
+    assert t1 is .Ok(5000)
+
+    let _ch: Option<SignalChange<u64>> = qty.set(2u64)
+    let t2: Result<u64, ReactiveError> = try { total.get()? }
+    assert t2 is .Ok(2500)
+
+    Computed2.close_signals(move total)
+    Signal.close(move qty)
+    Signal.close(move price)
+}
+
+test "doc example: README & index.md command enablement" {
+    let ready: Signal<bool> = Signal.new(false)
+    let send: Command = Command.with_can_execute(ready.read_only())
+    assert (try { send.execute(doc_noop_ok)? }) is .Err(CommandError.Disabled)
+    let _c = ready.set(true)
+    assert (try { send.execute(doc_noop_ok)? }) is .Ok(_)
+    let st_sig: ReadSignal<CommandState> = send.state()
+    assert st_sig.get() is .Succeeded
+    ReadSignal.close(move st_sig)
+    Command.close(move send)
+    Signal.close(move ready)
+}
+
+test "doc example: README & index.md source list filter and sort" {
+    let scores: SourceList<u64> = SourceList.new([42u64, 7u64, 99u64])
+    let conn_res: Result<ListConnection<u64>, CollectionError> = try { scores.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceList.close(move scores)
+        assert false
+        return
+    }
+    let filt: ListFilterPipe<ListConnection<u64>, u64, FnPredicate<u64>> = ListFilterPipe.from_fn(move conn, doc_ge_50)
+    let sorted: ListSortPipe<ListFilterPipe<ListConnection<u64>, u64, FnPredicate<u64>>, u64, FnComparer<u64>> =
+        ListSortPipe.new(move filt, FnComparer.new(doc_desc))
+    let view: ObservableListView<u64, ListSortPipe<ListFilterPipe<ListConnection<u64>, u64, FnPredicate<u64>>, u64, FnComparer<u64>>> =
+        ObservableListView.new(move sorted)
+
+    let _e1 = try {
+        scores.edit { mut list =>
+            list.push(65u64)
+            list.push(12u64)
+            let _rm = list.remove(1)
+        }?
+    }
+    let items_res: Result<Vec<u64>, CollectionError> = try { view.items()? }
+    assert items_res is .Ok(vs) && vs.len() == 2 && vs[0] == 99 && vs[1] == 65
+
+    let s_back: ListSortPipe<ListFilterPipe<ListConnection<u64>, u64, FnPredicate<u64>>, u64, FnComparer<u64>> =
+        ObservableListView.into_pipe(move view)
+    let f_back: ListFilterPipe<ListConnection<u64>, u64, FnPredicate<u64>> = ListSortPipe.into_upstream(move s_back)
+    ListFilterPipe.close(move f_back, { move c => ListConnection.close(move c) })
+    SourceList.close(move scores)
+}
+
+test "doc example: README & index.md cache filter sort page pipeline" {
+    let people: SourceCache<u64, DocPerson> = SourceCache.new<u64, DocPerson>()
+    let _seed = try {
+        people.add_or_update_range([
+            DocPerson { id: 1, name: "Grace", score: 90 },
+            DocPerson { id: 2, name: "Ada", score: 95 },
+            DocPerson { id: 3, name: "Bob", score: 20 },
+        ], doc_person_id)?
+    }
+    let conn_res: Result<CacheConnection<u64, DocPerson>, CollectionError> = try { people.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move people)
+        assert false
+        return
+    }
+    let filt: CacheFilterPipe<CacheConnection<u64, DocPerson>, u64, DocPerson, DocScoreAtLeast> =
+        CacheFilterPipe.new(move conn, DocScoreAtLeast { min_score: 50 })
+    let srt: CacheKeyedSortPipe<CacheFilterPipe<CacheConnection<u64, DocPerson>, u64, DocPerson, DocScoreAtLeast>, u64, DocPerson, DocByScoreAsc> =
+        CacheKeyedSortPipe.new(move filt, DocByScoreAsc {})
+    let view: ObservableCacheView<u64, DocPerson, CacheKeyedSortPipe<CacheFilterPipe<CacheConnection<u64, DocPerson>, u64, DocPerson, DocScoreAtLeast>, u64, DocPerson, DocByScoreAsc>> =
+        ObservableCacheView.new(move srt)
+    let keys_res: Result<Vec<u64>, CollectionError> = try { view.keys()? }
+    assert keys_res is .Ok(ks) && ks.len() == 2 && ks[0] == 1 && ks[1] == 2
+
+    let s_back: CacheKeyedSortPipe<CacheFilterPipe<CacheConnection<u64, DocPerson>, u64, DocPerson, DocScoreAtLeast>, u64, DocPerson, DocByScoreAsc> =
+        ObservableCacheView.into_pipe(move view)
+    let f_back: CacheFilterPipe<CacheConnection<u64, DocPerson>, u64, DocPerson, DocScoreAtLeast> =
+        CacheKeyedSortPipe.into_upstream(move s_back)
+    CacheFilterPipe.close(move f_back, { move c => CacheConnection.close(move c) })
+    SourceCache.close(move people)
+}
+
+test "doc example: index.md ManualScheduler virtual-clock debounce" {
+    let clock: ManualClock = ManualClock.new()
+    let clock_state: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move clock_state) } {
+        let deb: DebouncePipe<VecValuePipe<str>, str> = DebouncePipe.new(VecValuePipe.from_vec(["r"]), 300_000_000)
+        let _p1 = try { deb.poll()? }
+        let _a1 = clock.advance_ns(100_000_000)
+        let early: Vec<u64> = clock.advance_ns(100_000_000)
+        assert_eq_u64(early.len(), 0)
+        let fired: Vec<u64> = clock.advance_ns(100_000_000)
+        assert_eq_u64(fired.len(), 1)
+        let emitted: Option<str> = deb.fire(fired[0])
+        assert emitted is .Some(s) && s == "r"
+        deb.close()
+    }
+    ManualClock.close(move clock)
+}
+
+test "doc example: Numeric Neumaier sum and Diagnostics.Live" {
+    let sum_state: ListSumState<f64> = ListSumState.new<f64>(0.0f64)
+    let batch: ChangeSet<ListChange<f64>> = ChangeSet.new([
+        .AddRange { index: 0, items: [1.0e12f64, 1.0f64, -1.0e12f64] },
+    ], 1)
+    let _out = sum_state.apply_changes_with(batch.changes.view_of(), { x => x })
+    assert sum_state.current() == 1.0f64
+
+    provide { Diagnostics.Live } {
+        Diagnostics.record_change_batch(3, 0, 0, 0, 0)
+        let snap: DiagnosticsSnapshot = Diagnostics.snapshot()
+        assert_eq_u64(snap.adds, 3)
+        assert_eq_u64(snap.batches, 1)
+    }
+}

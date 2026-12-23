@@ -30,6 +30,65 @@ priv fn copy_slice_window<T: std.Clone>(src: [T], start: u64, end: u64, mut dst:
     }
 }
 
+priv fn keys_match_window<K: std.Eq>(
+    order: KeyOrder<K>,
+    start: u64,
+    end: u64,
+    window_keys: [K],
+) -> bool {
+    let keys: [K] = order.as_slice()
+    let n: u64 = keys.len()
+    let expected_len: u64 = if start >= n || end <= start {
+        0
+    } else {
+        let clamped_end: u64 = if end < n { end } else { n }
+        clamped_end - start
+    }
+    if expected_len != window_keys.len() {
+        return false
+    }
+    for offset in 0..expected_len {
+        if keys[start + offset] != window_keys[offset] {
+            break false
+        }
+    } else { true }
+}
+
+priv fn update_same_window_values<K: std.Clone + std.Eq + std.Hash, T: std.Clone + std.Eq>(
+    window_keys: [K],
+    mut cur_items: Map<K, T>,
+    all_items: Map<K, T>,
+    mut out: Vec<CacheChange<K, T>>,
+) {
+    let n: u64 = window_keys.len()
+    for idx in 0..n {
+        let wk: view K = window_keys[idx]
+        if all_items.get_cloned(wk) is .Some(next_val) {
+            let changed_prev: Option<T> = match cur_items.get_cloned(wk) {
+                .Some(cur_val) => {
+                    if cur_val != next_val {
+                        .Some(move cur_val)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            if changed_prev is .Some(prev_owned) {
+                let owned_k: K = wk.to_owned()
+                cur_items.insert(owned_k.clone(), next_val.clone())
+                out.push(.Update {
+                    key: move owned_k,
+                    current: move next_val,
+                    previous: move prev_owned,
+                    current_index: .Some(idx),
+                    previous_index: .Some(idx),
+                })
+            }
+        }
+    }
+}
+
 priv fn copy_key_window<K: std.Clone + std.Storable>(order: KeyOrder<K>, start: u64, end: u64, mut dst: Vec<K>) {
     dst.clear()
     let n: u64 = order.len()
@@ -44,7 +103,7 @@ priv fn copy_key_window<K: std.Clone + std.Storable>(order: KeyOrder<K>, start: 
     }
 }
 
-priv fn diff_key_window_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+priv fn diff_key_window_into<K: std.Clone + std.Eq + std.Hash, T: std.Clone + std.Eq>(
     mut cur_keys: Vec<K>,
     mut cur_items: Map<K, T>,
     next_keys: [K],
@@ -82,8 +141,7 @@ priv fn diff_key_window_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
     let next_len: u64 = next_keys.len()
     for target_idx in 0..next_len {
         let nk: view K = next_keys[target_idx]
-        let next_val_opt: Option<view T> = all_items.get_view(nk)
-        if next_val_opt is .Some(next_val) {
+        if all_items.get_cloned(nk) is .Some(next_val) {
             let found_opt: Option<u64> = for j in target_idx..cur_keys.len() {
                 if cur_keys[j] == nk {
                     break .Some(j)
@@ -95,30 +153,29 @@ priv fn diff_key_window_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
                         if cur_keys.try_remove(prev_idx) is .Some(mk) {
                             insert_window_vec(mut cur_keys, target_idx, move mk)
                             out.push(.Move {
-                                key: clone_detached(nk),
-                                current: clone_detached(next_val),
+                                key: nk.to_owned(),
+                                current: next_val.clone(),
                                 current_index: target_idx,
                                 previous_index: prev_idx,
                             })
                         }
                     }
-                    let prev_owned_opt: Option<T> = match cur_items.get_view(nk) {
+                    let changed_prev: Option<T> = match cur_items.get_cloned(nk) {
                         .Some(cur_val) => {
                             if cur_val != next_val {
-                                .Some(clone_detached(cur_val))
+                                .Some(move cur_val)
                             } else {
                                 .None
                             }
                         }
                         .None => .None
                     }
-                    if prev_owned_opt is .Some(prev_owned) {
-                        let owned_k: K = clone_detached(nk)
-                        let owned_v: T = clone_detached(next_val)
-                        cur_items.insert(owned_k.clone(), owned_v.clone())
+                    if changed_prev is .Some(prev_owned) {
+                        let owned_k: K = nk.to_owned()
+                        cur_items.insert(owned_k.clone(), next_val.clone())
                         out.push(.Update {
                             key: move owned_k,
-                            current: move owned_v,
+                            current: move next_val,
                             previous: move prev_owned,
                             current_index: .Some(target_idx),
                             previous_index: .Some(target_idx),
@@ -126,13 +183,12 @@ priv fn diff_key_window_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
                     }
                 }
                 .None => {
-                    let owned_k: K = clone_detached(nk)
-                    let owned_v: T = clone_detached(next_val)
+                    let owned_k: K = nk.to_owned()
                     insert_window_vec(mut cur_keys, target_idx, owned_k.clone())
-                    cur_items.insert(owned_k.clone(), owned_v.clone())
+                    cur_items.insert(owned_k.clone(), next_val.clone())
                     out.push(.Add {
                         key: move owned_k,
-                        current: move owned_v,
+                        current: move next_val,
                         current_index: .Some(target_idx),
                     })
                 }
@@ -532,23 +588,30 @@ priv fn cache_page_recompute_into<K: std.Clone + std.Eq + std.Hash + std.Storabl
         return .None
     }
     let before: u64 = out.len()
-    copy_key_window(s.order, req.start_index(), req.end_index(), mut s.scratch_next_keys)
-    diff_key_window_into(
-        mut s.window_keys,
-        mut s.window_items,
-        s.scratch_next_keys.view_of(),
-        s.all,
-        mut s.scratch_next_set,
-        mut s.scratch_removed,
-        mut out,
-    )
+    let win_len: u64 = if keys_match_window(s.order, req.start_index(), req.end_index(), s.window_keys.view_of()) {
+        update_same_window_values(s.window_keys.view_of(), mut s.window_items, s.all, mut out)
+        s.window_keys.len()
+    } else {
+        copy_key_window(s.order, req.start_index(), req.end_index(), mut s.scratch_next_keys)
+        diff_key_window_into(
+            mut s.window_keys,
+            mut s.window_items,
+            s.scratch_next_keys.view_of(),
+            s.all,
+            mut s.scratch_next_set,
+            mut s.scratch_removed,
+            mut out,
+        )
+        let n: u64 = s.scratch_next_keys.len()
+        s.scratch_next_keys.clear()
+        n
+    }
     let resp: PageResponse = PageResponse.compute(
-        s.scratch_next_keys.len(),
+        win_len,
         req.page,
         s.order.len(),
         req.size,
     )
-    s.scratch_next_keys.clear()
     if out.len() == before && s.last_response == .Some(resp) {
         return .None
     }
@@ -673,22 +736,29 @@ priv fn cache_virt_recompute_into<K: std.Clone + std.Eq + std.Hash + std.Storabl
         return .None
     }
     let before: u64 = out.len()
-    copy_key_window(s.order, req.start, req.end_index(), mut s.scratch_next_keys)
-    diff_key_window_into(
-        mut s.window_keys,
-        mut s.window_items,
-        s.scratch_next_keys.view_of(),
-        s.all,
-        mut s.scratch_next_set,
-        mut s.scratch_removed,
-        mut out,
-    )
+    let win_len: u64 = if keys_match_window(s.order, req.start, req.end_index(), s.window_keys.view_of()) {
+        update_same_window_values(s.window_keys.view_of(), mut s.window_items, s.all, mut out)
+        s.window_keys.len()
+    } else {
+        copy_key_window(s.order, req.start, req.end_index(), mut s.scratch_next_keys)
+        diff_key_window_into(
+            mut s.window_keys,
+            mut s.window_items,
+            s.scratch_next_keys.view_of(),
+            s.all,
+            mut s.scratch_next_set,
+            mut s.scratch_removed,
+            mut out,
+        )
+        let n: u64 = s.scratch_next_keys.len()
+        s.scratch_next_keys.clear()
+        n
+    }
     let resp: VirtualResponse = VirtualResponse.new(
-        s.scratch_next_keys.len(),
+        win_len,
         req.start,
         s.order.len(),
     )
-    s.scratch_next_keys.clear()
     if out.len() == before && s.last_response == .Some(resp) {
         return .None
     }

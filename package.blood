@@ -7,5 +7,6 @@ Package {
     batches: [
         Batch { name: "breactive", include: ["src/*.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["tests/*.blood"] }
+        Batch { name: "benches", marks: [.Leaf], include: ["benches/*.blood"] }
     ]
 }

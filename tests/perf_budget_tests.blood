@@ -1,0 +1,440 @@
+namespace breactive
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PerfRow {
+    id: u64
+    group: u64
+    score: u64
+}
+
+@derive(Copy)
+priv struct PerfAddOne {}
+
+impl ComputedMapper<u64, u64> for PerfAddOne {
+    fn map_value(s: PerfAddOne, value: u64) -> u64 {
+        let _s: PerfAddOne = s
+        value + 1
+    }
+}
+
+priv fn perf_keep_even(row: PerfRow) -> bool {
+    row.score % 2 == 0
+}
+
+priv fn perf_cmp_score(a: PerfRow, b: PerfRow) -> Ordering {
+    a.score.cmp(b.score)
+}
+
+priv fn perf_eq_u64(a: u64, b: u64) -> bool {
+    a == b
+}
+
+priv fn perf_row_group(row: PerfRow) -> u64 {
+    row.group
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cache_filter_step(
+    mut filt: CacheFilter<u64, PerfRow>,
+    move batch: ChangeSet<CacheChange<u64, PerfRow>>,
+) -> u64 {
+    filt.apply_into(move batch, perf_keep_even)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cache_sort_step(
+    mut sorter: CacheKeyedSort<u64, PerfRow>,
+    batch: ChangeSet<CacheChange<u64, PerfRow>>,
+    mut out: Vec<CacheChange<u64, PerfRow>>,
+) -> bool {
+    sorter.apply_keyed_into(batch, perf_cmp_score, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cache_page_step(
+    mut pager: CachePage<u64, PerfRow>,
+    batch: ChangeSet<CacheChange<u64, PerfRow>>,
+    mut out: Vec<CacheChange<u64, PerfRow>>,
+) -> Option<PageResponse> {
+    pager.apply_into(batch, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cache_group_step(
+    mut grp: CacheGroup<u64, PerfRow, u64>,
+    move batch: ChangeSet<CacheChange<u64, PerfRow>>,
+    mut out: Vec<CacheChange<u64, LiveCacheGroup<u64, PerfRow, u64>>>,
+) -> u64 {
+    grp.apply_into(move batch, mut out, perf_row_group)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_cache_join_step(
+    mut jn: CacheJoin<u64, PerfRow, u64, u64>,
+    batch: ChangeSet<CacheChange<u64, PerfRow>>,
+    mut out: Vec<CacheChange<u64, u64>>,
+) -> u64 {
+    jn.apply_left_into(batch, mut out) { _k, l_opt, r_opt =>
+        match l_opt {
+            .Some(l) => match r_opt {
+                .Some(r) => .Some(l.score + r)
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_list_diff_step(
+    old_slice: [u64],
+    new_slice: [u64],
+    mut ws: ListDiffWorkspace,
+    mut out: Vec<ListChange<u64>>,
+) -> u64 {
+    diff_list_by_with(old_slice, new_slice, mut ws, mut out, perf_eq_u64)
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_computed_fresh_read(c: Computed1<u64, u64, PerfAddOne>) -> u64 fails { ReactiveError } {
+    c.get()?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_change_pipe_idle(mut conn: CacheConnection<u64, PerfRow>) -> bool fails { CollectionError } {
+    let pending: bool = ChangePipe.has_pending(conn)
+    let polled: Vec<ChangeSet<CacheChange<u64, PerfRow>>> = ChangePipe.poll_changes(mut conn)?
+    !pending && polled.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_delivery_single_move_u64(
+    q: DeliveryQueue<u64>,
+    m: DeliveryMailbox<u64>,
+    val: u64,
+) -> u64 {
+    q.push(val)
+    m.pop() ?? 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_delivery_single_move_str(
+    q: DeliveryQueue<str>,
+    m: DeliveryMailbox<str>,
+    move payload: str,
+) -> u64 {
+    q.push(move payload)
+    match m.pop() {
+        .Some(s) => s.len()
+        .None => 0
+    }
+}
+
+priv fn perf_make_rows_batch(count: u64, version: u64) -> ChangeSet<CacheChange<u64, PerfRow>> {
+    let changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(count)
+    for i in 0..count {
+        let row: PerfRow = PerfRow { id: i, group: i % 4, score: i * 10 }
+        changes.push(.Add { key: i, current: row, current_index: .Some(i) })
+    }
+    ChangeSet.new(move changes, version)
+}
+
+test "perf budget: CacheFilter steady-state update allocates 0 bytes" {
+    let filt: CacheFilter<u64, PerfRow> = CacheFilter.with_capacity<u64, PerfRow>(64)
+    let init_batch: ChangeSet<CacheChange<u64, PerfRow>> = perf_make_rows_batch(16, 1)
+    let _init_n: u64 = filt.apply_into(move init_batch, perf_keep_even)
+
+    let warm_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    warm_changes.push(.Update {
+        key: 4,
+        current: PerfRow { id: 4, group: 0, score: 42 },
+        previous: PerfRow { id: 4, group: 0, score: 40 },
+        current_index: .Some(4),
+        previous_index: .Some(4),
+    })
+    let warm_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move warm_changes, 2)
+    let _w: u64 = filt.apply_into(move warm_batch, perf_keep_even)
+
+    let step_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    step_changes.push(.Update {
+        key: 4,
+        current: PerfRow { id: 4, group: 0, score: 44 },
+        previous: PerfRow { id: 4, group: 0, score: 42 },
+        current_index: .Some(4),
+        previous_index: .Some(4),
+    })
+    let step_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move step_changes, 3)
+
+    let before: u64 = std.perf.heap_allocs()
+    let emitted: u64 = budget_cache_filter_step(mut filt, move step_batch)
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert_eq_u64(emitted, 1)
+    assert_eq_u64(filt.filtered_count(), 16)
+}
+
+test "perf budget: CacheKeyedSort steady-state update allocates 0 bytes" {
+    let sorter: CacheKeyedSort<u64, PerfRow> = CacheKeyedSort.new<u64, PerfRow>()
+    sorter.reserve(64)
+    let out: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(64)
+    let init_batch: ChangeSet<CacheChange<u64, PerfRow>> = perf_make_rows_batch(16, 1)
+    assert sorter.apply_keyed_into(init_batch, perf_cmp_score, mut out)
+    out.clear()
+
+    let warm_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    warm_changes.push(.Update {
+        key: 4,
+        current: PerfRow { id: 4, group: 0, score: 55 },
+        previous: PerfRow { id: 4, group: 0, score: 40 },
+        current_index: .Some(4),
+        previous_index: .Some(4),
+    })
+    let warm_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move warm_changes, 2)
+    assert sorter.apply_keyed_into(warm_batch, perf_cmp_score, mut out)
+    out.clear()
+
+    let step_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    step_changes.push(.Update {
+        key: 4,
+        current: PerfRow { id: 4, group: 0, score: 65 },
+        previous: PerfRow { id: 4, group: 0, score: 55 },
+        current_index: .Some(4),
+        previous_index: .Some(4),
+    })
+    let step_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move step_changes, 3)
+
+    let before: u64 = std.perf.heap_allocs()
+    let changed: bool = budget_cache_sort_step(mut sorter, step_batch, mut out)
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert changed
+    assert_eq_u64(out.len(), 1)
+    assert_eq_u64(sorter.len(), 16)
+}
+
+test "perf budget: CachePage steady-state update allocates 0 bytes" {
+    let pager: CachePage<u64, PerfRow> = CachePage.with_request<u64, PerfRow>(PageRequest.new(0, 8))
+    pager.reserve(64, 16)
+    let out: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(32)
+    let init_batch: ChangeSet<CacheChange<u64, PerfRow>> = perf_make_rows_batch(16, 1)
+    let _r0: Option<PageResponse> = pager.apply_into(init_batch, mut out)
+    out.clear()
+
+    let warm_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    warm_changes.push(.Update {
+        key: 2,
+        current: PerfRow { id: 2, group: 2, score: 25 },
+        previous: PerfRow { id: 2, group: 2, score: 20 },
+        current_index: .Some(2),
+        previous_index: .Some(2),
+    })
+    let warm_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move warm_changes, 2)
+    let _r1: Option<PageResponse> = pager.apply_into(warm_batch, mut out)
+    out.clear()
+
+    let step_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    step_changes.push(.Update {
+        key: 2,
+        current: PerfRow { id: 2, group: 2, score: 29 },
+        previous: PerfRow { id: 2, group: 2, score: 25 },
+        current_index: .Some(2),
+        previous_index: .Some(2),
+    })
+    let step_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move step_changes, 3)
+
+    let before: u64 = std.perf.heap_allocs()
+    let resp: Option<PageResponse> = budget_cache_page_step(mut pager, step_batch, mut out)
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert resp is .Some(_)
+    assert_eq_u64(out.len(), 1)
+}
+
+test "perf budget: CacheGroup steady-state update allocates 0 bytes" {
+    let grp: CacheGroup<u64, PerfRow, u64> = CacheGroup.with_capacity<u64, PerfRow, u64>(64)
+    grp.reserve_scratch(64)
+    let out: Vec<CacheChange<u64, LiveCacheGroup<u64, PerfRow, u64>>> = Vec.with_capacity<CacheChange<u64, LiveCacheGroup<u64, PerfRow, u64>>>(16)
+    let init_batch: ChangeSet<CacheChange<u64, PerfRow>> = perf_make_rows_batch(16, 1)
+    let _n0: u64 = grp.apply_into(move init_batch, mut out, perf_row_group)
+    grp.reserve_scratch(64)
+    out.clear()
+
+    let warm_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    warm_changes.push(.Update {
+        key: 4,
+        current: PerfRow { id: 4, group: 0, score: 42 },
+        previous: PerfRow { id: 4, group: 0, score: 40 },
+        current_index: .Some(4),
+        previous_index: .Some(4),
+    })
+    let warm_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move warm_changes, 2)
+    let _n1: u64 = grp.apply_into(move warm_batch, mut out, perf_row_group)
+    out.clear()
+
+    let step_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    step_changes.push(.Update {
+        key: 4,
+        current: PerfRow { id: 4, group: 0, score: 44 },
+        previous: PerfRow { id: 4, group: 0, score: 42 },
+        current_index: .Some(4),
+        previous_index: .Some(4),
+    })
+    let step_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move step_changes, 3)
+
+    let before: u64 = std.perf.heap_allocs()
+    let _n2: u64 = budget_cache_group_step(mut grp, move step_batch, mut out)
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert_eq_u64(grp.group_count(), 4)
+    assert_eq_u64(grp.item_count(), 16)
+}
+
+test "perf budget: CacheJoin steady-state update allocates 0 bytes" {
+    let jn: CacheJoin<u64, PerfRow, u64, u64> = CacheJoin.with_capacity<u64, PerfRow, u64, u64>(.Inner, 64)
+    jn.reserve_scratch(64)
+    let out: Vec<CacheChange<u64, u64>> = Vec.with_capacity<CacheChange<u64, u64>>(64)
+    let left_init: ChangeSet<CacheChange<u64, PerfRow>> = perf_make_rows_batch(16, 1)
+    let right_changes: Vec<CacheChange<u64, u64>> = Vec.with_capacity<CacheChange<u64, u64>>(16)
+    for i in 0..16 {
+        right_changes.push(.Add { key: i, current: i * 100, current_index: .Some(i) })
+    }
+    let right_init: ChangeSet<CacheChange<u64, u64>> = ChangeSet.new(move right_changes, 1)
+    let _nl: u64 = jn.apply_left_into(left_init, mut out) { _k, l_opt, r_opt =>
+        match l_opt {
+            .Some(l) => match r_opt {
+                .Some(r) => .Some(l.score + r)
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let _nr: u64 = jn.apply_right_into(right_init, mut out) { _k, l_opt, r_opt =>
+        match l_opt {
+            .Some(l) => match r_opt {
+                .Some(r) => .Some(l.score + r)
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    out.clear()
+
+    let warm_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    warm_changes.push(.Update {
+        key: 3,
+        current: PerfRow { id: 3, group: 3, score: 31 },
+        previous: PerfRow { id: 3, group: 3, score: 30 },
+        current_index: .Some(3),
+        previous_index: .Some(3),
+    })
+    let warm_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move warm_changes, 2)
+    let _nw: u64 = jn.apply_left_into(warm_batch, mut out) { _k, l_opt, r_opt =>
+        match l_opt {
+            .Some(l) => match r_opt {
+                .Some(r) => .Some(l.score + r)
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    out.clear()
+
+    let step_changes: Vec<CacheChange<u64, PerfRow>> = Vec.with_capacity<CacheChange<u64, PerfRow>>(1)
+    step_changes.push(.Update {
+        key: 3,
+        current: PerfRow { id: 3, group: 3, score: 32 },
+        previous: PerfRow { id: 3, group: 3, score: 31 },
+        current_index: .Some(3),
+        previous_index: .Some(3),
+    })
+    let step_batch: ChangeSet<CacheChange<u64, PerfRow>> = ChangeSet.new(move step_changes, 3)
+
+    let before: u64 = std.perf.heap_allocs()
+    let emitted: u64 = budget_cache_join_step(mut jn, step_batch, mut out)
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert_eq_u64(emitted, 1)
+    assert_eq_u64(jn.len(), 16)
+}
+
+test "perf budget: edit_diff steady-state allocates 0 bytes" {
+    let old_vec: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let new_vec: Vec<u64> = [1, 2, 3, 99, 5, 6, 7, 8, 9, 10, 11, 12, 42, 14, 15, 16]
+    let ws: ListDiffWorkspace = ListDiffWorkspace.new()
+    let out: Vec<ListChange<u64>> = Vec.with_capacity<ListChange<u64>>(16)
+    diff_list_by_with(old_vec.view_of(), new_vec.view_of(), mut ws, mut out, perf_eq_u64)
+    out.clear()
+
+    let before: u64 = std.perf.heap_allocs()
+    let changed: u64 = budget_list_diff_step(old_vec.view_of(), new_vec.view_of(), mut ws, mut out)
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert_eq_u64(changed, 2)
+}
+
+test "perf budget: Computed unchanged-epoch read allocates 0 bytes" {
+    let sig: Signal<u64> = Signal.new(10u64)
+    let ro: ReadSignal<u64> = sig.read_only()
+    let comp: Computed1<u64, u64, PerfAddOne> = Computed1.new(move ro, PerfAddOne {})
+    let warm: Result<u64, ReactiveError> = try { comp.get()? }
+    assert warm is .Ok(wv) && wv == 11
+    assert comp.is_verified_fresh()
+
+    let before: u64 = std.perf.heap_allocs()
+    let got: Result<u64, ReactiveError> = try { budget_computed_fresh_read(comp)? }
+    let delta: u64 = std.perf.heap_allocs() - before
+    Computed1.close(move comp)
+    Signal.close(move sig)
+    assert_eq_u64(delta, 0)
+    assert got is .Ok(v) && v == 11
+}
+
+test "perf budget: ChangePipe empty pending_count check allocates 0 bytes" {
+    let cache: SourceCache<u64, PerfRow> = SourceCache.new<u64, PerfRow>()
+    let conn_res: Result<CacheConnection<u64, PerfRow>, CollectionError> = try { cache.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move cache)
+        assert false
+        return
+    }
+    let snap_res: Result<Vec<ChangeSet<CacheChange<u64, PerfRow>>>, CollectionError> = try { ChangePipe.poll_changes(mut conn)? }
+    assert snap_res is .Ok(_)
+    assert !ChangePipe.has_pending(conn)
+
+    let before: u64 = std.perf.heap_allocs()
+    let idle_res: Result<bool, CollectionError> = try { budget_change_pipe_idle(mut conn)? }
+    let delta: u64 = std.perf.heap_allocs() - before
+    CacheConnection.close(move conn)
+    SourceCache.close(move cache)
+    assert_eq_u64(delta, 0)
+    assert idle_res is .Ok(true)
+}
+
+test "perf budget: DeliveryQueue 1-sub direct move allocates 0 bytes" {
+    let q_u: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m_u: DeliveryMailbox<u64> = q_u.subscribe()
+    q_u.push(1u64)
+    let _wu: u64 = m_u.pop() ?? 0
+    let before_u: u64 = std.perf.heap_allocs()
+    let got_u: u64 = budget_delivery_single_move_u64(q_u, m_u, 77u64)
+    let delta_u: u64 = std.perf.heap_allocs() - before_u
+    assert_eq_u64(delta_u, 0)
+    assert_eq_u64(got_u, 77)
+    DeliveryMailbox.close(move m_u)
+    DeliveryQueue.close(move q_u)
+
+    let q_s: DeliveryQueue<str> = DeliveryQueue.new<str>()
+    let m_s: DeliveryMailbox<str> = q_s.subscribe()
+    let warm: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    q_s.push(move warm)
+    let _ws: Option<str> = m_s.pop()
+    let payload: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let before_s: u64 = std.perf.heap_allocs()
+    let got_len: u64 = budget_delivery_single_move_str(q_s, m_s, move payload)
+    let delta_s: u64 = std.perf.heap_allocs() - before_s
+    assert_eq_u64(delta_s, 0)
+    assert_eq_u64(got_len, 36)
+    DeliveryMailbox.close(move m_s)
+    DeliveryQueue.close(move q_s)
+}

@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  release:
+    name: Verify & publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::Invalid tag '$TAG' (expected vX.Y.Z)"; exit 1 ;;
+          esac
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify package.blood version matches tag
+        run: |
+          set -euo pipefail
+          PKG_VER=$(awk -F'"' '/^[[:space:]]*version:[[:space:]]*"/ { print $2; exit }' package.blood)
+          if [ "$PKG_VER" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "::error::package.blood version '$PKG_VER' does not match tag '${{ steps.meta.outputs.tag }}'"
+            exit 1
+          fi
+          echo "Verified package.blood version == $PKG_VER"
+
+      - name: Ensure Clang 16+
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
+          clang --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Full release gate (check, lint, dev & release tests)
+        run: |
+          blood check
+          blood lint
+          blood test --all-reaching
+          blood test --release --all-reaching
+
+      - name: Build source archive & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="breactive-${VER}/" -o "dist/breactive-${VER}.tar.gz" HEAD
+          (cd dist && sha256sum "breactive-${VER}.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          ARCHIVE="dist/breactive-${VER}.tar.gz"
+          SUMS="dist/SHA256SUMS.txt"
+
+          cat > dist/release-notes.md <<EOF
+          ## Install in Blood
+
+          \`\`\`sh
+          blood pkg add github:${{ github.repository }}@${TAG}
+          \`\`\`
+
+          Or in \`package.blood\`:
+
+          \`\`\`blood
+          Dep {
+              name: "breactive"
+              source: .Git { url: "https://github.com/${{ github.repository }}", tag: "${TAG}" }
+          }
+          \`\`\`
+
+          Verified with Blood \`v${BLOOD_VERSION}\`: \`blood check\`, \`blood lint\` (0 findings), and full dev + release \`blood test --all-reaching\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$ARCHIVE" "$SUMS" \
+              --title "BReactive ${TAG}" \
+              --notes-file dist/release-notes.md \
+              --generate-notes
+          fi

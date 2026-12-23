@@ -1,0 +1,378 @@
+namespace breactive
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BenchRow {
+    id: u64
+    group: u64
+    score: u64
+}
+
+@derive(Copy)
+priv struct BenchAddOne {}
+
+impl ComputedMapper<u64, u64> for BenchAddOne {
+    fn map_value(s: BenchAddOne, value: u64) -> u64 {
+        let _s: BenchAddOne = s
+        value + 1
+    }
+}
+
+@derive(Copy)
+priv struct BenchSumTwo {}
+
+impl Combiner2<u64, u64, u64> for BenchSumTwo {
+    fn combine(s: BenchSumTwo, a: u64, b: u64) -> u64 {
+        let _s: BenchSumTwo = s
+        a + b
+    }
+}
+
+@derive(Copy)
+priv struct BenchEvenScore {}
+
+impl Predicate<BenchRow> for BenchEvenScore {
+    fn matches(s: BenchEvenScore, item: BenchRow) -> bool {
+        let _s: BenchEvenScore = s
+        item.score % 2 == 0
+    }
+}
+
+priv fn bench_even_row(row: BenchRow) -> bool {
+    row.score % 2 == 0
+}
+
+priv fn bench_cmp_row(a: BenchRow, b: BenchRow) -> Ordering {
+    a.score.cmp(b.score)
+}
+
+priv fn bench_eq_u64(a: u64, b: u64) -> bool {
+    a == b
+}
+
+priv fn bench_group_key(row: BenchRow) -> u64 {
+    row.group
+}
+
+priv fn bench_parent_key(row: BenchRow) -> u64 {
+    row.group
+}
+
+priv fn bench_seed_rows(count: u64, version: u64) -> ChangeSet<CacheChange<u64, BenchRow>> {
+    let changes: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(count)
+    for i in 0..count {
+        changes.push(.Add {
+            key: i,
+            current: BenchRow { id: i, group: i % 8, score: i * 3 },
+            current_index: .Some(i),
+        })
+    }
+    ChangeSet.new(move changes, version)
+}
+
+pub fn bench_signal_write_read(mut b: std.perf.Bencher) -> u64 {
+    let sig: Signal<u64> = Signal.new(0u64)
+    let ro: ReadSignal<u64> = sig.read_only()
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let _ch: Option<SignalChange<u64>> = sig.set(step)
+        acc = acc.wrapping_add(ro.get())
+        step = step.wrapping_add(1)
+    }
+    ReadSignal.close(move ro)
+    Signal.close(move sig)
+    acc
+}
+
+pub fn bench_computed_diamond_epoch(mut b: std.perf.Bencher) -> u64 {
+    let root: Signal<u64> = Signal.new(10u64)
+    let ro_a: ReadSignal<u64> = root.read_only()
+    let ro_b: ReadSignal<u64> = root.read_only()
+    let left: Computed1<u64, u64, BenchAddOne> = Computed1.new(move ro_b, BenchAddOne {})
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    watches.push_linear(EpochWatch.new(root.epoch_share(), std.u64.MAX))
+    let out_epoch: ReactiveEpoch = root.epoch_share()
+    let d_res: Result<Computed2<ReadSignal<u64>, Computed1<u64, u64, BenchAddOne>, u64, u64, u64, BenchSumTwo>, ReactiveError> =
+        try { Computed2.from_diamond_1(move ro_a, move left, move watches, move out_epoch, BenchSumTwo {})? }
+    let .Ok(diamond) = d_res else {
+        Signal.close(move root)
+        return 0
+    }
+    let acc: u64 = 0
+    let _warm: u64 = diamond.get() ?? 0
+    while b.step() {
+        let v: u64 = diamond.get() ?? 0
+        acc = acc.wrapping_add(v)
+    }
+    Computed2.close_diamond_1(move diamond)
+    Signal.close(move root)
+    acc
+}
+
+pub fn bench_delivery_single_sub(mut b: std.perf.Bencher) -> u64 {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m: DeliveryMailbox<u64> = q.subscribe()
+    q.push(0u64)
+    let _w: u64 = m.pop() ?? 0
+    let acc: u64 = 0
+    let step: u64 = 1
+    while b.step() {
+        q.push(step)
+        acc = acc.wrapping_add(m.pop() ?? 0)
+        step = step.wrapping_add(1)
+    }
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+    acc
+}
+
+pub fn bench_delivery_fanout_4(mut b: std.perf.Bencher) -> u64 {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m1: DeliveryMailbox<u64> = q.subscribe()
+    let m2: DeliveryMailbox<u64> = q.subscribe()
+    let m3: DeliveryMailbox<u64> = q.subscribe()
+    let m4: DeliveryMailbox<u64> = q.subscribe()
+    let acc: u64 = 0
+    let step: u64 = 1
+    while b.step() {
+        q.push(step)
+        acc = acc.wrapping_add(m1.pop() ?? 0)
+        acc = acc.wrapping_add(m2.pop() ?? 0)
+        acc = acc.wrapping_add(m3.pop() ?? 0)
+        acc = acc.wrapping_add(m4.pop() ?? 0)
+        step = step.wrapping_add(1)
+    }
+    DeliveryMailbox.close(move m4)
+    DeliveryMailbox.close(move m3)
+    DeliveryMailbox.close(move m2)
+    DeliveryMailbox.close(move m1)
+    DeliveryQueue.close(move q)
+    acc
+}
+
+pub fn bench_key_order_lookup_remove(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 512
+    let order: KeyOrder<u64> = KeyOrder.with_capacity<u64>(count + 8)
+    for i in 0..count {
+        let _p: u64 = order.push(i)
+    }
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        let k: u64 = step % count
+        if order.index_of(k) is .Some(idx) {
+            acc = acc.wrapping_add(idx)
+            if order.remove(k) is .Some(rm_idx) {
+                let _ins: u64 = order.insert(rm_idx, k)
+            }
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_list_edit_diff(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 256
+    let old_list: Vec<u64> = Vec.with_capacity<u64>(count)
+    let new_list: Vec<u64> = Vec.with_capacity<u64>(count)
+    for i in 0..count {
+        old_list.push(i)
+        if i % 32 == 0 {
+            new_list.push(i + 10_000)
+        } else {
+            new_list.push(i)
+        }
+    }
+    let ws: ListDiffWorkspace = ListDiffWorkspace.new()
+    let out: Vec<ListChange<u64>> = Vec.with_capacity<ListChange<u64>>(32)
+    diff_list_by_with(old_list.view_of(), new_list.view_of(), mut ws, mut out, bench_eq_u64)
+    let acc: u64 = 0
+    while b.step() {
+        diff_list_by_with(old_list.view_of(), new_list.view_of(), mut ws, mut out, bench_eq_u64)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_cache_filter_sort_page_pipe(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let filt: CacheFilter<u64, BenchRow> = CacheFilter.with_capacity<u64, BenchRow>(count * 2)
+    let sorter: CacheKeyedSort<u64, BenchRow> = CacheKeyedSort.new<u64, BenchRow>()
+    sorter.reserve(count * 2)
+    let pager: CachePage<u64, BenchRow> = CachePage.with_request<u64, BenchRow>(PageRequest.new(0, 16))
+    pager.reserve(count * 2, 32)
+    let filt_out: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(count)
+    let sort_out: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(count)
+    let page_out: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(32)
+
+    let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    let _fn0: u64 = filt.apply_into(move init_batch, bench_even_row)
+    for ch in filt.emitted_view() {
+        filt_out.push(ch.clone())
+    }
+    let f_seed: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move filt_out, 1)
+    let _s0: bool = sorter.apply_keyed_into(f_seed, bench_cmp_row, mut sort_out)
+    let s_seed: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move sort_out, 1)
+    let _p0: Option<PageResponse> = pager.apply_into(s_seed, mut page_out)
+    let step_filt_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(8)
+    let step_sort_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(8)
+    let step_page_buf: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(16)
+
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        let prev_score: u64 = (step.wrapping_sub(1)) * 2
+        let next_score: u64 = step * 2
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: key % 8, score: next_score },
+            previous: BenchRow { id: key, group: key % 8, score: prev_score },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        let src_batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move single, step + 1)
+        let _fn1: u64 = filt.apply_into(move src_batch, bench_even_row)
+        step_filt_buf.clear()
+        for ch in filt.emitted_view() {
+            step_filt_buf.push(ch.clone())
+        }
+        let fb: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(std.mem.take(mut step_filt_buf), step + 1)
+        step_sort_buf.clear()
+        let _s1: bool = sorter.apply_keyed_into(fb, bench_cmp_row, mut step_sort_buf)
+        let sb: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(std.mem.take(mut step_sort_buf), step + 1)
+        step_page_buf.clear()
+        let _p1: Option<PageResponse> = pager.apply_into(sb, mut step_page_buf)
+        acc = acc.wrapping_add(step_page_buf.len())
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_live_group_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let grp: CacheGroup<u64, BenchRow, u64> = CacheGroup.with_capacity<u64, BenchRow, u64>(count * 2)
+    let out: Vec<CacheChange<u64, LiveCacheGroup<u64, BenchRow, u64>>> =
+        Vec.with_capacity<CacheChange<u64, LiveCacheGroup<u64, BenchRow, u64>>>(16)
+    let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    let _g0: u64 = grp.apply_into(move init_batch, mut out, bench_group_key)
+    grp.reserve_scratch(count * 2)
+    out.clear()
+
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: step % 8, score: step },
+            previous: BenchRow { id: key, group: (step - 1) % 8, score: step - 1 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        let batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move single, step + 1)
+        out.clear()
+        let emitted: u64 = grp.apply_into(move batch, mut out, bench_group_key)
+        acc = acc.wrapping_add(emitted)
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_inner_join_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let jn: CacheJoin<u64, BenchRow, u64, u64> = CacheJoin.with_capacity<u64, BenchRow, u64, u64>(.Inner, count * 2)
+    jn.reserve_scratch(count * 2)
+    let out: Vec<CacheChange<u64, u64>> = Vec.with_capacity<CacheChange<u64, u64>>(count)
+    let left_init: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    let right_changes: Vec<CacheChange<u64, u64>> = Vec.with_capacity<CacheChange<u64, u64>>(count)
+    for i in 0..count {
+        right_changes.push(.Add { key: i, current: i * 5, current_index: .Some(i) })
+    }
+    let right_init: ChangeSet<CacheChange<u64, u64>> = ChangeSet.new(move right_changes, 1)
+    let _jl: u64 = jn.apply_left_into(left_init, mut out) { _k, l_opt, r_opt =>
+        match l_opt {
+            .Some(l) => match r_opt {
+                .Some(r) => .Some(l.score + r)
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    let _jr: u64 = jn.apply_right_into(right_init, mut out) { _k, l_opt, r_opt =>
+        match l_opt {
+            .Some(l) => match r_opt {
+                .Some(r) => .Some(l.score + r)
+                .None => .None
+            }
+            .None => .None
+        }
+    }
+    out.clear()
+
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: key % 8, score: step },
+            previous: BenchRow { id: key, group: key % 8, score: step - 1 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        let batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move single, step + 1)
+        out.clear()
+        let emitted: u64 = jn.apply_left_into(batch, mut out) { _k, l_opt, r_opt =>
+            match l_opt {
+                .Some(l) => match r_opt {
+                    .Some(r) => .Some(l.score + r)
+                    .None => .None
+                }
+                .None => .None
+            }
+        }
+        acc = acc.wrapping_add(emitted)
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_tree_reparent(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 64
+    let tree: CacheTree<u64, BenchRow> = CacheTree.new<u64, BenchRow>()
+    let init_changes: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(count)
+    for i in 0..count {
+        let parent: u64 = if i == 0 { 0 } else { (i - 1) / 8 }
+        init_changes.push(.Add {
+            key: i,
+            current: BenchRow { id: i, group: parent, score: i },
+            current_index: .Some(i),
+        })
+    }
+    let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move init_changes, 1)
+    let _t0: ChangeSet<CacheChange<u64, TreeNode<u64, BenchRow>>> = tree.apply_roots(init_batch, bench_parent_key)
+
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = 16 + (step % 16)
+        let new_parent: u64 = if step % 2 == 0 { 1 } else { 2 }
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: new_parent, score: step },
+            previous: BenchRow { id: key, group: if step % 2 == 0 { 2 } else { 1 }, score: step - 1 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        let batch: ChangeSet<CacheChange<u64, BenchRow>> = ChangeSet.new(move single, step + 1)
+        let out: ChangeSet<CacheChange<u64, TreeNode<u64, BenchRow>>> = tree.apply_roots(batch, bench_parent_key)
+        acc = acc.wrapping_add(out.changes.len())
+        step = step.wrapping_add(1)
+    }
+    acc
+}

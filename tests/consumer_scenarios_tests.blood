@@ -1,0 +1,506 @@
+namespace breactive
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ScnRow {
+    id: u64
+    rank: u64
+    rev: u64
+}
+
+priv fn scn_row_key(r: ScnRow) -> u64 { r.id }
+
+priv fn scn_cmp_row(a: ScnRow, b: ScnRow) -> Ordering {
+    let c: Ordering = a.rank.cmp(b.rank)
+    if c is .Equal {
+        a.id.cmp(b.id)
+    } else {
+        c
+    }
+}
+
+priv fn scn_apply_keyed_changes(mut rows: Vec<CacheEntry<u64, ScnRow>>, changes: [CacheChange<u64, ScnRow>]) {
+    for ch in changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let idx: u64 = current_index ?? rows.len()
+                rows.push(CacheEntry.new(key, current))
+                let pos: u64 = rows.len() - 1
+                loop (i: u64 = pos) {
+                    if i <= idx { break }
+                    rows.swap(i, i - 1)
+                    continue(i - 1)
+                }
+            }
+            .Update { key, current, previous_index, current_index, .. } => {
+                let from: u64 = previous_index ?? 0
+                let to: u64 = current_index ?? from
+                let _rm: Option<CacheEntry<u64, ScnRow>> = rows.try_remove(from)
+                rows.push(CacheEntry.new(key, current))
+                let pos: u64 = rows.len() - 1
+                loop (i: u64 = pos) {
+                    if i <= to { break }
+                    rows.swap(i, i - 1)
+                    continue(i - 1)
+                }
+            }
+            .Remove { previous_index, .. } => {
+                let idx: u64 = previous_index ?? 0
+                let _rm: Option<CacheEntry<u64, ScnRow>> = rows.try_remove(idx)
+            }
+            .Refresh { current, current_index, .. } => {
+                if current_index is .Some(idx) && idx < rows.len() {
+                    rows[idx].value = current
+                }
+            }
+            .Move { key, current, previous_index, current_index } => {
+                let _rm: Option<CacheEntry<u64, ScnRow>> = rows.try_remove(previous_index)
+                rows.push(CacheEntry.new(key, current))
+                let pos: u64 = rows.len() - 1
+                loop (i: u64 = pos) {
+                    if i <= current_index { break }
+                    rows.swap(i, i - 1)
+                    continue(i - 1)
+                }
+            }
+            .Clear { .. } => rows.clear()
+        }
+    }
+}
+
+priv fn check_scn_window_matches(
+    source: SourceCache<u64, ScnRow>,
+    req: VirtualRequest,
+    actual: [CacheEntry<u64, ScnRow>],
+) -> bool {
+    let items_res: Result<Vec<ScnRow>, CollectionError> = try { source.items()? }
+    let .Ok(items) = items_res else { return false }
+    items.sort_by(scn_cmp_row)
+    let end: u64 = req.end_index()
+    let clamped_end: u64 = if end < items.len() { end } else { items.len() }
+    let expected_len: u64 = if req.start >= clamped_end { 0 } else { clamped_end - req.start }
+    if actual.len() != expected_len {
+        return false
+    }
+    for i in 0..expected_len {
+        let exp: ScnRow = items[req.start + i]
+        if actual[i].key != exp.id || actual[i].value != exp {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scn11_worker(
+    ch_src: std.sync.Channel<SourceCache<u64, ScnRow>>,
+    ops: u64,
+    key_space: u64,
+) -> bool {
+    let .Ok(src) = ch_src.try_recv() else {
+        return false
+    }
+    let rng: TestRng = TestRng.new(0xC0FF_EE01u64)
+    let ok: bool = true
+    for step in 0..ops {
+        let id: u64 = rng.next_bound(key_space)
+        let action: u64 = rng.next_bound(10)
+        if action < 5 {
+            let r: Result<ChangeSet<CacheChange<u64, ScnRow>>, CollectionError> = try {
+                src.add_or_update(ScnRow { id, rank: rng.next_bound(30), rev: step + 1 }, scn_row_key)?
+            }
+            if r is .Err(_) { ok = false }
+        } else if action < 7 {
+            let r: Result<ChangeSet<CacheChange<u64, ScnRow>>, CollectionError> = try {
+                src.remove_key(id)?
+            }
+            if r is .Err(_) { ok = false }
+        } else {
+            let batch_id_a: u64 = rng.next_bound(key_space)
+            let batch_id_b: u64 = rng.next_bound(key_space)
+            let rank_a: u64 = rng.next_bound(30)
+            let r: Result<ChangeSet<CacheChange<u64, ScnRow>>, CollectionError> = try {
+                src.edit { mut u =>
+                    u.add_or_update_key(batch_id_a, ScnRow { id: batch_id_a, rank: rank_a, rev: step + 1 })
+                    let _rm: Option<ScnRow> = u.remove_key(batch_id_b)
+                }?
+            }
+            if r is .Err(_) { ok = false }
+        }
+    }
+    SourceCache.close(move src)
+    ok
+}
+
+test "scn 1.1: keyed virtualized list follows concurrent worker edits and random scrolls" {
+    let key_space: u64 = 48
+    let window: u64 = 10
+    let src: SourceCache<u64, ScnRow> = SourceCache.new<u64, ScnRow>()
+    let init: Vec<ScnRow> = []
+    let rng: TestRng = TestRng.new(0x5EED_0001u64)
+    for id in 0..32u64 {
+        init.push(ScnRow { id, rank: rng.next_bound(30), rev: 0 })
+    }
+    let init_res: Result<ChangeSet<CacheChange<u64, ScnRow>>, CollectionError> = try {
+        src.add_or_update_range(move init, scn_row_key)?
+    }
+    assert init_res is .Ok(_)
+
+    let conn_res: Result<CacheConnection<u64, ScnRow>, CollectionError> = try { src.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move src)
+        assert false
+        return
+    }
+    let sorter: CacheKeyedSort<u64, ScnRow> = CacheKeyedSort.new<u64, ScnRow>()
+    let virt: CacheVirtualize<u64, ScnRow> = CacheVirtualize.with_request<u64, ScnRow>(VirtualRequest.new(0, window))
+    let widget_rows: Vec<CacheEntry<u64, ScnRow>> = []
+
+    let ch_worker: std.sync.Channel<SourceCache<u64, ScnRow>> = std.sync.Channel.new<SourceCache<u64, ScnRow>>(1)
+    let sink_worker: std.sync.Sink<SourceCache<u64, ScnRow>> = ch_worker.sink()
+    match sink_worker.try_send(src.share()) {
+        .Ok(()) => {}
+        .Err(.Full { item }) => SourceCache.close(move item)
+        .Err(.Closed { item }) => SourceCache.close(move item)
+    }
+    std.sync.Sink.release(move sink_worker)
+
+    let worker_ok: bool = provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { scn11_worker(ch_worker, 120, key_space) }
+            let scroll_rng: TestRng = TestRng.new(0x5C20_1101u64)
+            for _step in 0..40 {
+                let start: u64 = scroll_rng.next_bound(36)
+                if virt.set_request(VirtualRequest.new(start, window)) is .Some(w_upd) {
+                    scn_apply_keyed_changes(mut widget_rows, w_upd.changes.changes.view_of())
+                }
+                if ChangePipe.has_pending(conn) {
+                    let polled: Result<Vec<ChangeSet<CacheChange<u64, ScnRow>>>, CollectionError> = try { ChangePipe.poll_changes(mut conn)? }
+                    if polled is .Ok(batches) {
+                        for b in move batches {
+                            if sorter.apply_keyed(b, scn_cmp_row) is .Some(sb) {
+                                if virt.apply_keyed(sb) is .Some(wv) {
+                                    scn_apply_keyed_changes(mut widget_rows, wv.changes.changes.view_of())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            t.join_ok()
+        }
+    }
+    std.sync.Channel.close_drain(move ch_worker) { move item => SourceCache.close(move item) }
+    assert worker_ok
+
+    // Final quiescent drain and exact window check across scroll positions.
+    let tail_res: Result<Vec<ChangeSet<CacheChange<u64, ScnRow>>>, CollectionError> = try { ChangePipe.poll_changes(mut conn)? }
+    assert tail_res is .Ok(_)
+    if tail_res is .Ok(batches) {
+        for b in move batches {
+            if sorter.apply_keyed(b, scn_cmp_row) is .Some(sb) {
+                if virt.apply_keyed(sb) is .Some(wv) {
+                    scn_apply_keyed_changes(mut widget_rows, wv.changes.changes.view_of())
+                }
+            }
+        }
+    }
+
+    let final_count: u64 = src.count() ?? 0
+    for start in [0u64, final_count / 2, final_count + 3] {
+        let req: VirtualRequest = VirtualRequest.new(start, window)
+        if virt.set_request(req) is .Some(wv) {
+            scn_apply_keyed_changes(mut widget_rows, wv.changes.changes.view_of())
+        }
+        assert check_scn_window_matches(src, req, widget_rows.view_of())
+    }
+    CacheConnection.close(move conn)
+    SourceCache.close(move src)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ScnFolder {
+    id: u64
+    parent: u64
+    tag: u64
+}
+
+priv fn scn_folder_key(f: ScnFolder) -> u64 { f.id }
+priv fn scn_folder_parent(f: ScnFolder) -> u64 { f.parent }
+
+test "scn 1.2: tree view mirror handles rename, reparent, promote, orphan adopt, and remove" {
+    let folders: SourceCache<u64, ScnFolder> = SourceCache.new<u64, ScnFolder>()
+    let init: Vec<ScnFolder> = [
+        ScnFolder { id: 1, parent: 0, tag: 10 },
+        ScnFolder { id: 2, parent: 1, tag: 20 },
+        ScnFolder { id: 3, parent: 2, tag: 30 },
+        ScnFolder { id: 4, parent: 1, tag: 40 },
+        ScnFolder { id: 5, parent: 0, tag: 50 },
+        ScnFolder { id: 6, parent: 5, tag: 60 },
+    ]
+    let conn_res: Result<CacheConnection<u64, ScnFolder>, CollectionError> = try { folders.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move folders)
+        assert false
+        return
+    }
+    let tree: CacheTree<u64, ScnFolder> = CacheTree.new<u64, ScnFolder>()
+
+    let r0: Result<ChangeSet<CacheChange<u64, ScnFolder>>, CollectionError> = try { folders.add_or_update_range(move init, scn_folder_key)? }
+    assert r0 is .Ok(_)
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs { let _t = tree.apply_roots(b, scn_folder_parent) }
+    }
+    assert_eq_u64(tree.depth_of(3), 2)
+    assert tree.parent_of(6) is .Some(5)
+
+    // Rename node 2 and add child 10.
+    let _r1 = try {
+        folders.edit { mut u =>
+            u.add_or_update_key(2, ScnFolder { id: 2, parent: 1, tag: 22 })
+            u.add_or_update_key(10, ScnFolder { id: 10, parent: 2, tag: 100 })
+        }?
+    }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs { let _t = tree.apply_roots(b, scn_folder_parent) }
+    }
+    assert tree.parent_of(10) is .Some(2)
+
+    // Reparent subtree 2 under 5.
+    let _r2 = try { folders.add_or_update(ScnFolder { id: 2, parent: 5, tag: 22 }, scn_folder_key)? }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs { let _t = tree.apply_roots(b, scn_folder_parent) }
+    }
+    assert tree.parent_of(2) is .Some(5)
+    assert_eq_u64(tree.depth_of(3), 2)
+
+    // Remove parent 5 -> promotes 2 and 6 to roots.
+    let _r3 = try { folders.remove_key(5)? }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs { let _t = tree.apply_roots(b, scn_folder_parent) }
+    }
+    assert tree.is_root(2)
+    assert tree.is_root(6)
+    assert_eq_u64(tree.depth_of(3), 1)
+
+    // Add orphan 7 referencing missing parent 8, then adopt when 8 arrives.
+    let _r4 = try { folders.add_or_update(ScnFolder { id: 7, parent: 8, tag: 70 }, scn_folder_key)? }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs { let _t = tree.apply_roots(b, scn_folder_parent) }
+    }
+    assert tree.is_root(7)
+
+    let _r5 = try { folders.add_or_update(ScnFolder { id: 8, parent: 0, tag: 80 }, scn_folder_key)? }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs { let _t = tree.apply_roots(b, scn_folder_parent) }
+    }
+    assert tree.parent_of(7) is .Some(8)
+    assert_eq_u64(tree.depth_of(7), 1)
+
+    CacheConnection.close(move conn)
+    SourceCache.close(move folders)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ScnEntry {
+    key: u64
+    value: u64
+}
+
+priv fn scn_entry_key(e: ScnEntry) -> u64 { e.key }
+
+priv fn scn13_worker(
+    ch_src: std.sync.Channel<SourceCache<u64, ScnEntry>>,
+    ops: u64,
+    key_space: u64,
+    stable_keys: u64,
+) -> bool {
+    let .Ok(src) = ch_src.try_recv() else {
+        return false
+    }
+    let rng: TestRng = TestRng.new(0x00C0_FFEEu64)
+    let ok: bool = true
+    for op in 0..ops {
+        let val: u64 = op + 1
+        let vol: u64 = stable_keys + rng.next_bound(key_space - stable_keys)
+        let kind: u64 = rng.next_bound(4)
+        if kind < 2 {
+            let k: u64 = rng.next_bound(stable_keys)
+            if try { src.add_or_update(ScnEntry { key: k, value: val }, scn_entry_key)? } is .Err(_) {
+                ok = false
+            }
+        } else if kind == 2 {
+            if try { src.add_or_update(ScnEntry { key: vol, value: val }, scn_entry_key)? } is .Err(_) {
+                ok = false
+            }
+        } else {
+            if try { src.remove_key(vol)? } is .Err(_) {
+                ok = false
+            }
+        }
+    }
+    SourceCache.close(move src)
+    ok
+}
+
+test "scn 1.3: foreground connect, lookup, and watch_value converge under worker writes" {
+    let key_space: u64 = 24
+    let stable_keys: u64 = 4
+    let src: SourceCache<u64, ScnEntry> = SourceCache.new<u64, ScnEntry>()
+    let init: Vec<ScnEntry> = []
+    for k in 0..key_space {
+        init.push(ScnEntry { key: k, value: 0 })
+    }
+    let _ri = try { src.add_or_update_range(move init, scn_entry_key)? }
+    let conn_res: Result<CacheConnection<u64, ScnEntry>, CollectionError> = try { src.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move src)
+        assert false
+        return
+    }
+    let view: ObservableCacheView<u64, ScnEntry, CacheConnection<u64, ScnEntry>> = ObservableCacheView.new(move conn)
+    let w_res: Result<CacheWatchValuePipe<u64, ScnEntry>, CollectionError> = try { src.watch_value(2u64)? }
+    let .Ok(watch) = w_res else {
+        let c_back: CacheConnection<u64, ScnEntry> = ObservableCacheView.into_pipe(move view)
+        CacheConnection.close(move c_back)
+        SourceCache.close(move src)
+        assert false
+        return
+    }
+    let last_watched: Option<ScnEntry> = .None
+
+    let ch_worker: std.sync.Channel<SourceCache<u64, ScnEntry>> = std.sync.Channel.new<SourceCache<u64, ScnEntry>>(1)
+    let sink_worker: std.sync.Sink<SourceCache<u64, ScnEntry>> = ch_worker.sink()
+    match sink_worker.try_send(src.share()) {
+        .Ok(()) => {}
+        .Err(.Full { item }) => SourceCache.close(move item)
+        .Err(.Closed { item }) => SourceCache.close(move item)
+    }
+    std.sync.Sink.release(move sink_worker)
+
+    let worker_ok: bool = provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { scn13_worker(ch_worker, 150, key_space, stable_keys) }
+            for i in 0..40 {
+                let _lk = try { src.lookup(i % key_space)? }
+                let _sy = try { view.sync()? }
+                if watch.has_pending() {
+                    let vs: Vec<ScnEntry> = watch.poll_values()
+                    for v in vs {
+                        last_watched = .Some(v)
+                    }
+                }
+            }
+            t.join_ok()
+        }
+    }
+    std.sync.Channel.close_drain(move ch_worker) { move item => SourceCache.close(move item) }
+    assert worker_ok
+
+    let _final_sy = try { view.sync()? }
+    let tail_vs: Vec<ScnEntry> = watch.poll_values()
+    for v in tail_vs {
+        last_watched = .Some(v)
+    }
+    let expected_k2: Option<ScnEntry> = src.lookup(2u64) ?? .None
+    assert last_watched == expected_k2
+
+    let src_kvs: Vec<CacheEntry<u64, ScnEntry>> = src.key_values() ?? []
+    let view_kvs: Vec<CacheEntry<u64, ScnEntry>> = view.key_values() ?? []
+    assert_eq_u64(view_kvs.len(), src_kvs.len())
+
+    CacheWatchValuePipe.close(move watch)
+    let c_back: CacheConnection<u64, ScnEntry> = ObservableCacheView.into_pipe(move view)
+    CacheConnection.close(move c_back)
+    SourceCache.close(move src)
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CartLine {
+    sku: u64
+    qty: u64
+    price_cents: u64
+}
+
+priv fn scn_cart_key(l: CartLine) -> u64 { l.sku }
+priv fn scn_cart_qty(l: CartLine) -> u64 { l.qty }
+priv fn scn_cart_price(l: CartLine) -> u64 { l.price_cents }
+priv fn scn_form_ok() -> Result<(), CommandError> { .Ok(()) }
+
+test "scn 1.4: bounded live feed, form validation command, and cart aggregates" {
+    // 1. Bounded live feed keeping newest 3 items
+    let lim: ListLimit<u64> = ListLimit.new<u64>(3)
+    let feed: Vec<u64> = []
+    for n in 1..=10u64 {
+        let batch: ChangeSet<ListChange<u64>> = ChangeSet.new([.Add { index: feed.len(), item: n }], n)
+        if lim.apply(batch) is .Some(out) {
+            apply_list_changes(mut feed, out.changes.view_of())
+        }
+    }
+    assert_eq_u64(feed.len(), 3)
+    assert_eq_u64(feed[0], 8)
+    assert_eq_u64(feed[1], 9)
+    assert_eq_u64(feed[2], 10)
+
+    // 2. Form validation driving Command enablement
+    let valid_state: CacheTrueForItemState<u64, bool> = CacheTrueForItemState.new<u64, bool>(.All)
+    let can_submit: Signal<bool> = Signal.new(false)
+    let submit: Command = Command.with_can_execute(can_submit.read_only())
+    assert (try { submit.execute(scn_form_ok)? }) is .Err(CommandError.Disabled)
+
+    let b1: ChangeSet<CacheChange<u64, bool>> = ChangeSet.new([
+        .Add { key: 1, current: true, current_index: .Some(0) },
+        .Add { key: 2, current: false, current_index: .Some(1) },
+    ], 1)
+    if valid_state.apply_changes_with(b1.changes.view_of(), { v => v }) is .Some(all_ok) {
+        let _s = can_submit.set(all_ok)
+    }
+    assert !can_submit.get()
+    let b2: ChangeSet<CacheChange<u64, bool>> = ChangeSet.new([
+        .Update { key: 2, current: true, previous: false, current_index: .Some(1), previous_index: .Some(1) },
+    ], 2)
+    if valid_state.apply_changes_with(b2.changes.view_of(), { v => v }) is .Some(all_ok) {
+        let _s = can_submit.set(all_ok)
+    }
+    assert can_submit.get()
+    assert (try { submit.execute(scn_form_ok)? }) is .Ok(_)
+    Command.close(move submit)
+    Signal.close(move can_submit)
+
+    // 3. Cart property grid aggregates (count, sum_by, max_by)
+    let qty_sum: CacheSumState<u64, u64> = CacheSumState.new<u64, u64>(0u64)
+    let max_price: CacheExtremeState<u64, u64> = CacheExtremeState.new<u64, u64>(0u64, true)
+    let cart: SourceCache<u64, CartLine> = SourceCache.new<u64, CartLine>()
+    let conn_res: Result<CacheConnection<u64, CartLine>, CollectionError> = try { cart.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move cart)
+        assert false
+        return
+    }
+    let _c1 = try {
+        cart.add_or_update_range([
+            CartLine { sku: 1, qty: 2, price_cents: 500 },
+            CartLine { sku: 2, qty: 1, price_cents: 1250 },
+            CartLine { sku: 3, qty: 5, price_cents: 99 },
+        ], scn_cart_key)?
+    }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs {
+            let _qs = qty_sum.apply_changes_with(b.changes.view_of(), scn_cart_qty)
+            let _mp = max_price.apply_changes_with(b.changes.view_of(), scn_cart_price)
+        }
+    }
+    assert_eq_u64(qty_sum.current(), 8)
+    assert_eq_u64(max_price.current() ?? 0, 1250)
+
+    let _c2 = try { cart.remove_key(2)? }
+    if try { ChangePipe.poll_changes(mut conn)? } is .Ok(bs) {
+        for b in move bs {
+            let _qs = qty_sum.apply_changes_with(b.changes.view_of(), scn_cart_qty)
+            let _mp = max_price.apply_changes_with(b.changes.view_of(), scn_cart_price)
+        }
+    }
+    assert_eq_u64(qty_sum.current(), 7)
+    assert_eq_u64(max_price.current() ?? 0, 500)
+
+    CacheConnection.close(move conn)
+    SourceCache.close(move cart)
+}
