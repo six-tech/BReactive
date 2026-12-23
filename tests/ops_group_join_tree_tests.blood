@@ -410,13 +410,13 @@ test "LiveCacheGroupStream mirrors cache group deltas to subscribers" {
 
 test "ListGroup moves inner members without outer group change" {
     let g: ListGroup<u64, u64> = ListGroup.new()
-    let init: ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
+    let init: ChangeSet<ListChange<LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
         .AddRange { index: 0, items: [10u64, 20u64, 11u64, 12u64] },
     ], 1)) { x => x / 10 }
     assert_eq_u64(init.len(), 2)
     let _m1: Vec<GroupMemberBatch<u64, ListChange<u64>>> = g.drain_member_batches()
 
-    let moved: ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
+    let moved: ChangeSet<ListChange<LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
         .Move { from: 3, to: 0, item: 12u64 },
     ], 2)) { x => x / 10 }
     assert_eq_u64(moved.len(), 0)
@@ -430,11 +430,15 @@ test "ListGroup moves inner members without outer group change" {
     }
 
     // Replace migrates item 20 from group 2 to group 1 and removes empty group 2.
-    let rep: ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
+    let rep: ChangeSet<ListChange<LiveListGroup<u64, u64>>> = g.apply(ChangeSet.new([
         .Replace { index: 2, old: 20u64, new: 19u64 },
     ], 3)) { x => x / 10 }
     assert_eq_u64(rep.len(), 1)
-    assert rep.changes[0] is .Remove { key: 2, .. }
+    if rep.changes[0] is .Remove { old, .. } {
+        assert_eq_u64(old.key, 2)
+    } else {
+        assert false
+    }
     assert_eq_u64(g.group_count(), 1)
 }
 
@@ -476,11 +480,11 @@ test "ImmutableCacheGrouper CacheGroupBy and ImmutableListGrouper track snapshot
     assert gby_list.is_empty()
 
     let il: ImmutableListGrouper<u64, u64> = ImmutableListGrouper.new()
-    let il1: ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>> = il.apply(
+    let il1: ChangeSet<ListChange<ImmutableListGroup<u64, u64>>> = il.apply(
         ChangeSet.new([.AddRange { index: 0, items: [10u64, 20u64, 11u64] }], 1),
     ) { x => x / 10 }
     assert_eq_u64(il1.len(), 2)
-    let il2: ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>> = il.apply(
+    let il2: ChangeSet<ListChange<ImmutableListGroup<u64, u64>>> = il.apply(
         ChangeSet.new([.Clear { old: [] }], 2),
     ) { x => x / 10 }
     assert_eq_u64(il2.len(), 2)
@@ -644,10 +648,10 @@ test "layer B grouping ChangePipes and fn shorthands work end to end" {
     let lip = list_group_immutable(move lc3, GjtU64Mod { modulus: 10 })
     let lip_fn = list_group_immutable_fn(move lc4, gjt_u64_div10)
     let list_ok: bool = try {
-        let o_lp: Vec<ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>>> = ListGroupPipe.poll(mut lp)?
-        let o_lpf: Vec<ChangeSet<CacheChange<u64, LiveListGroup<u64, u64>>>> = ListGroupPipe.poll(mut lp_fn)?
-        let o_lip: Vec<ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>>> = ListImmutableGroupPipe.poll(mut lip)?
-        let o_lipf: Vec<ChangeSet<CacheChange<u64, ImmutableListGroup<u64, u64>>>> = ListImmutableGroupPipe.poll(mut lip_fn)?
+        let o_lp: Vec<ChangeSet<ListChange<LiveListGroup<u64, u64>>>> = ListGroupPipe.poll(mut lp)?
+        let o_lpf: Vec<ChangeSet<ListChange<LiveListGroup<u64, u64>>>> = ListGroupPipe.poll(mut lp_fn)?
+        let o_lip: Vec<ChangeSet<ListChange<ImmutableListGroup<u64, u64>>>> = ListImmutableGroupPipe.poll(mut lip)?
+        let o_lipf: Vec<ChangeSet<ListChange<ImmutableListGroup<u64, u64>>>> = ListImmutableGroupPipe.poll(mut lip_fn)?
         assert !o_lp.is_empty() && !o_lpf.is_empty() && !o_lip.is_empty() && !o_lipf.is_empty()
         true
     } catch {
@@ -1291,8 +1295,8 @@ test "static cache combiners enforce And Or Xor Except and update-then-refresh" 
     let _ = c_exc.apply_source(0, s0)
     let _ = c_exc.apply_source(1, s1)
 
-    assert c_and.keys() == [2u64] && c_and.lookup(2) == .Some(20)
-    assert c_or.keys() == [1u64, 2u64, 3u64] && c_or.lookup(2) == .Some(20)
+    assert c_and.keys() == [2u64] && c_and.lookup(2) == .Some(200)
+    assert c_or.keys() == [1u64, 2u64, 3u64] && c_or.lookup(2) == .Some(200)
     assert c_xor.keys() == [1u64, 3u64]
     assert c_exc.keys() == [1u64]
 

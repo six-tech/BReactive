@@ -158,7 +158,6 @@ pub linear struct Signal<T> {
     priv write_gate: Shared<std.sync.CachePadded<Atomic<bool>>>
     priv prev_slot: u64
     priv prev_ch: std.sync.Channel<T>
-    priv update_lock: Shared<std.sync.CachePadded<Atomic<bool>>>
     priv read_sink: std.sync.Sink<T>
     priv read_ch: std.sync.Channel<T>
     priv changes: DeliveryQueue<SignalChange<T>>
@@ -206,7 +205,6 @@ priv fn make_signal<T: std.Portable>(
         write_gate: Shared.new(std.sync.CachePadded.new(Atomic.new(false))),
         prev_slot: 0,
         prev_ch: move pch,
-        update_lock: Shared.new(std.sync.CachePadded.new(Atomic.new(false))),
         read_sink: move read_sink,
         read_ch: move rch,
         changes: DeliveryQueue.new<SignalChange<T>>(),
@@ -260,7 +258,6 @@ pub fn Signal.share<T: std.Portable>(s: Signal<T>) -> Signal<T> {
         write_gate: s.write_gate.share(),
         prev_slot: slot,
         prev_ch: move pch,
-        update_lock: s.update_lock.share(),
         read_sink: move read_sink,
         read_ch: move rch,
         changes: s.changes.share(),
@@ -286,11 +283,10 @@ pub fn Signal.read_only<T: std.Portable>(s: Signal<T>) -> ReadSignal<T> {
 }
 
 pub fn Signal.close<T: std.Portable>(move s: Signal<T>) {
-    let Signal { state, version_atomic, inbox_sink, write_gate, prev_slot: _ps, prev_ch, update_lock, read_sink, read_ch, changes, epoch, feeds_computed, owner_computed_id: _oid } = s
+    let Signal { state, version_atomic, inbox_sink, write_gate, prev_slot: _ps, prev_ch, read_sink, read_ch, changes, epoch, feeds_computed, owner_computed_id: _oid } = s
     std.sync.Sink.release(move inbox_sink)
     Shared.release(move write_gate)
     std.sync.Channel.release(move prev_ch)
-    Shared.release(move update_lock)
     std.sync.Sink.release(move read_sink)
     std.sync.Channel.release(move read_ch)
     Shared.release_mutex_with(move state) { move st =>
@@ -490,18 +486,21 @@ priv fn drain_signal_replace<T: std.Clone + std.Portable + std.Storable>(
     }
 }
 
-/// Stores value and always advances version + notifies subscribers, even if equal.
-pub fn Signal.replace<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> SignalChange<T> {
+priv fn signal_commit_replace_locked<T: std.Clone + std.Portable + std.Storable>(
+    s: Signal<T>,
+    move value: T,
+    push_changes: bool,
+) -> (SignalChange<T>, bool) {
     let current: T = value.clone()
-    acquire_update_gate(s.write_gate)
     let req: SetReq<T> = SetReq { value: move value, prev_slot: s.prev_slot }
     let _in: std.Result<(), std.sync.SendError<SetReq<T>>> = s.inbox_sink.try_send(move req)
     let ver: u64 = drain_signal_replace(s.state)
-    if ver != 0 {
+    let adv: bool = if ver != 0 {
         s.version_atomic.with { p => p.value.store(ver, .Release) }
-        let _adv: bool = maybe_advance_epoch(s.feeds_computed, s.epoch)
+        maybe_advance_epoch(s.feeds_computed, s.epoch)
+    } else {
+        false
     }
-    release_update_gate(s.write_gate)
     let prev: T = match s.prev_ch.try_recv() {
         .Ok(p) => move p
         .Err(_) => {
@@ -511,135 +510,18 @@ pub fn Signal.replace<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, 
         }
     }
     let change: SignalChange<T> = SignalChange { previous: move prev, current: move current, version: ver }
-    if s.changes.has_subscribers() {
+    if push_changes && s.changes.has_subscribers() {
         s.changes.push(change.clone())
     }
-    change
+    (move change, adv)
 }
 
-/// Stores value and publishes only when different from current value according to Eq.
-/// Returns None (without advancing version or epoch) when equal.
-pub fn Signal.set<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> Option<SignalChange<T>> {
-    let current: T = value.clone()
-    acquire_update_gate(s.write_gate)
-    let req: SetReq<T> = SetReq { value: move value, prev_slot: s.prev_slot }
-    let _in: std.Result<(), std.sync.SendError<SetReq<T>>> = s.inbox_sink.try_send(move req)
-    let ver: u64 = drain_signal_set(s.state)
-    if ver != 0 {
-        s.version_atomic.with { p => p.value.store(ver, .Release) }
-        let _adv: bool = maybe_advance_epoch(s.feeds_computed, s.epoch)
-    }
-    release_update_gate(s.write_gate)
-    if ver == 0 {
-        return .None
-    }
-    let prev: T = match s.prev_ch.try_recv() {
-        .Ok(p) => move p
-        .Err(_) => {
-            assert false
-            let empty: Vec<T> = []
-            empty[0].clone()
-        }
-    }
-    let ch: SignalChange<T> = SignalChange { previous: move prev, current: move current, version: ver }
-    if s.changes.has_subscribers() {
-        s.changes.push(ch.clone())
-    }
-    .Some(move ch)
-}
-
-/// Alias for set() emphasizing equality-aware suppression.
-pub fn Signal.set_if_changed<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> Option<SignalChange<T>> {
-    s.set(move value)
-}
-
-/// Stores value unless equal(current, value) returns true.
-pub fn Signal.set_by<T: std.Clone + std.Portable + std.Storable>(
+priv fn signal_commit_set_locked<T: std.Clone + std.Eq + std.Portable + std.Storable>(
     s: Signal<T>,
     move value: T,
-    equal: (T, T) -> bool,
-) -> Option<SignalChange<T>> {
-    let cur: T = s.get()
-    if equal(cur, value) {
-        return .None
-    }
-    .Some(s.replace(move value))
-}
-
-/// Serialized atomic in-place update using a SignalUpdater functor.
-pub fn Signal.update_with<T: std.Clone + std.Portable + std.Storable, F: SignalUpdater<T>>(
-    s: Signal<T>,
-    move updater: F,
-) -> SignalChange<T> {
-    acquire_update_gate(s.update_lock)
-    defer release_update_gate(s.update_lock)
-    let next_val: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
-    SignalUpdater.update_item(updater, mut next_val)
-    s.replace(move next_val)
-}
-
-/// Mutates the value inline (snapshot-based for second-class closure ergonomics) and publishes.
-pub fn Signal.update<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, updater: (mut T) -> ()) -> SignalChange<T> {
-    let next_val: T = s.get()
-    updater(mut next_val)
-    s.replace(move next_val)
-}
-
-/// Rollback-safe update using inline closure: on Err(e), leaves value, version, and epoch untouched.
-pub fn Signal.try_update<T: std.Clone + std.Portable + std.Storable, E>(
-    s: Signal<T>,
-    updater: (mut T) -> Result<(), E>,
-) -> Result<SignalChange<T>, E> {
-    let next_val: T = s.get()
-    match updater(mut next_val) {
-        .Ok(_) => .Ok(s.replace(move next_val))
-        .Err(err) => .Err(move err)
-    }
-}
-
-/// Serialized atomic rollback-safe update using FallibleSignalUpdater<T, E>.
-pub fn Signal.try_update_with<T: std.Clone + std.Portable + std.Storable, E: std.Portable + std.Storable, F: FallibleSignalUpdater<T, E>>(
-    s: Signal<T>,
-    move updater: F,
-) -> Result<SignalChange<T>, E> {
-    acquire_update_gate(s.update_lock)
-    defer release_update_gate(s.update_lock)
-    let next_val: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
-    match FallibleSignalUpdater.try_update_item(updater, mut next_val) {
-        .Ok(_) => .Ok(s.replace(move next_val))
-        .Err(err) => .Err(move err)
-    }
-}
-
-/// Commits value inside Signal without pushing to subscribers (used by Computed when coordinating epoch).
-pub fn Signal.commit_replace_quiet<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> (SignalChange<T>, bool) {
+    push_changes: bool,
+) -> (Option<SignalChange<T>>, bool) {
     let current: T = value.clone()
-    acquire_update_gate(s.write_gate)
-    let req: SetReq<T> = SetReq { value: move value, prev_slot: s.prev_slot }
-    let _in: std.Result<(), std.sync.SendError<SetReq<T>>> = s.inbox_sink.try_send(move req)
-    let ver: u64 = drain_signal_replace(s.state)
-    let adv: bool = if ver != 0 {
-        s.version_atomic.with { p => p.value.store(ver, .Release) }
-        maybe_advance_epoch(s.feeds_computed, s.epoch)
-    } else {
-        false
-    }
-    release_update_gate(s.write_gate)
-    let prev: T = match s.prev_ch.try_recv() {
-        .Ok(p) => move p
-        .Err(_) => {
-            assert false
-            let empty: Vec<T> = []
-            empty[0].clone()
-        }
-    }
-    (SignalChange { previous: move prev, current: move current, version: ver }, adv)
-}
-
-/// Commits value if not equal, returning (Option<SignalChange>, advanced_epoch).
-pub fn Signal.commit_set_quiet<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> (Option<SignalChange<T>>, bool) {
-    let current: T = value.clone()
-    acquire_update_gate(s.write_gate)
     let req: SetReq<T> = SetReq { value: move value, prev_slot: s.prev_slot }
     let _in: std.Result<(), std.sync.SendError<SetReq<T>>> = s.inbox_sink.try_send(move req)
     let ver: u64 = drain_signal_set(s.state)
@@ -649,7 +531,6 @@ pub fn Signal.commit_set_quiet<T: std.Clone + std.Eq + std.Portable + std.Storab
     } else {
         false
     }
-    release_update_gate(s.write_gate)
     if ver == 0 {
         return (.None, adv)
     }
@@ -661,7 +542,120 @@ pub fn Signal.commit_set_quiet<T: std.Clone + std.Eq + std.Portable + std.Storab
             empty[0].clone()
         }
     }
-    (.Some(SignalChange { previous: move prev, current: move current, version: ver }), adv)
+    let ch: SignalChange<T> = SignalChange { previous: move prev, current: move current, version: ver }
+    if push_changes && s.changes.has_subscribers() {
+        s.changes.push(ch.clone())
+    }
+    (.Some(move ch), adv)
+}
+
+/// Stores value and always advances version + notifies subscribers in strict commit order, even if equal.
+pub fn Signal.replace<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> SignalChange<T> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let (change, _adv) = signal_commit_replace_locked(s, move value, true)
+    move change
+}
+
+/// Stores value and publishes in strict commit order only when different from current value according to Eq.
+/// Returns None (without advancing version or epoch) when equal.
+pub fn Signal.set<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> Option<SignalChange<T>> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let (ch, _adv) = signal_commit_set_locked(s, move value, true)
+    move ch
+}
+
+/// Alias for set() emphasizing equality-aware suppression.
+pub fn Signal.set_if_changed<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> Option<SignalChange<T>> {
+    s.set(move value)
+}
+
+/// Stores value unless equal(current, value) returns true (serialized with all other mutators).
+pub fn Signal.set_by<T: std.Clone + std.Portable + std.Storable>(
+    s: Signal<T>,
+    move value: T,
+    equal: (T, T) -> bool,
+) -> Option<SignalChange<T>> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let cur: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
+    if equal(cur, value) {
+        return .None
+    }
+    let (change, _adv) = signal_commit_replace_locked(s, move value, true)
+    .Some(move change)
+}
+
+/// Serialized atomic in-place update using a SignalUpdater functor.
+pub fn Signal.update_with<T: std.Clone + std.Portable + std.Storable, F: SignalUpdater<T>>(
+    s: Signal<T>,
+    move updater: F,
+) -> SignalChange<T> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let next_val: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
+    SignalUpdater.update_item(updater, mut next_val)
+    let (change, _adv) = signal_commit_replace_locked(s, move next_val, true)
+    move change
+}
+
+/// Serialized atomic in-place update using an inline closure; publishes in strict commit order.
+pub fn Signal.update<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, updater: (mut T) -> ()) -> SignalChange<T> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let next_val: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
+    updater(mut next_val)
+    let (change, _adv) = signal_commit_replace_locked(s, move next_val, true)
+    move change
+}
+
+/// Serialized rollback-safe update using inline closure: on Err(e), leaves value, version, and epoch untouched.
+pub fn Signal.try_update<T: std.Clone + std.Portable + std.Storable, E>(
+    s: Signal<T>,
+    updater: (mut T) -> Result<(), E>,
+) -> Result<SignalChange<T>, E> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let next_val: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
+    match updater(mut next_val) {
+        .Ok(_) => {
+            let (change, _adv) = signal_commit_replace_locked(s, move next_val, true)
+            .Ok(move change)
+        }
+        .Err(err) => .Err(move err)
+    }
+}
+
+/// Serialized atomic rollback-safe update using FallibleSignalUpdater<T, E>.
+pub fn Signal.try_update_with<T: std.Clone + std.Portable + std.Storable, E: std.Portable + std.Storable, F: FallibleSignalUpdater<T, E>>(
+    s: Signal<T>,
+    move updater: F,
+) -> Result<SignalChange<T>, E> {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    let next_val: T = clone_signal_val(s.state, s.read_sink, s.read_ch)
+    match FallibleSignalUpdater.try_update_item(updater, mut next_val) {
+        .Ok(_) => {
+            let (change, _adv) = signal_commit_replace_locked(s, move next_val, true)
+            .Ok(move change)
+        }
+        .Err(err) => .Err(move err)
+    }
+}
+
+/// Commits value inside Signal without pushing to subscribers (used by Computed when coordinating epoch).
+pub fn Signal.commit_replace_quiet<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> (SignalChange<T>, bool) {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    signal_commit_replace_locked(s, move value, false)
+}
+
+/// Commits value if not equal, returning (Option<SignalChange>, advanced_epoch).
+pub fn Signal.commit_set_quiet<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> (Option<SignalChange<T>>, bool) {
+    acquire_update_gate(s.write_gate)
+    defer release_update_gate(s.write_gate)
+    signal_commit_set_locked(s, move value, false)
 }
 
 /// Publishes a previously committed SignalChange strictly outside the state lock.
@@ -813,6 +807,10 @@ pub fn SignalChangeStream.drain_with<T: std.Portable>(st: SignalChangeStream<T>,
     st.mailbox.drain_with(handler)
 }
 
+pub fn SignalChangeStream.unsubscribe_handle<T: std.Portable>(st: SignalChangeStream<T>) -> Subscription {
+    st.mailbox.unsubscribe_handle()
+}
+
 pub fn SignalChangeStream.close<T: std.Portable>(move st: SignalChangeStream<T>) {
     let SignalChangeStream { mailbox } = st
     DeliveryMailbox.close(move mailbox)
@@ -847,11 +845,15 @@ pub fn ReadSignal.values<T: std.Clone + std.Portable + std.Storable>(s: ReadSign
 }
 
 pub fn SignalValueStream.has_pending<T: std.Portable>(st: SignalValueStream<T>) -> bool {
-    st.baseline.is_some() || st.mailbox.has_pending()
+    st.mailbox.is_alive() && (st.baseline.is_some() || st.mailbox.has_pending())
 }
 
 /// Pops the next value (baseline first, then strictly newer versions only).
 pub fn SignalValueStream.pop<T: std.Portable + std.Storable>(mut st: SignalValueStream<T>) -> Option<T> {
+    if !st.mailbox.is_alive() {
+        st.baseline = .None
+        return .None
+    }
     if std.mem.replace(mut st.baseline, .None) is .Some(base) {
         return .Some(move base)
     }
@@ -866,6 +868,10 @@ pub fn SignalValueStream.pop<T: std.Portable + std.Storable>(mut st: SignalValue
             .None => return .None
         }
     }
+}
+
+pub fn SignalValueStream.unsubscribe_handle<T: std.Portable>(st: SignalValueStream<T>) -> Subscription {
+    st.mailbox.unsubscribe_handle()
 }
 
 /// Drains the baseline (if unsent) and all strictly newer queued values into out.

@@ -17,19 +17,24 @@ pub fn Effect.watch<T: std.Portable>(move mailbox: DeliveryMailbox<T>) -> Effect
     Effect { mailbox: move mailbox, active: true }
 }
 
-/// Returns true while the Effect is still active (not disposed).
+/// Returns true while the Effect is still active (not stopped or unsubscribed via handle).
 pub fn Effect.is_active<T: std.Portable>(e: Effect<T>) -> bool {
-    e.active
+    e.active && e.mailbox.is_alive()
 }
 
 /// Returns true if the underlying mailbox has pending items (O(1) lock-free check).
 pub fn Effect.has_pending<T: std.Portable>(e: Effect<T>) -> bool {
-    e.active && e.mailbox.has_pending()
+    e.is_active() && e.mailbox.has_pending()
+}
+
+/// Returns a non-generic Subscription that stops and unsubscribes this Effect when disposed.
+pub fn Effect.unsubscribe_handle<T: std.Portable>(e: Effect<T>) -> Subscription {
+    e.mailbox.unsubscribe_handle()
 }
 
 /// Drains all queued items, invoking inline closure handler strictly outside all locks.
 pub fn Effect.drain<T: std.Portable>(e: Effect<T>, handler: T -> ()) -> u64 {
-    if !e.active {
+    if !e.is_active() {
         return 0
     }
     e.mailbox.drain_with(handler)
@@ -37,10 +42,13 @@ pub fn Effect.drain<T: std.Portable>(e: Effect<T>, handler: T -> ()) -> u64 {
 
 /// Drains all queued items using a functor trait implementing EffectHandler<T>.
 pub fn Effect.drain_with_handler<T: std.Portable, H: ?Discard + EffectHandler<T>>(e: Effect<T>, handler: H) -> u64 {
-    if !e.active {
+    if !e.is_active() {
         return 0
     }
     loop (count: u64 = 0) {
+        if !e.is_active() {
+            break count
+        }
         match e.mailbox.pop() {
             .Some(val) => {
                 handler.on_value(val)
@@ -57,11 +65,91 @@ pub fn Effect.dispose<T: std.Portable>(move e: Effect<T>) {
     DeliveryMailbox.close(move mailbox)
 }
 
-/// Moves an Effect into a DisposeBag via its underlying mailbox? No — disposes it cleanly via stop().
+/// Stops watching and unsubscribes the underlying mailbox immediately.
 pub fn Effect.stop<T: std.Portable>(mut e: Effect<T>) -> bool {
     if !e.active {
         return false
     }
     e.active = false
     e.mailbox.unsubscribe()
+}
+
+/// Linear effect watching ANY ValuePipe<T> (SignalValueStream, SignalChangeStream,
+/// EventMailbox, DeliveryMailbox, or any composed Layer B operator pipe).
+pub linear struct PipeEffect<T, P> {
+    priv pipe: P
+    priv active: Shared<std.sync.CachePadded<Atomic<bool>>>
+    priv _tag: u8
+}
+
+/// Starts watching any ValuePipe<T>.
+pub fn Effect.watch_pipe<T, P: ?Discard + ValuePipe<T>>(move pipe: P) -> PipeEffect<T, P> {
+    PipeEffect {
+        pipe: move pipe,
+        active: Shared.new(std.sync.CachePadded.new(Atomic.new(true))),
+        _tag: 0,
+    }
+}
+
+pub fn PipeEffect.is_active<T, P: ?Discard>(e: PipeEffect<T, P>) -> bool {
+    e.active.with { p => p.value.load(.Acquire) }
+}
+
+pub fn PipeEffect.has_pending<T, P: ?Discard + ValuePipe<T>>(e: PipeEffect<T, P>) -> bool {
+    e.is_active() && ValuePipe.has_pending(e.pipe)
+}
+
+pub fn PipeEffect.drain<T, P: ?Discard + ValuePipe<T>>(mut e: PipeEffect<T, P>, handler: T -> ()) -> u64 fails { ReactiveError } {
+    if !e.is_active() {
+        return 0
+    }
+    let batch: Vec<T> = e.pipe.poll_values()?
+    let count: u64 = 0
+    for item in move batch {
+        if !e.is_active() {
+            break
+        }
+        handler(item)
+        count += 1
+    }
+    count
+}
+
+pub fn PipeEffect.drain_with_handler<T, P: ?Discard + ValuePipe<T>, H: ?Discard + EffectHandler<T>>(
+    mut e: PipeEffect<T, P>,
+    handler: H,
+) -> u64 fails { ReactiveError } {
+    if !e.is_active() {
+        return 0
+    }
+    let batch: Vec<T> = e.pipe.poll_values()?
+    let count: u64 = 0
+    for item in move batch {
+        if !e.is_active() {
+            break
+        }
+        handler.on_value(item)
+        count += 1
+    }
+    count
+}
+
+pub fn PipeEffect.stop<T, P: ?Discard>(e: PipeEffect<T, P>) -> bool {
+    e.active.with { p => p.value.swap(false, .AcqRel) }
+}
+
+pub fn PipeEffect.unsubscribe_handle<T, P: ?Discard>(e: PipeEffect<T, P>) -> Subscription {
+    Subscription.from_unsub_flag(e.active.share(), .None)
+}
+
+pub fn PipeEffect.into_pipe<T, P: ?Discard>(move e: PipeEffect<T, P>) -> P {
+    let PipeEffect { pipe, active, _tag: _t } = e
+    let _prev: bool = active.with { p => p.value.swap(false, .AcqRel) }
+    Shared.release(move active)
+    move pipe
+}
+
+pub fn PipeEffect.dispose<T, P: ?Discard + ClosePipe>(move e: PipeEffect<T, P>) {
+    let pipe: P = PipeEffect.into_pipe(move e)
+    ClosePipe.close_pipe(move pipe)
 }

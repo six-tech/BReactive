@@ -586,11 +586,11 @@ pub fn ListSnapshotDiffer.new<T>() -> ListSnapshotDiffer<T> {
     }
 }
 
-pub fn ListSnapshotDiffer.diff_by<T: std.Clone>(
+pub fn ListSnapshotDiffer.diff_by<T: std.Clone + std.Storable>(
     mut differ: ListSnapshotDiffer<T>,
     next: [T],
     eq_fn: (T, T) -> bool,
-) -> Option<ChangeSet<ListChange<T>>> {
+) -> Option<ChangeSet<ListChange<T>>> from {} {
     let changes: Vec<ListChange<T>> = []
     diff_list_by_with(differ.items.view_of(), next, mut differ.ws, mut changes, eq_fn)
     if changes.is_empty() {
@@ -598,13 +598,13 @@ pub fn ListSnapshotDiffer.diff_by<T: std.Clone>(
     }
     apply_list_changes(mut differ.items, changes.view_of())
     differ.version = std.u64.saturating_add(differ.version, 1)
-    .Some(ChangeSet.new(move changes, differ.version))
+    .Some(clone_detached(ChangeSet.new(move changes, differ.version)))
 }
 
-pub fn ListSnapshotDiffer.diff<T: std.Clone + std.Eq>(
+pub fn ListSnapshotDiffer.diff<T: std.Clone + std.Eq + std.Storable>(
     mut differ: ListSnapshotDiffer<T>,
     next: [T],
-) -> Option<ChangeSet<ListChange<T>>> {
+) -> Option<ChangeSet<ListChange<T>>> from {} {
     differ.diff_by(next) { a, b => a == b }
 }
 
@@ -630,18 +630,16 @@ pub fn CacheSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Hash + std.Storab
     next: [T],
     key_fn: T -> K,
     eq_fn: (T, T) -> bool,
-) -> Option<ChangeSet<CacheChange<K, T>>> {
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
+    // Keep the first occurrence's position with the last occurrence's value (matches Rust keyed_snapshot).
     let next_items: Map<K, T> = Map.with_capacity<K, T>(next.len())
-    let next_pos: Map<K, u64> = Map.with_capacity<K, u64>(next.len())
-    let next_order: Vec<Option<K>> = Vec.with_capacity<Option<K>>(next.len())
+    let next_order: Vec<K> = Vec.with_capacity<K>(next.len())
     for item in next {
-        let k: K = key_fn(item)
-        let slot: u64 = next_order.len()
-        if next_pos.replace(k.clone(), slot) is .Some(prev_slot) {
-            next_order[prev_slot] = .None
+        let k: K = clone_detached(key_fn(item))
+        if !next_items.contains(k) {
+            next_order.push(k.clone())
         }
-        next_items.insert(k.clone(), item.clone())
-        next_order.push(.Some(move k))
+        next_items.insert(move k, clone_detached(item))
     }
     let changes: Vec<CacheChange<K, T>> = []
     let old_len: u64 = differ.order.len()
@@ -667,56 +665,54 @@ pub fn CacheSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Hash + std.Storab
         }
     }
     let target_idx: u64 = 0
-    for slot_opt in move next_order {
-        if slot_opt is .Some(key) {
-            if next_items.remove(key) is .Some(next_val) {
-                if differ.items.get_view(key) is .Some(cur_val) {
-                    let existing_pos: u64 = differ.order.index_of(key) ?? target_idx
-                    if existing_pos != target_idx {
-                        let moved_to: u64 = differ.order.move_to(existing_pos, target_idx)
-                        changes.push(.Move {
-                            key: key.clone(),
-                            current: clone_detached(cur_val),
-                            current_index: moved_to,
-                            previous_index: existing_pos,
-                        })
-                    }
-                    if !eq_fn(cur_val, next_val) {
-                        let prev_owned: T = clone_detached(cur_val)
-                        differ.items.insert(key.clone(), next_val.clone())
-                        changes.push(.Update {
-                            key: move key,
-                            current: move next_val,
-                            previous: move prev_owned,
-                            current_index: .Some(target_idx),
-                            previous_index: .Some(target_idx),
-                        })
-                    }
-                } else {
-                    let inserted_at: u64 = differ.order.insert(target_idx, key.clone())
-                    differ.items.insert(key.clone(), next_val.clone())
-                    changes.push(.Add {
-                        key: move key,
-                        current: move next_val,
-                        current_index: .Some(inserted_at),
+    for key in move next_order {
+        if next_items.remove(key) is .Some(next_val) {
+            if differ.items.get_view(key) is .Some(cur_val) {
+                let existing_pos: u64 = differ.order.index_of(key) ?? target_idx
+                if existing_pos != target_idx {
+                    let moved_to: u64 = differ.order.move_to(existing_pos, target_idx)
+                    changes.push(.Move {
+                        key: key.clone(),
+                        current: clone_detached(cur_val),
+                        current_index: moved_to,
+                        previous_index: existing_pos,
                     })
                 }
+                if !eq_fn(cur_val, next_val) {
+                    let prev_owned: T = clone_detached(cur_val)
+                    differ.items.insert(key.clone(), next_val.clone())
+                    changes.push(.Update {
+                        key: move key,
+                        current: move next_val,
+                        previous: move prev_owned,
+                        current_index: .Some(target_idx),
+                        previous_index: .Some(target_idx),
+                    })
+                }
+            } else {
+                let inserted_at: u64 = differ.order.insert(target_idx, key.clone())
+                differ.items.insert(key.clone(), next_val.clone())
+                changes.push(.Add {
+                    key: move key,
+                    current: move next_val,
+                    current_index: .Some(inserted_at),
+                })
             }
-            target_idx += 1
         }
+        target_idx += 1
     }
     if changes.is_empty() {
         return .None
     }
     differ.version = std.u64.saturating_add(differ.version, 1)
-    .Some(ChangeSet.new(move changes, differ.version))
+    .Some(clone_detached(ChangeSet.new(move changes, differ.version)))
 }
 
 pub fn CacheSnapshotDiffer.diff<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut differ: CacheSnapshotDiffer<K, T>,
     next: [T],
     key_fn: T -> K,
-) -> Option<ChangeSet<CacheChange<K, T>>> {
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
     differ.diff_by(next, key_fn) { a, b => a == b }
 }
 
@@ -736,13 +732,13 @@ pub fn OptionalSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Storable, T: s
     next_opt: Option<T>,
     key_fn: T -> K,
     eq_fn: (T, T) -> bool,
-) -> Option<ChangeSet<CacheChange<K, T>>> {
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
     let changes: Vec<CacheChange<K, T>> = []
     match move std.mem.take(mut differ.entry) {
         .None => {
             if next_opt is .Some(cur) {
-                let k: K = key_fn(cur)
-                changes.push(.Add { key: k.clone(), current: cur.clone(), current_index: .Some(0) })
+                let k: K = clone_detached(key_fn(cur))
+                changes.push(.Add { key: k.clone(), current: clone_detached(cur), current_index: .Some(0) })
                 differ.entry = .Some(CacheEntry.new(move k, clone_detached(cur)))
             }
         }
@@ -750,13 +746,13 @@ pub fn OptionalSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Storable, T: s
             match next_opt {
                 .None => {
                     changes.push(.Remove {
-                        key: prev_entry.key.clone(),
-                        previous: prev_entry.value.clone(),
+                        key: clone_detached(prev_entry.key),
+                        previous: clone_detached(prev_entry.value),
                         previous_index: .Some(0),
                     })
                 }
                 .Some(cur) => {
-                    let k: K = key_fn(cur)
+                    let k: K = clone_detached(key_fn(cur))
                     if prev_entry.key == k {
                         if eq_fn(prev_entry.value, cur) {
                             differ.entry = .Some(move prev_entry)
@@ -764,8 +760,8 @@ pub fn OptionalSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Storable, T: s
                         }
                         changes.push(.Update {
                             key: k.clone(),
-                            current: cur.clone(),
-                            previous: prev_entry.value.clone(),
+                            current: clone_detached(cur),
+                            previous: clone_detached(prev_entry.value),
                             current_index: .Some(0),
                             previous_index: .Some(0),
                         })
@@ -795,13 +791,382 @@ pub fn OptionalSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Storable, T: s
         return .None
     }
     differ.version = std.u64.saturating_add(differ.version, 1)
-    .Some(ChangeSet.new(move changes, differ.version))
+    .Some(clone_detached(ChangeSet.new(move changes, differ.version)))
 }
 
 pub fn OptionalSnapshotDiffer.diff<K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut differ: OptionalSnapshotDiffer<K, T>,
     next_opt: Option<T>,
     key_fn: T -> K,
-) -> Option<ChangeSet<CacheChange<K, T>>> {
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
     differ.diff_by(next_opt, key_fn) { a, b => a == b }
+}
+
+// ============================================================================
+// Layer B: ValuePipe -> ChangePipe edit_diff* adapters
+// ============================================================================
+
+/// Layer B adapter diffing a ValuePipe<Vec<T>> into minimal ChangeSet<ListChange<T>> batches using Eq.
+pub linear struct ListEditDiffPipe<P, T> {
+    priv upstream: P
+    priv differ: ListSnapshotDiffer<T>
+}
+
+pub fn ListEditDiffPipe.new<P: ?Discard + ValuePipe<Vec<T>>, T>(move upstream: P) -> ListEditDiffPipe<P, T> {
+    ListEditDiffPipe {
+        upstream,
+        differ: ListSnapshotDiffer.new<T>(),
+    }
+}
+
+pub fn edit_diff_list<P: ?Discard + ValuePipe<Vec<T>>, T>(move upstream: P) -> ListEditDiffPipe<P, T> {
+    ListEditDiffPipe.new(move upstream)
+}
+
+pub fn ListEditDiffPipe.has_pending<P: ?Discard + ValuePipe<Vec<T>>, T>(s: ListEditDiffPipe<P, T>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ListEditDiffPipe.into_upstream<P: ?Discard, T>(move s: ListEditDiffPipe<P, T>) -> P {
+    let ListEditDiffPipe { upstream, differ: _d } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Vec<T>>, T: std.Clone + std.Eq + std.Storable> ChangePipe<ListChange<T>> for ListEditDiffPipe<P, T> {
+    fn has_pending(s: ListEditDiffPipe<P, T>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ListEditDiffPipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let snaps: Vec<Vec<T>> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let out: Vec<ChangeSet<ListChange<T>>> = []
+        for snap in move snaps {
+            if s.differ.diff(snap.view_of()) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Layer B adapter diffing a ValuePipe<Vec<T>> into minimal ChangeSet<ListChange<T>> batches using ValueEquality.
+pub linear struct ListEditDiffByPipe<P, T, Eq> {
+    priv upstream: P
+    priv differ: ListSnapshotDiffer<T>
+    priv equal: Eq
+}
+
+pub fn ListEditDiffByPipe.new<P: ?Discard + ValuePipe<Vec<T>>, T, Eq: ValueEquality<T>>(
+    move upstream: P,
+    move equal: Eq,
+) -> ListEditDiffByPipe<P, T, Eq> {
+    ListEditDiffByPipe {
+        upstream,
+        differ: ListSnapshotDiffer.new<T>(),
+        equal,
+    }
+}
+
+pub fn edit_diff_list_by<P: ?Discard + ValuePipe<Vec<T>>, T, Eq: ValueEquality<T>>(
+    move upstream: P,
+    move equal: Eq,
+) -> ListEditDiffByPipe<P, T, Eq> {
+    ListEditDiffByPipe.new(move upstream, move equal)
+}
+
+pub fn ListEditDiffByPipe.has_pending<P: ?Discard + ValuePipe<Vec<T>>, T, Eq>(
+    s: ListEditDiffByPipe<P, T, Eq>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ListEditDiffByPipe.into_upstream<P: ?Discard, T, Eq>(move s: ListEditDiffByPipe<P, T, Eq>) -> P {
+    let ListEditDiffByPipe { upstream, differ: _d, equal: _eq } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Vec<T>>, T: std.Clone + std.Storable, Eq: std.Clone + ValueEquality<T>> ChangePipe<ListChange<T>> for ListEditDiffByPipe<P, T, Eq> {
+    fn has_pending(s: ListEditDiffByPipe<P, T, Eq>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ListEditDiffByPipe<P, T, Eq>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let eq: Eq = s.equal.clone()
+        let snaps: Vec<Vec<T>> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let out: Vec<ChangeSet<ListChange<T>>> = []
+        for snap in move snaps {
+            if s.differ.diff_by(snap.view_of(), { a, b => ValueEquality.same(eq, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Layer B adapter diffing a ValuePipe<Vec<T>> into keyed ChangeSet<CacheChange<K, T>> batches using Eq.
+pub linear struct CacheEditDiffPipe<P, K, T, KS> {
+    priv upstream: P
+    priv differ: CacheSnapshotDiffer<K, T>
+    priv key_selector: KS
+}
+
+pub fn CacheEditDiffPipe.new<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: KeySelector<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+) -> CacheEditDiffPipe<P, K, T, KS> {
+    CacheEditDiffPipe {
+        upstream,
+        differ: CacheSnapshotDiffer.new<K, T>(),
+        key_selector,
+    }
+}
+
+pub fn edit_diff<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: KeySelector<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+) -> CacheEditDiffPipe<P, K, T, KS> {
+    CacheEditDiffPipe.new(move upstream, move key_selector)
+}
+
+pub fn CacheEditDiffPipe.has_pending<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS>(
+    s: CacheEditDiffPipe<P, K, T, KS>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn CacheEditDiffPipe.into_upstream<P: ?Discard, K, T, KS>(move s: CacheEditDiffPipe<P, K, T, KS>) -> P {
+    let CacheEditDiffPipe { upstream, differ: _d, key_selector: _ks } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Vec<T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable, KS: std.Clone + KeySelector<T, K>> ChangePipe<CacheChange<K, T>> for CacheEditDiffPipe<P, K, T, KS> {
+    fn has_pending(s: CacheEditDiffPipe<P, K, T, KS>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: CacheEditDiffPipe<P, K, T, KS>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let ks: KS = s.key_selector.clone()
+        let snaps: Vec<Vec<T>> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        for snap in move snaps {
+            if s.differ.diff(snap.view_of(), { item => clone_detached(KeySelector.key(ks, item)) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Layer B adapter diffing a ValuePipe<Vec<T>> into keyed ChangeSet<CacheChange<K, T>> batches using ValueEquality.
+pub linear struct CacheEditDiffByPipe<P, K, T, KS, Eq> {
+    priv upstream: P
+    priv differ: CacheSnapshotDiffer<K, T>
+    priv key_selector: KS
+    priv equal: Eq
+}
+
+pub fn CacheEditDiffByPipe.new<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: KeySelector<T, K>, Eq: ValueEquality<T>>(
+    move upstream: P,
+    move key_selector: KS,
+    move equal: Eq,
+) -> CacheEditDiffByPipe<P, K, T, KS, Eq> {
+    CacheEditDiffByPipe {
+        upstream,
+        differ: CacheSnapshotDiffer.new<K, T>(),
+        key_selector,
+        equal,
+    }
+}
+
+pub fn edit_diff_by<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: KeySelector<T, K>, Eq: ValueEquality<T>>(
+    move upstream: P,
+    move key_selector: KS,
+    move equal: Eq,
+) -> CacheEditDiffByPipe<P, K, T, KS, Eq> {
+    CacheEditDiffByPipe.new(move upstream, move key_selector, move equal)
+}
+
+pub fn CacheEditDiffByPipe.has_pending<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS, Eq>(
+    s: CacheEditDiffByPipe<P, K, T, KS, Eq>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn CacheEditDiffByPipe.into_upstream<P: ?Discard, K, T, KS, Eq>(move s: CacheEditDiffByPipe<P, K, T, KS, Eq>) -> P {
+    let CacheEditDiffByPipe { upstream, differ: _d, key_selector: _ks, equal: _eq } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Vec<T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS: std.Clone + KeySelector<T, K>, Eq: std.Clone + ValueEquality<T>> ChangePipe<CacheChange<K, T>> for CacheEditDiffByPipe<P, K, T, KS, Eq> {
+    fn has_pending(s: CacheEditDiffByPipe<P, K, T, KS, Eq>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: CacheEditDiffByPipe<P, K, T, KS, Eq>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let ks: KS = s.key_selector.clone()
+        let eq: Eq = s.equal.clone()
+        let snaps: Vec<Vec<T>> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        for snap in move snaps {
+            if s.differ.diff_by(
+                snap.view_of(),
+                { item => clone_detached(KeySelector.key(ks, item)) },
+                { a, b => ValueEquality.same(eq, a, b) },
+            ) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Layer B adapter diffing a ValuePipe<Option<T>> into 0-or-1 keyed ChangeSet<CacheChange<K, T>> batches using Eq.
+pub linear struct OptionalCacheEditDiffPipe<P, K, T, KS> {
+    priv upstream: P
+    priv differ: OptionalSnapshotDiffer<K, T>
+    priv key_selector: KS
+}
+
+pub fn OptionalCacheEditDiffPipe.new<P: ?Discard + ValuePipe<Option<T>>, K, T, KS: KeySelector<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+) -> OptionalCacheEditDiffPipe<P, K, T, KS> {
+    OptionalCacheEditDiffPipe {
+        upstream,
+        differ: OptionalSnapshotDiffer.new<K, T>(),
+        key_selector,
+    }
+}
+
+pub fn edit_diff_optional<P: ?Discard + ValuePipe<Option<T>>, K, T, KS: KeySelector<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+) -> OptionalCacheEditDiffPipe<P, K, T, KS> {
+    OptionalCacheEditDiffPipe.new(move upstream, move key_selector)
+}
+
+pub fn OptionalCacheEditDiffPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, K, T, KS>(
+    s: OptionalCacheEditDiffPipe<P, K, T, KS>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn OptionalCacheEditDiffPipe.into_upstream<P: ?Discard, K, T, KS>(
+    move s: OptionalCacheEditDiffPipe<P, K, T, KS>,
+) -> P {
+    let OptionalCacheEditDiffPipe { upstream, differ: _d, key_selector: _ks } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Eq + std.Storable, KS: std.Clone + KeySelector<T, K>> ChangePipe<CacheChange<K, T>> for OptionalCacheEditDiffPipe<P, K, T, KS> {
+    fn has_pending(s: OptionalCacheEditDiffPipe<P, K, T, KS>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: OptionalCacheEditDiffPipe<P, K, T, KS>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let ks: KS = s.key_selector.clone()
+        let opts: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        for opt in move opts {
+            if s.differ.diff(opt, { item => clone_detached(KeySelector.key(ks, item)) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
+}
+
+/// Layer B adapter diffing a ValuePipe<Option<T>> into 0-or-1 keyed ChangeSet<CacheChange<K, T>> batches using ValueEquality.
+pub linear struct OptionalCacheEditDiffByPipe<P, K, T, KS, Eq> {
+    priv upstream: P
+    priv differ: OptionalSnapshotDiffer<K, T>
+    priv key_selector: KS
+    priv equal: Eq
+}
+
+pub fn OptionalCacheEditDiffByPipe.new<P: ?Discard + ValuePipe<Option<T>>, K, T, KS: KeySelector<T, K>, Eq: ValueEquality<T>>(
+    move upstream: P,
+    move key_selector: KS,
+    move equal: Eq,
+) -> OptionalCacheEditDiffByPipe<P, K, T, KS, Eq> {
+    OptionalCacheEditDiffByPipe {
+        upstream,
+        differ: OptionalSnapshotDiffer.new<K, T>(),
+        key_selector,
+        equal,
+    }
+}
+
+pub fn edit_diff_optional_by<P: ?Discard + ValuePipe<Option<T>>, K, T, KS: KeySelector<T, K>, Eq: ValueEquality<T>>(
+    move upstream: P,
+    move key_selector: KS,
+    move equal: Eq,
+) -> OptionalCacheEditDiffByPipe<P, K, T, KS, Eq> {
+    OptionalCacheEditDiffByPipe.new(move upstream, move key_selector, move equal)
+}
+
+pub fn OptionalCacheEditDiffByPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, K, T, KS, Eq>(
+    s: OptionalCacheEditDiffByPipe<P, K, T, KS, Eq>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn OptionalCacheEditDiffByPipe.into_upstream<P: ?Discard, K, T, KS, Eq>(
+    move s: OptionalCacheEditDiffByPipe<P, K, T, KS, Eq>,
+) -> P {
+    let OptionalCacheEditDiffByPipe { upstream, differ: _d, key_selector: _ks, equal: _eq } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Storable, KS: std.Clone + KeySelector<T, K>, Eq: std.Clone + ValueEquality<T>> ChangePipe<CacheChange<K, T>> for OptionalCacheEditDiffByPipe<P, K, T, KS, Eq> {
+    fn has_pending(s: OptionalCacheEditDiffByPipe<P, K, T, KS, Eq>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: OptionalCacheEditDiffByPipe<P, K, T, KS, Eq>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !ValuePipe.has_pending(s.upstream) {
+            return []
+        }
+        let ks: KS = s.key_selector.clone()
+        let eq: Eq = s.equal.clone()
+        let opts: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        for opt in move opts {
+            if s.differ.diff_by(
+                opt,
+                { item => clone_detached(KeySelector.key(ks, item)) },
+                { a, b => ValueEquality.same(eq, a, b) },
+            ) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        out
+    }
 }

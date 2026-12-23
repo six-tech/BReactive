@@ -65,10 +65,10 @@ priv fn WriteOrder.len<I>(wo: WriteOrder<I>) -> u64 {
     wo.sequences.len()
 }
 
-priv fn WriteOrder.take_oldest<I: std.Clone + std.Eq + std.Hash>(
+priv fn WriteOrder.take_oldest_with_seq<I: std.Clone + std.Eq + std.Hash>(
     mut wo: WriteOrder<I>,
     limit: u64,
-    mut out: Vec<I>,
+    mut out: Vec<WriteSeqEntry<I>>,
 ) {
     loop {
         if wo.sequences.len() <= limit {
@@ -82,12 +82,68 @@ priv fn WriteOrder.take_oldest<I: std.Clone + std.Eq + std.Hash>(
                 }
                 if is_live {
                     let _rm: Option<u64> = wo.sequences.remove(entry.id)
-                    out.push(move entry.id)
+                    out.push(move entry)
                 }
             }
             .None => break
         }
     }
+}
+
+/// Restores previously taken oldest entries with their original sequence numbers so
+/// oldest items remain oldest on retry.
+priv fn WriteOrder.restore_entries<I: std.Clone + std.Eq + std.Hash>(
+    mut wo: WriteOrder<I>,
+    move entries: Vec<WriteSeqEntry<I>>,
+) {
+    loop {
+        match entries.try_pop() {
+            .Some(entry) => {
+                if !wo.sequences.contains(entry.id) {
+                    wo.sequences.insert(entry.id.clone(), entry.seq)
+                    wo.queue.push_front(move entry)
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn WriteOrder.take_oldest<I: std.Clone + std.Eq + std.Hash>(
+    mut wo: WriteOrder<I>,
+    limit: u64,
+    mut out: Vec<I>,
+) {
+    let entries: Vec<WriteSeqEntry<I>> = []
+    wo.take_oldest_with_seq(limit, mut entries)
+    for entry in move entries {
+        out.push(move entry.id)
+    }
+}
+
+// Package-internal free helpers so sibling files (e.g. ops_populate.blood) can use WriteOrder.
+priv fn write_order_new<I>() -> WriteOrder<I> {
+    WriteOrder.new<I>()
+}
+
+priv fn write_order_record<I: std.Clone + std.Eq + std.Hash>(mut wo: WriteOrder<I>, move id: I) {
+    wo.record(move id)
+}
+
+priv fn write_order_remove<I: std.Eq + std.Hash>(mut wo: WriteOrder<I>, id: I) {
+    wo.remove(id)
+}
+
+priv fn write_order_len<I>(wo: WriteOrder<I>) -> u64 {
+    wo.len()
+}
+
+priv fn write_order_take_oldest<I: std.Clone + std.Eq + std.Hash>(
+    mut wo: WriteOrder<I>,
+    limit: u64,
+    mut out: Vec<I>,
+) {
+    wo.take_oldest(limit, mut out)
 }
 
 priv fn insert_limit_vec<T>(mut vec: Vec<T>, index: u64, move item: T) {
@@ -646,9 +702,13 @@ pub linear struct SourceListLimiter<T> {
     priv ids: Vec<u64>
     priv next_id: u64
     priv order: WriteOrder<u64>
+    priv version: u64
+    priv collect_errors: bool
+    priv errors: Vec<CollectionError>
 }
 
 priv fn list_limiter_apply<T>(mut lim: SourceListLimiter<T>, batch: ChangeSet<ListChange<T>>) {
+    lim.version = batch.version
     for change in batch.changes {
         match change {
             .Add { index, .. } => {
@@ -710,82 +770,104 @@ priv fn list_limiter_apply<T>(mut lim: SourceListLimiter<T>, batch: ChangeSet<Li
     }
 }
 
+priv fn list_limiter_drain_conn<T: std.Clone + std.Portable + std.Storable>(
+    mut lim: SourceListLimiter<T>,
+) fails { CollectionError } {
+    if ChangePipe.has_pending(lim.conn) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut lim.conn)?
+        for batch in move batches {
+            list_limiter_apply(mut lim, batch)
+        }
+    }
+}
+
 priv fn list_limiter_evict<T: std.Clone + std.Portable + std.Storable>(
     mut lim: SourceListLimiter<T>,
 ) -> Vec<T> fails { CollectionError } {
-    if lim.order.len() <= lim.max_size {
-        return []
-    }
-    let old_ids: Vec<u64> = []
-    lim.order.take_oldest(lim.max_size, mut old_ids)
-    let id_set: Set<u64> = Set.new<u64>()
-    for id in old_ids {
-        let _ins: bool = id_set.insert(id)
-    }
-    let indices: Vec<u64> = []
-    let n: u64 = lim.ids.len()
-    for i in 0..n {
-        if id_set.contains(lim.ids[i]) {
-            indices.push(i)
+    let all_expired: Vec<T> = []
+    for _attempt in 0u64..16u64 {
+        list_limiter_drain_conn(mut lim)?
+        if lim.order.len() <= lim.max_size {
+            break
         }
-    }
-    if indices.is_empty() {
-        return []
-    }
-    let edit_res: Result<ChangeSet<ListChange<T>>, CollectionError> = try {
-        .Ok(lim.source.edit { mut u =>
-            loop (k: u64 = indices.len()) {
-                if k == 0 {
+        let taken: Vec<WriteSeqEntry<u64>> = []
+        lim.order.take_oldest_with_seq(lim.max_size, mut taken)
+        let id_set: Set<u64> = Set.new<u64>()
+        for entry in taken {
+            let _ins: bool = id_set.insert(entry.id)
+        }
+        let indices: Vec<u64> = []
+        let n: u64 = lim.ids.len()
+        for i in 0..n {
+            if id_set.contains(lim.ids[i]) {
+                indices.push(i)
+            }
+        }
+        if indices.is_empty() {
+            break
+        }
+        let expected_ver: u64 = lim.version
+        let version_mismatch: bool = false
+        let edit_res: Result<ChangeSet<ListChange<T>>, CollectionError> = try {
+            .Ok(lim.source.edit_at_version { mut u, ver =>
+                if ver != expected_ver {
+                    version_mismatch = true
+                    return
+                }
+                loop (k: u64 = indices.len()) {
+                    if k == 0 {
+                        break
+                    }
+                    let idx: u64 = indices[k - 1]
+                    let _rm: Option<T> = u.remove(idx)
+                    continue(k - 1)
+                }
+            }?)
+        } catch { e => .Err(e) }
+        match edit_res {
+            .Err(err) => {
+                lim.order.restore_entries(move taken)
+                if lim.collect_errors {
+                    lim.errors.push(err)
                     break
                 }
-                let idx: u64 = indices[k - 1]
-                let _rm: Option<T> = u.remove(idx)
-                continue(k - 1)
+                return fail err
             }
-        }?)
-    } catch { e => .Err(e) }
-    match edit_res {
-        .Err(err) => {
-            // Restore evicted IDs into order so the next poll retries the failed edit.
-            for id in move old_ids {
-                lim.order.record(id)
-            }
-            return fail err
-        }
-        .Ok(edit_batch) => {
-            let expired_rev: Vec<T> = []
-            for ch in move edit_batch.changes {
-                match ch {
-                    .Remove { old, .. } => expired_rev.push(move old)
-                    .RemoveRange { old, .. } => Vec.append_move(mut expired_rev, move old)
-                    .Clear { old } => Vec.append_move(mut expired_rev, move old)
-                    _ => {}
-                }
-            }
-            let expired: Vec<T> = Vec.with_capacity<T>(expired_rev.len())
-            loop (k: u64 = expired_rev.len()) {
-                if k == 0 {
+            .Ok(edit_batch) => {
+                if version_mismatch {
+                    lim.order.restore_entries(move taken)
+                    if ChangePipe.has_pending(lim.conn) {
+                        continue
+                    }
                     break
                 }
-                if expired_rev.try_pop() is .Some(item) {
-                    expired.push(move item)
+                let expired_rev: Vec<T> = []
+                for ch in move edit_batch.changes {
+                    match ch {
+                        .Remove { old, .. } => expired_rev.push(move old)
+                        .RemoveRange { old, .. } => Vec.append_move(mut expired_rev, move old)
+                        .Clear { old } => Vec.append_move(mut expired_rev, move old)
+                        _ => {}
+                    }
                 }
-                continue(k - 1)
-            }
-            // Drain mirrored eviction indices back out of ids.
-            loop (k: u64 = indices.len()) {
-                if k == 0 {
+                loop (k: u64 = expired_rev.len()) {
+                    if k == 0 {
+                        break
+                    }
+                    if expired_rev.try_pop() is .Some(item) {
+                        all_expired.push(move item)
+                    }
+                    continue(k - 1)
+                }
+                // Apply our own eviction batch AND any concurrent external batches through lim.
+                list_limiter_drain_conn(mut lim)?
+                if lim.order.len() <= lim.max_size {
                     break
                 }
-                let idx: u64 = indices[k - 1]
-                if idx < lim.ids.len() {
-                    let _rid: Option<u64> = lim.ids.try_remove(idx)
-                }
-                continue(k - 1)
             }
-            expired
         }
     }
+    all_expired
 }
 
 pub fn SourceListLimiter.attach<T: std.Clone + std.Portable + std.Storable>(
@@ -801,31 +883,82 @@ pub fn SourceListLimiter.attach<T: std.Clone + std.Portable + std.Storable>(
         ids: [],
         next_id: 0,
         order: WriteOrder.new<u64>(),
+        version: 0,
+        collect_errors: false,
+        errors: [],
     }
+}
+
+pub fn SourceListLimiter.attach_with_errors<T: std.Clone + std.Portable + std.Storable>(
+    source: SourceList<T>,
+    max_size: u64,
+) -> SourceListLimiter<T> fails { CollectionError } {
+    assert max_size > 0
+    let conn: ListConnection<T> = source.connect()?
+    SourceListLimiter {
+        source: source.share(),
+        conn: move conn,
+        max_size,
+        ids: [],
+        next_id: 0,
+        order: WriteOrder.new<u64>(),
+        version: 0,
+        collect_errors: true,
+        errors: [],
+    }
+}
+
+pub fn limit_list_size_to_with_errors<T: std.Clone + std.Portable + std.Storable>(
+    source: SourceList<T>,
+    max_size: u64,
+) -> SourceListLimiter<T> fails { CollectionError } {
+    SourceListLimiter.attach_with_errors(source, max_size)?
+}
+
+pub fn SourceListLimiter.has_pending<T: std.Portable + std.Storable>(lim: SourceListLimiter<T>) -> bool {
+    ChangePipe.has_pending(lim.conn) || lim.order.len() > lim.max_size
+}
+
+pub fn SourceListLimiter.take_errors<T>(mut lim: SourceListLimiter<T>) -> Vec<CollectionError> {
+    std.mem.take(mut lim.errors)
 }
 
 /// Polls pending source changes and evicts oldest items beyond max_size, returning evicted items.
 pub fn SourceListLimiter.poll_expired<T: std.Clone + std.Portable + std.Storable>(
     mut lim: SourceListLimiter<T>,
 ) -> Vec<T> fails { CollectionError } {
-    if ChangePipe.has_pending(lim.conn) {
-        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut lim.conn)?
-        for batch in move batches {
-            list_limiter_apply(mut lim, batch)
-        }
-    }
-    let expired: Vec<T> = list_limiter_evict(mut lim)?
-    // Drain the removal notification caused by our own eviction edit.
-    if ChangePipe.has_pending(lim.conn) {
-        let _self_batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut lim.conn)?
-    }
-    expired
+    list_limiter_evict(mut lim)?
 }
 
 pub fn SourceListLimiter.close<T: std.Portable>(move lim: SourceListLimiter<T>) {
-    let SourceListLimiter { source, conn, max_size: _m, ids: _i, next_id: _n, order: _o } = lim
+    let SourceListLimiter {
+        source,
+        conn,
+        max_size: _m,
+        ids: _i,
+        next_id: _n,
+        order: _o,
+        version: _v,
+        collect_errors: _ce,
+        errors: _e,
+    } = lim
     ListConnection.close(move conn)
     SourceList.close(move source)
+}
+
+impl<T: std.Clone + std.Portable + std.Storable> ValuePipe<Vec<T>> for SourceListLimiter<T> {
+    fn has_pending(s: SourceListLimiter<T>) -> bool {
+        SourceListLimiter.has_pending(s)
+    }
+
+    fn poll_values(mut s: SourceListLimiter<T>) -> Vec<Vec<T>> fails { ReactiveError } {
+        let expired: Vec<T> = SourceListLimiter.poll_expired(mut s) catch { err => fail map_coll_err(err) }
+        if expired.is_empty() {
+            []
+        } else {
+            [move expired]
+        }
+    }
 }
 
 /// Enforces a maximum size directly on a SourceCache by evicting least recently added/updated keys.
@@ -834,12 +967,16 @@ pub linear struct SourceCacheLimiter<K, T> {
     priv conn: CacheConnection<K, T>
     priv max_size: u64
     priv order: WriteOrder<K>
+    priv version: u64
+    priv collect_errors: bool
+    priv errors: Vec<CollectionError>
 }
 
 priv fn cache_limiter_apply<K: std.Clone + std.Eq + std.Hash, T>(
     mut lim: SourceCacheLimiter<K, T>,
     batch: ChangeSet<CacheChange<K, T>>,
 ) {
+    lim.version = batch.version
     for change in batch.changes {
         match change {
             .Add { key, .. } => lim.order.record(key.clone())
@@ -860,6 +997,17 @@ priv fn cache_limiter_apply<K: std.Clone + std.Eq + std.Hash, T>(
     }
 }
 
+priv fn cache_limiter_drain_conn<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    mut lim: SourceCacheLimiter<K, T>,
+) fails { CollectionError } {
+    if ChangePipe.has_pending(lim.conn) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut lim.conn)?
+        for batch in move batches {
+            cache_limiter_apply(mut lim, batch)
+        }
+    }
+}
+
 pub fn SourceCacheLimiter.attach<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     source: SourceCache<K, T>,
     max_size: u64,
@@ -871,54 +1019,134 @@ pub fn SourceCacheLimiter.attach<K: std.Clone + std.Eq + std.Hash + std.Portable
         conn: move conn,
         max_size,
         order: WriteOrder.new<K>(),
+        version: 0,
+        collect_errors: false,
+        errors: [],
     }
+}
+
+pub fn SourceCacheLimiter.attach_with_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    source: SourceCache<K, T>,
+    max_size: u64,
+) -> SourceCacheLimiter<K, T> fails { CollectionError } {
+    assert max_size > 0
+    let conn: CacheConnection<K, T> = source.connect()?
+    SourceCacheLimiter {
+        source: source.share(),
+        conn: move conn,
+        max_size,
+        order: WriteOrder.new<K>(),
+        version: 0,
+        collect_errors: true,
+        errors: [],
+    }
+}
+
+pub fn limit_cache_size_to_with_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    source: SourceCache<K, T>,
+    max_size: u64,
+) -> SourceCacheLimiter<K, T> fails { CollectionError } {
+    SourceCacheLimiter.attach_with_errors(source, max_size)?
+}
+
+pub fn SourceCacheLimiter.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    lim: SourceCacheLimiter<K, T>,
+) -> bool {
+    ChangePipe.has_pending(lim.conn) || lim.order.len() > lim.max_size
+}
+
+pub fn SourceCacheLimiter.take_errors<K, T>(mut lim: SourceCacheLimiter<K, T>) -> Vec<CollectionError> {
+    std.mem.take(mut lim.errors)
 }
 
 /// Polls pending source changes and evicts oldest keys beyond max_size, returning evicted entries.
 pub fn SourceCacheLimiter.poll_expired<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     mut lim: SourceCacheLimiter<K, T>,
 ) -> Vec<CacheEntry<K, T>> fails { CollectionError } {
-    if ChangePipe.has_pending(lim.conn) {
-        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut lim.conn)?
-        for batch in move batches {
-            cache_limiter_apply(mut lim, batch)
+    let all_expired: Vec<CacheEntry<K, T>> = []
+    for _attempt in 0u64..16u64 {
+        cache_limiter_drain_conn(mut lim)?
+        if lim.order.len() <= lim.max_size {
+            break
         }
-    }
-    if lim.order.len() <= lim.max_size {
-        return []
-    }
-    let old_keys: Vec<K> = []
-    lim.order.take_oldest(lim.max_size, mut old_keys)
-    let edit_res: Result<ChangeSet<CacheChange<K, T>>, CollectionError> = try {
-        .Ok(lim.source.remove_keys(old_keys.view_of())?)
-    } catch { e => .Err(e) }
-    match edit_res {
-        .Err(err) => {
-            for k in move old_keys {
-                lim.order.record(move k)
+        let taken: Vec<WriteSeqEntry<K>> = []
+        lim.order.take_oldest_with_seq(lim.max_size, mut taken)
+        if taken.is_empty() {
+            break
+        }
+        let expected_ver: u64 = lim.version
+        let version_mismatch: bool = false
+        let edit_res: Result<ChangeSet<CacheChange<K, T>>, CollectionError> = try {
+            .Ok(lim.source.edit_at_version { mut u, ver =>
+                if ver != expected_ver {
+                    version_mismatch = true
+                    return
+                }
+                for entry in taken {
+                    let _rm: Option<T> = u.remove_key(entry.id)
+                }
+            }?)
+        } catch { e => .Err(e) }
+        match edit_res {
+            .Err(err) => {
+                lim.order.restore_entries(move taken)
+                if lim.collect_errors {
+                    lim.errors.push(err)
+                    break
+                }
+                return fail err
             }
-            return fail err
-        }
-        .Ok(edit_batch) => {
-            let expired: Vec<CacheEntry<K, T>> = []
-            for ch in move edit_batch.changes {
-                match ch {
-                    .Remove { key, previous, .. } => expired.push(CacheEntry.new(move key, move previous))
-                    .Clear { previous } => Vec.append_move(mut expired, move previous)
-                    _ => {}
+            .Ok(edit_batch) => {
+                if version_mismatch {
+                    lim.order.restore_entries(move taken)
+                    if ChangePipe.has_pending(lim.conn) {
+                        continue
+                    }
+                    break
+                }
+                for ch in move edit_batch.changes {
+                    match ch {
+                        .Remove { key, previous, .. } => all_expired.push(CacheEntry.new(move key, move previous))
+                        .Clear { previous } => Vec.append_move(mut all_expired, move previous)
+                        _ => {}
+                    }
+                }
+                // Apply our own eviction batch AND any concurrent external batches through lim.
+                cache_limiter_drain_conn(mut lim)?
+                if lim.order.len() <= lim.max_size {
+                    break
                 }
             }
-            // Drain our own eviction batch so we stay synchronized without re-triggering.
-            if ChangePipe.has_pending(lim.conn) {
-                let _self_batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut lim.conn)?
-            }
-            expired
         }
     }
+    all_expired
 }
 
 pub fn SourceCacheLimiter.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(move lim: SourceCacheLimiter<K, T>) {
-    let SourceCacheLimiter { source, conn, max_size: _m, order: _o } = lim
+    let SourceCacheLimiter {
+        source,
+        conn,
+        max_size: _m,
+        order: _o,
+        version: _v,
+        collect_errors: _ce,
+        errors: _e,
+    } = lim
     CacheConnection.close(move conn)
     SourceCache.close(move source)
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable> ValuePipe<Vec<CacheEntry<K, T>>> for SourceCacheLimiter<K, T> {
+    fn has_pending(s: SourceCacheLimiter<K, T>) -> bool {
+        SourceCacheLimiter.has_pending(s)
+    }
+
+    fn poll_values(mut s: SourceCacheLimiter<K, T>) -> Vec<Vec<CacheEntry<K, T>>> fails { ReactiveError } {
+        let expired: Vec<CacheEntry<K, T>> = SourceCacheLimiter.poll_expired(mut s) catch { err => fail map_coll_err(err) }
+        if expired.is_empty() {
+            []
+        } else {
+            [move expired]
+        }
+    }
 }

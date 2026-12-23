@@ -516,6 +516,30 @@ pub fn ListSort.apply_by_key<T: std.Clone + std.Eq + std.Storable, K: std.Ord>(
     }
 }
 
+/// Applies a source list batch ordered descending by a key selector closure.
+pub fn ListSort.apply_by_key_descending<T: std.Clone + std.Eq + std.Storable, K: std.Ord>(
+    mut s: ListSort<T>,
+    batch: ChangeSet<ListChange<T>>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.apply(batch) { a, b =>
+        let ka: K = key_fn(a)
+        let kb: K = key_fn(b)
+        kb.cmp(ka)
+    }
+}
+
+/// Buffers source list changes before a dynamic comparer has been supplied.
+pub fn ListSort.buffer_source<T: std.Clone>(
+    mut s: ListSort<T>,
+    batch: ChangeSet<ListChange<T>>,
+) {
+    apply_list_changes(mut s.all, batch.changes.view_of())
+    if batch.version > s.version {
+        s.version = batch.version
+    }
+}
+
 /// Re-sorts all currently tracked items under a new comparer into out, emitting minimal Move deltas.
 pub fn ListSort.resort_into<T: std.Clone + std.Eq + std.Storable>(
     mut s: ListSort<T>,
@@ -568,6 +592,18 @@ pub fn ListSort.resort_by_key<T: std.Clone + std.Eq + std.Storable, K: std.Ord>(
         let ka: K = key_fn(a)
         let kb: K = key_fn(b)
         ka.cmp(kb)
+    }
+}
+
+/// Re-sorts all tracked items descending under a key selector closure.
+pub fn ListSort.resort_by_key_descending<T: std.Clone + std.Eq + std.Storable, K: std.Ord>(
+    mut s: ListSort<T>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.resort { a, b =>
+        let ka: K = key_fn(a)
+        let kb: K = key_fn(b)
+        kb.cmp(ka)
     }
 }
 
@@ -1037,6 +1073,30 @@ pub fn CacheKeyedSort.apply_keyed_by_key<K: std.Clone + std.Eq + std.Hash + std.
     }
 }
 
+/// Applies a keyed batch ordered descending by a key selector closure.
+pub fn CacheKeyedSort.apply_keyed_by_key_descending<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, SK: std.Ord>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> SK,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    s.apply_keyed(batch) { a, b =>
+        let ka: SK = key_fn(a)
+        let kb: SK = key_fn(b)
+        kb.cmp(ka)
+    }
+}
+
+/// Buffers source cache changes before a dynamic comparer has been supplied.
+pub fn CacheKeyedSort.buffer_source<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) {
+    apply_cache_changes(mut s.items, mut s.order, batch.changes.view_of())
+    if batch.version > s.version {
+        s.version = batch.version
+    }
+}
+
 /// Re-sorts all tracked cache entries under a new comparer into out, emitting keyed Move deltas.
 pub fn CacheKeyedSort.resort_keyed_into<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut s: CacheKeyedSort<K, T>,
@@ -1205,6 +1265,32 @@ pub fn CacheKeyedSort.apply_to_list<K: std.Clone + std.Eq + std.Hash + std.Stora
     }
 }
 
+/// Applies a keyed cache batch ordered by a key selector and projects to ListChange<T>.
+pub fn CacheKeyedSort.apply_to_list_by_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, SK: std.Ord>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> SK,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.apply_to_list(batch) { a, b =>
+        let ka: SK = key_fn(a)
+        let kb: SK = key_fn(b)
+        ka.cmp(kb)
+    }
+}
+
+/// Applies a keyed cache batch ordered descending by a key selector and projects to ListChange<T>.
+pub fn CacheKeyedSort.apply_to_list_by_key_descending<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, SK: std.Ord>(
+    mut s: CacheKeyedSort<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    key_fn: T -> SK,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.apply_to_list(batch) { a, b =>
+        let ka: SK = key_fn(a)
+        let kb: SK = key_fn(b)
+        kb.cmp(ka)
+    }
+}
+
 /// Re-sorts a cache under a new comparer and emits minimal ListChange<T> moves.
 pub fn CacheKeyedSort.resort_to_list<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut s: CacheKeyedSort<K, T>,
@@ -1298,6 +1384,15 @@ pub fn ListSortPipe.set_comparer<P: ?Discard, T: std.Clone + std.Eq + std.Storab
     move res
 }
 
+pub fn ListSortPipe.resort<P: ?Discard, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: ListSortPipe<P, T, C>,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+    let res: Option<ChangeSet<ListChange<T>>> = st.resort { a, b => Comparer.cmp_items(s.comparer, a, b) }
+    s.state = move st
+    move res
+}
+
 pub fn ListSortPipe.poll<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
     mut s: ListSortPipe<P, T, C>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
@@ -1334,6 +1429,7 @@ pub struct ListSortByKeyPipe<P, T, K, S> {
     priv upstream: P
     priv selector: S
     priv state: ListSort<T>
+    priv descending: bool
     priv _tag: u8
 }
 
@@ -1345,6 +1441,20 @@ pub fn ListSortByKeyPipe.new<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.
         upstream: move upstream,
         selector: move selector,
         state: ListSort.new<T>(),
+        descending: false,
+        _tag: 0,
+    }
+}
+
+pub fn ListSortByKeyPipe.new_descending<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.Ord, S: KeySelector<T, K>>(
+    move upstream: P,
+    move selector: S,
+) -> ListSortByKeyPipe<P, T, K, S> {
+    ListSortByKeyPipe {
+        upstream: move upstream,
+        selector: move selector,
+        state: ListSort.new<T>(),
+        descending: true,
         _tag: 0,
     }
 }
@@ -1356,8 +1466,22 @@ pub fn sort_list_by_key_fn<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.Or
     ListSortByKeyPipe.new<P, T, K, FnKeySelector<T, K>>(move upstream, FnKeySelector.new(func))
 }
 
+pub fn sort_list_by_key_descending<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.Ord, S: KeySelector<T, K>>(
+    move upstream: P,
+    move selector: S,
+) -> ListSortByKeyPipe<P, T, K, S> {
+    ListSortByKeyPipe.new_descending<P, T, K, S>(move upstream, move selector)
+}
+
+pub fn sort_list_by_key_descending_fn<P: ChangePipe<ListChange<T>> + ?Discard, T, K: std.Ord>(
+    move upstream: P,
+    func: fn(T) -> K,
+) -> ListSortByKeyPipe<P, T, K, FnKeySelector<T, K>> {
+    ListSortByKeyPipe.new_descending<P, T, K, FnKeySelector<T, K>>(move upstream, FnKeySelector.new(func))
+}
+
 pub fn ListSortByKeyPipe.into_upstream<P: ?Discard, T, K, S>(move s: ListSortByKeyPipe<P, T, K, S>) -> P {
-    let ListSortByKeyPipe { upstream, selector: _sel, state: _st, _tag: _t } = s
+    let ListSortByKeyPipe { upstream, selector: _sel, state: _st, descending: _d, _tag: _t } = s
     move upstream
 }
 
@@ -1376,8 +1500,14 @@ pub fn ListSortByKeyPipe.poll<P: ChangePipe<ListChange<T>> + ?Discard, T: std.Cl
     let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
     let out: Vec<ChangeSet<ListChange<T>>> = []
     let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+    let desc: bool = s.descending
     for batch in move batches {
-        if st.apply_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) }) is .Some(cs) {
+        let cs_opt: Option<ChangeSet<ListChange<T>>> = if desc {
+            st.apply_by_key_descending(batch, { item => clone_detached(KeySelector.key(s.selector, item)) })
+        } else {
+            st.apply_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) })
+        }
+        if cs_opt is .Some(cs) {
             out.push(move cs)
         }
     }
@@ -1460,6 +1590,15 @@ pub fn CacheKeyedSortPipe.set_comparer<P: ?Discard, K: std.Clone + std.Eq + std.
     move res
 }
 
+pub fn CacheKeyedSortPipe.resort<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: CacheKeyedSortPipe<P, K, T, C>,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    let res: Option<ChangeSet<CacheChange<K, T>>> = st.resort_keyed { a, b => Comparer.cmp_items(s.comparer, a, b) }
+    s.state = move st
+    move res
+}
+
 pub fn CacheKeyedSortPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, C: Comparer<T>>(
     mut s: CacheKeyedSortPipe<P, K, T, C>,
 ) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
@@ -1496,6 +1635,7 @@ pub struct CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
     priv upstream: P
     priv selector: S
     priv state: CacheKeyedSort<K, T>
+    priv descending: bool
     priv _tag: u8
 }
 
@@ -1507,6 +1647,20 @@ pub fn CacheKeyedSortByKeyPipe.new<P: ChangePipe<CacheChange<K, T>> + ?Discard, 
         upstream: move upstream,
         selector: move selector,
         state: CacheKeyedSort.new<K, T>(),
+        descending: false,
+        _tag: 0,
+    }
+}
+
+pub fn CacheKeyedSortByKeyPipe.new_descending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
+    CacheKeyedSortByKeyPipe {
+        upstream: move upstream,
+        selector: move selector,
+        state: CacheKeyedSort.new<K, T>(),
+        descending: true,
         _tag: 0,
     }
 }
@@ -1518,8 +1672,22 @@ pub fn sort_keyed_by_key_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, S
     CacheKeyedSortByKeyPipe.new<P, K, T, SK, FnKeySelector<T, SK>>(move upstream, FnKeySelector.new(func))
 }
 
+pub fn sort_keyed_by_key_descending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
+    CacheKeyedSortByKeyPipe.new_descending<P, K, T, SK, S>(move upstream, move selector)
+}
+
+pub fn sort_keyed_by_key_descending_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord>(
+    move upstream: P,
+    func: fn(T) -> SK,
+) -> CacheKeyedSortByKeyPipe<P, K, T, SK, FnKeySelector<T, SK>> {
+    CacheKeyedSortByKeyPipe.new_descending<P, K, T, SK, FnKeySelector<T, SK>>(move upstream, FnKeySelector.new(func))
+}
+
 pub fn CacheKeyedSortByKeyPipe.into_upstream<P: ?Discard, K, T, SK, S>(move s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>) -> P {
-    let CacheKeyedSortByKeyPipe { upstream, selector: _sel, state: _st, _tag: _t } = s
+    let CacheKeyedSortByKeyPipe { upstream, selector: _sel, state: _st, descending: _d, _tag: _t } = s
     move upstream
 }
 
@@ -1538,8 +1706,14 @@ pub fn CacheKeyedSortByKeyPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard,
     let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
     let out: Vec<ChangeSet<CacheChange<K, T>>> = []
     let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    let desc: bool = s.descending
     for batch in move batches {
-        if st.apply_keyed_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) }) is .Some(cs) {
+        let cs_opt: Option<ChangeSet<CacheChange<K, T>>> = if desc {
+            st.apply_keyed_by_key_descending(batch, { item => clone_detached(KeySelector.key(s.selector, item)) })
+        } else {
+            st.apply_keyed_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) })
+        }
+        if cs_opt is .Some(cs) {
             out.push(move cs)
         }
     }
@@ -1616,5 +1790,970 @@ impl<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Ha
     }
     fn poll_changes(mut s: CacheSortToListPipe<P, K, T, C>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
         s.poll()?
+    }
+}
+
+pub fn CacheSortToListPipe.set_comparer<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: CacheSortToListPipe<P, K, T, C>,
+    move comparer: C,
+) -> Option<ChangeSet<ListChange<T>>> {
+    s.comparer = move comparer
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    let res: Option<ChangeSet<ListChange<T>>> = st.resort_to_list { a, b => Comparer.cmp_items(s.comparer, a, b) }
+    s.state = move st
+    move res
+}
+
+pub fn CacheSortToListPipe.resort<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable, C: Comparer<T>>(
+    mut s: CacheSortToListPipe<P, K, T, C>,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    let res: Option<ChangeSet<ListChange<T>>> = st.resort_to_list { a, b => Comparer.cmp_items(s.comparer, a, b) }
+    s.state = move st
+    move res
+}
+
+/// Generic ChangePipe sorting a keyed cache stream by KeySelector and projecting to ListChange<T>.
+pub struct CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    priv upstream: P
+    priv selector: S
+    priv state: CacheKeyedSort<K, T>
+    priv descending: bool
+    priv _tag: u8
+}
+
+pub fn CacheSortByKeyToListPipe.new<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    CacheSortByKeyToListPipe {
+        upstream: move upstream,
+        selector: move selector,
+        state: CacheKeyedSort.new<K, T>(),
+        descending: false,
+        _tag: 0,
+    }
+}
+
+pub fn CacheSortByKeyToListPipe.new_descending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    CacheSortByKeyToListPipe {
+        upstream: move upstream,
+        selector: move selector,
+        state: CacheKeyedSort.new<K, T>(),
+        descending: true,
+        _tag: 0,
+    }
+}
+
+pub fn sort_cache_by_key_to_list<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    CacheSortByKeyToListPipe.new<P, K, T, SK, S>(move upstream, move selector)
+}
+
+pub fn sort_cache_by_key_to_list_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord>(
+    move upstream: P,
+    func: fn(T) -> SK,
+) -> CacheSortByKeyToListPipe<P, K, T, SK, FnKeySelector<T, SK>> {
+    CacheSortByKeyToListPipe.new<P, K, T, SK, FnKeySelector<T, SK>>(move upstream, FnKeySelector.new(func))
+}
+
+pub fn sort_cache_by_key_descending_to_list<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord, S: KeySelector<T, SK>>(
+    move upstream: P,
+    move selector: S,
+) -> CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    CacheSortByKeyToListPipe.new_descending<P, K, T, SK, S>(move upstream, move selector)
+}
+
+pub fn sort_cache_by_key_descending_to_list_fn<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK: std.Ord>(
+    move upstream: P,
+    func: fn(T) -> SK,
+) -> CacheSortByKeyToListPipe<P, K, T, SK, FnKeySelector<T, SK>> {
+    CacheSortByKeyToListPipe.new_descending<P, K, T, SK, FnKeySelector<T, SK>>(move upstream, FnKeySelector.new(func))
+}
+
+pub fn CacheSortByKeyToListPipe.into_upstream<P: ?Discard, K, T, SK, S>(
+    move s: CacheSortByKeyToListPipe<P, K, T, SK, S>,
+) -> P {
+    let CacheSortByKeyToListPipe { upstream, selector: _sel, state: _st, descending: _d, _tag: _t } = s
+    move upstream
+}
+
+pub fn CacheSortByKeyToListPipe.has_pending<P: ChangePipe<CacheChange<K, T>> + ?Discard, K, T, SK, S>(
+    s: CacheSortByKeyToListPipe<P, K, T, SK, S>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheSortByKeyToListPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    SK: std.Clone + std.Ord + std.Storable,
+    S: KeySelector<T, SK>,
+>(
+    mut s: CacheSortByKeyToListPipe<P, K, T, SK, S>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+    let desc: bool = s.descending
+    for batch in move batches {
+        let cs_opt: Option<ChangeSet<ListChange<T>>> = if desc {
+            st.apply_to_list_by_key_descending(batch, { item => clone_detached(KeySelector.key(s.selector, item)) })
+        } else {
+            st.apply_to_list_by_key(batch, { item => clone_detached(KeySelector.key(s.selector, item)) })
+        }
+        if cs_opt is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    SK: std.Clone + std.Ord + std.Storable,
+    S: KeySelector<T, SK>,
+> ChangePipe<ListChange<T>> for CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    fn has_pending(s: CacheSortByKeyToListPipe<P, K, T, SK, S>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+    fn poll_changes(mut s: CacheSortByKeyToListPipe<P, K, T, SK, S>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+// ============================================================================
+// Layer B: Stream-driven Dynamic & Resort ChangePipes
+// ============================================================================
+
+/// Dynamic comparer-stream list sort pipe (waits for first comparer before emitting).
+pub linear struct ListSortDynamicPipe<P, CP, T, C> {
+    priv upstream: P
+    priv comparers: CP
+    priv comparer: Option<C>
+    priv state: ListSort<T>
+}
+
+pub fn ListSortDynamicPipe.new<P: ChangePipe<ListChange<T>> + ?Discard, CP: ValuePipe<C> + ?Discard, T, C: Comparer<T>>(
+    move upstream: P,
+    move comparers: CP,
+) -> ListSortDynamicPipe<P, CP, T, C> {
+    ListSortDynamicPipe { upstream, comparers, comparer: .None, state: ListSort.new<T>() }
+}
+
+pub fn ListSortDynamicPipe.into_parts<P: ?Discard, CP: ?Discard, T, C>(
+    move s: ListSortDynamicPipe<P, CP, T, C>,
+) -> (P, CP) {
+    let ListSortDynamicPipe { upstream, comparers, comparer: _c, state: _st } = s
+    (move upstream, move comparers)
+}
+
+pub fn ListSortDynamicPipe.into_upstream<P: ?Discard, CP, T, C>(
+    move s: ListSortDynamicPipe<P, CP, T, C>,
+) -> P {
+    let ListSortDynamicPipe { upstream, comparers: _cp, comparer: _c, state: _st } = s
+    move upstream
+}
+
+pub fn ListSortDynamicPipe.has_pending<P: ChangePipe<ListChange<T>> + ?Discard, CP: ValuePipe<C> + ?Discard, T, C>(
+    s: ListSortDynamicPipe<P, CP, T, C>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.comparers)
+}
+
+pub fn ListSortDynamicPipe.poll<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+>(
+    mut s: ListSortDynamicPipe<P, CP, T, C>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    if ValuePipe.has_pending(s.comparers) {
+        let comps: Vec<C> = ValuePipe.poll_values(mut s.comparers) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+        for cmp in move comps {
+            let cmp_copy: C = cmp.clone()
+            s.comparer = .Some(move cmp)
+            if st.resort({ a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state = move st
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+        match s.comparer {
+            .Some(cmp) => {
+                let cmp_copy: C = cmp.clone()
+                for batch in move batches {
+                    if st.apply(batch, { a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                        out.push(move cs)
+                    }
+                }
+            }
+            .None => {
+                for batch in move batches {
+                    st.buffer_source(batch)
+                }
+            }
+        }
+        s.state = move st
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+> ChangePipe<ListChange<T>> for ListSortDynamicPipe<P, CP, T, C> {
+    fn has_pending(s: ListSortDynamicPipe<P, CP, T, C>) -> bool {
+        ListSortDynamicPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListSortDynamicPipe<P, CP, T, C>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListSortDynamicPipe.poll(mut s)?
+    }
+}
+
+/// Fixed-comparer list sort pipe that resorts whenever resort_pipe emits a trigger.
+pub linear struct ListSortWithResortPipe<P, RP, T, C, Trig> {
+    priv upstream: P
+    priv resort_pipe: RP
+    priv comparer: C
+    priv state: ListSort<T>
+    priv _trig: Option<Trig>
+}
+
+pub fn ListSortWithResortPipe.new<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T,
+    C: Comparer<T>,
+    Trig,
+>(
+    move upstream: P,
+    move comparer: C,
+    move resort_pipe: RP,
+) -> ListSortWithResortPipe<P, RP, T, C, Trig> {
+    ListSortWithResortPipe { upstream, resort_pipe, comparer, state: ListSort.new<T>(), _trig: .None }
+}
+
+pub fn ListSortWithResortPipe.into_parts<P: ?Discard, RP: ?Discard, T, C, Trig>(
+    move s: ListSortWithResortPipe<P, RP, T, C, Trig>,
+) -> (P, RP) {
+    let ListSortWithResortPipe { upstream, resort_pipe, comparer: _c, state: _st, _trig: _t } = s
+    (move upstream, move resort_pipe)
+}
+
+pub fn ListSortWithResortPipe.into_upstream<P: ?Discard, RP, T, C, Trig>(
+    move s: ListSortWithResortPipe<P, RP, T, C, Trig>,
+) -> P {
+    let ListSortWithResortPipe { upstream, resort_pipe: _rp, comparer: _c, state: _st, _trig: _t } = s
+    move upstream
+}
+
+pub fn ListSortWithResortPipe.has_pending<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T,
+    C,
+    Trig,
+>(
+    s: ListSortWithResortPipe<P, RP, T, C, Trig>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.resort_pipe)
+}
+
+pub fn ListSortWithResortPipe.poll<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T: std.Clone + std.Eq + std.Storable,
+    C: Comparer<T>,
+    Trig,
+>(
+    mut s: ListSortWithResortPipe<P, RP, T, C, Trig>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+        for batch in move batches {
+            if st.apply(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state = move st
+    }
+    if ValuePipe.has_pending(s.resort_pipe) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.resort_pipe) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        if !trigs.is_empty() {
+            let st: ListSort<T> = std.mem.replace(mut s.state, ListSort.new<T>())
+            if st.resort({ a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+            s.state = move st
+        }
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T: std.Clone + std.Eq + std.Storable,
+    C: Comparer<T>,
+    Trig,
+> ChangePipe<ListChange<T>> for ListSortWithResortPipe<P, RP, T, C, Trig> {
+    fn has_pending(s: ListSortWithResortPipe<P, RP, T, C, Trig>) -> bool {
+        ListSortWithResortPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListSortWithResortPipe<P, RP, T, C, Trig>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListSortWithResortPipe.poll(mut s)?
+    }
+}
+
+/// Dynamic comparer-stream + resort-trigger list sort pipe.
+pub linear struct ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig> {
+    priv inner: ListSortDynamicPipe<P, CP, T, C>
+    priv resort_pipe: RP
+    priv _trig: Option<Trig>
+}
+
+pub fn ListSortDynamicWithResortPipe.new<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T,
+    C: Comparer<T>,
+    Trig,
+>(
+    move upstream: P,
+    move comparers: CP,
+    move resort_pipe: RP,
+) -> ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig> {
+    ListSortDynamicWithResortPipe {
+        inner: ListSortDynamicPipe.new(move upstream, move comparers),
+        resort_pipe,
+        _trig: .None,
+    }
+}
+
+pub fn ListSortDynamicWithResortPipe.into_parts<P: ?Discard, CP: ?Discard, RP: ?Discard, T, C, Trig>(
+    move s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>,
+) -> (P, CP, RP) {
+    let ListSortDynamicWithResortPipe { inner, resort_pipe, _trig: _t } = s
+    let (up, cp) = ListSortDynamicPipe.into_parts(move inner)
+    (move up, move cp, move resort_pipe)
+}
+
+pub fn ListSortDynamicWithResortPipe.into_upstream<P: ?Discard, CP, RP, T, C, Trig>(
+    move s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>,
+) -> P {
+    let ListSortDynamicWithResortPipe { inner, resort_pipe: _rp, _trig: _t } = s
+    ListSortDynamicPipe.into_upstream(move inner)
+}
+
+pub fn ListSortDynamicWithResortPipe.has_pending<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T,
+    C,
+    Trig,
+>(
+    s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>,
+) -> bool {
+    ListSortDynamicPipe.has_pending(s.inner) || ValuePipe.has_pending(s.resort_pipe)
+}
+
+pub fn ListSortDynamicWithResortPipe.poll<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+    Trig,
+>(
+    mut s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = ListSortDynamicPipe.poll(mut s.inner)?
+    if ValuePipe.has_pending(s.resort_pipe) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.resort_pipe) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        if !trigs.is_empty() {
+            if s.inner.comparer is .Some(cmp) {
+                let cmp_copy: C = cmp.clone()
+                let st: ListSort<T> = std.mem.replace(mut s.inner.state, ListSort.new<T>())
+                if st.resort({ a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                    out.push(move cs)
+                }
+                s.inner.state = move st
+            }
+        }
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+    Trig,
+> ChangePipe<ListChange<T>> for ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig> {
+    fn has_pending(s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>) -> bool {
+        ListSortDynamicWithResortPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListSortDynamicWithResortPipe.poll(mut s)?
+    }
+}
+
+/// Dynamic comparer-stream cache sort pipe projecting to ListChange<T>.
+pub linear struct CacheSortDynamicPipe<P, CP, K, T, C> {
+    priv upstream: P
+    priv comparers: CP
+    priv comparer: Option<C>
+    priv state: CacheKeyedSort<K, T>
+}
+
+pub fn CacheSortDynamicPipe.new<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K,
+    T,
+    C: Comparer<T>,
+>(
+    move upstream: P,
+    move comparers: CP,
+) -> CacheSortDynamicPipe<P, CP, K, T, C> {
+    CacheSortDynamicPipe { upstream, comparers, comparer: .None, state: CacheKeyedSort.new<K, T>() }
+}
+
+pub fn CacheSortDynamicPipe.into_parts<P: ?Discard, CP: ?Discard, K, T, C>(
+    move s: CacheSortDynamicPipe<P, CP, K, T, C>,
+) -> (P, CP) {
+    let CacheSortDynamicPipe { upstream, comparers, comparer: _c, state: _st } = s
+    (move upstream, move comparers)
+}
+
+pub fn CacheSortDynamicPipe.into_upstream<P: ?Discard, CP, K, T, C>(
+    move s: CacheSortDynamicPipe<P, CP, K, T, C>,
+) -> P {
+    let CacheSortDynamicPipe { upstream, comparers: _cp, comparer: _c, state: _st } = s
+    move upstream
+}
+
+pub fn CacheSortDynamicPipe.has_pending<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K,
+    T,
+    C,
+>(
+    s: CacheSortDynamicPipe<P, CP, K, T, C>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.comparers)
+}
+
+pub fn CacheSortDynamicPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+>(
+    mut s: CacheSortDynamicPipe<P, CP, K, T, C>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    if ValuePipe.has_pending(s.comparers) {
+        let comps: Vec<C> = ValuePipe.poll_values(mut s.comparers) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+        for cmp in move comps {
+            let cmp_copy: C = cmp.clone()
+            s.comparer = .Some(move cmp)
+            if st.resort_to_list({ a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state = move st
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+        match s.comparer {
+            .Some(cmp) => {
+                let cmp_copy: C = cmp.clone()
+                for batch in move batches {
+                    if st.apply_to_list(batch, { a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                        out.push(move cs)
+                    }
+                }
+            }
+            .None => {
+                for batch in move batches {
+                    st.buffer_source(batch)
+                }
+            }
+        }
+        s.state = move st
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+> ChangePipe<ListChange<T>> for CacheSortDynamicPipe<P, CP, K, T, C> {
+    fn has_pending(s: CacheSortDynamicPipe<P, CP, K, T, C>) -> bool {
+        CacheSortDynamicPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheSortDynamicPipe<P, CP, K, T, C>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        CacheSortDynamicPipe.poll(mut s)?
+    }
+}
+
+/// Fixed-comparer cache-to-list sort pipe that resorts whenever resort_pipe emits a trigger.
+pub linear struct CacheSortWithResortPipe<P, RP, K, T, C, Trig> {
+    priv upstream: P
+    priv resort_pipe: RP
+    priv comparer: C
+    priv state: CacheKeyedSort<K, T>
+    priv _trig: Option<Trig>
+}
+
+pub fn CacheSortWithResortPipe.new<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K,
+    T,
+    C: Comparer<T>,
+    Trig,
+>(
+    move upstream: P,
+    move comparer: C,
+    move resort_pipe: RP,
+) -> CacheSortWithResortPipe<P, RP, K, T, C, Trig> {
+    CacheSortWithResortPipe { upstream, resort_pipe, comparer, state: CacheKeyedSort.new<K, T>(), _trig: .None }
+}
+
+pub fn CacheSortWithResortPipe.into_parts<P: ?Discard, RP: ?Discard, K, T, C, Trig>(
+    move s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> (P, RP) {
+    let CacheSortWithResortPipe { upstream, resort_pipe, comparer: _c, state: _st, _trig: _t } = s
+    (move upstream, move resort_pipe)
+}
+
+pub fn CacheSortWithResortPipe.into_upstream<P: ?Discard, RP, K, T, C, Trig>(
+    move s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> P {
+    let CacheSortWithResortPipe { upstream, resort_pipe: _rp, comparer: _c, state: _st, _trig: _t } = s
+    move upstream
+}
+
+pub fn CacheSortWithResortPipe.has_pending<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K,
+    T,
+    C,
+    Trig,
+>(
+    s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.resort_pipe)
+}
+
+pub fn CacheSortWithResortPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: Comparer<T>,
+    Trig,
+>(
+    mut s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+        for batch in move batches {
+            if st.apply_to_list(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state = move st
+    }
+    if ValuePipe.has_pending(s.resort_pipe) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.resort_pipe) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        if !trigs.is_empty() {
+            let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+            if st.resort_to_list({ a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+            s.state = move st
+        }
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: Comparer<T>,
+    Trig,
+> ChangePipe<ListChange<T>> for CacheSortWithResortPipe<P, RP, K, T, C, Trig> {
+    fn has_pending(s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>) -> bool {
+        CacheSortWithResortPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        CacheSortWithResortPipe.poll(mut s)?
+    }
+}
+
+/// Dynamic comparer-stream keyed cache sort pipe emitting CacheChange<K, T>.
+pub linear struct CacheKeyedSortDynamicPipe<P, CP, K, T, C> {
+    priv upstream: P
+    priv comparers: CP
+    priv comparer: Option<C>
+    priv state: CacheKeyedSort<K, T>
+}
+
+pub fn CacheKeyedSortDynamicPipe.new<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K,
+    T,
+    C: Comparer<T>,
+>(
+    move upstream: P,
+    move comparers: CP,
+) -> CacheKeyedSortDynamicPipe<P, CP, K, T, C> {
+    CacheKeyedSortDynamicPipe { upstream, comparers, comparer: .None, state: CacheKeyedSort.new<K, T>() }
+}
+
+pub fn CacheKeyedSortDynamicPipe.into_parts<P: ?Discard, CP: ?Discard, K, T, C>(
+    move s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>,
+) -> (P, CP) {
+    let CacheKeyedSortDynamicPipe { upstream, comparers, comparer: _c, state: _st } = s
+    (move upstream, move comparers)
+}
+
+pub fn CacheKeyedSortDynamicPipe.into_upstream<P: ?Discard, CP, K, T, C>(
+    move s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>,
+) -> P {
+    let CacheKeyedSortDynamicPipe { upstream, comparers: _cp, comparer: _c, state: _st } = s
+    move upstream
+}
+
+pub fn CacheKeyedSortDynamicPipe.has_pending<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K,
+    T,
+    C,
+>(
+    s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.comparers)
+}
+
+pub fn CacheKeyedSortDynamicPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+>(
+    mut s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    if ValuePipe.has_pending(s.comparers) {
+        let comps: Vec<C> = ValuePipe.poll_values(mut s.comparers) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+        for cmp in move comps {
+            let cmp_copy: C = cmp.clone()
+            s.comparer = .Some(move cmp)
+            if st.resort_keyed({ a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state = move st
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+        match s.comparer {
+            .Some(cmp) => {
+                let cmp_copy: C = cmp.clone()
+                for batch in move batches {
+                    if st.apply_keyed(batch, { a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                        out.push(move cs)
+                    }
+                }
+            }
+            .None => {
+                for batch in move batches {
+                    st.buffer_source(batch)
+                }
+            }
+        }
+        s.state = move st
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+> ChangePipe<CacheChange<K, T>> for CacheKeyedSortDynamicPipe<P, CP, K, T, C> {
+    fn has_pending(s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>) -> bool {
+        CacheKeyedSortDynamicPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheKeyedSortDynamicPipe.poll(mut s)?
+    }
+}
+
+/// Fixed-comparer keyed cache sort pipe that resorts whenever resort_pipe emits a trigger.
+pub linear struct CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig> {
+    priv upstream: P
+    priv resort_pipe: RP
+    priv comparer: C
+    priv state: CacheKeyedSort<K, T>
+    priv _trig: Option<Trig>
+}
+
+pub fn CacheKeyedSortWithResortPipe.new<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K,
+    T,
+    C: Comparer<T>,
+    Trig,
+>(
+    move upstream: P,
+    move comparer: C,
+    move resort_pipe: RP,
+) -> CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig> {
+    CacheKeyedSortWithResortPipe { upstream, resort_pipe, comparer, state: CacheKeyedSort.new<K, T>(), _trig: .None }
+}
+
+pub fn CacheKeyedSortWithResortPipe.into_parts<P: ?Discard, RP: ?Discard, K, T, C, Trig>(
+    move s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> (P, RP) {
+    let CacheKeyedSortWithResortPipe { upstream, resort_pipe, comparer: _c, state: _st, _trig: _t } = s
+    (move upstream, move resort_pipe)
+}
+
+pub fn CacheKeyedSortWithResortPipe.into_upstream<P: ?Discard, RP, K, T, C, Trig>(
+    move s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> P {
+    let CacheKeyedSortWithResortPipe { upstream, resort_pipe: _rp, comparer: _c, state: _st, _trig: _t } = s
+    move upstream
+}
+
+pub fn CacheKeyedSortWithResortPipe.has_pending<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K,
+    T,
+    C,
+    Trig,
+>(
+    s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.resort_pipe)
+}
+
+pub fn CacheKeyedSortWithResortPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: Comparer<T>,
+    Trig,
+>(
+    mut s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+        for batch in move batches {
+            if st.apply_keyed(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state = move st
+    }
+    if ValuePipe.has_pending(s.resort_pipe) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.resort_pipe) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        if !trigs.is_empty() {
+            let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
+            if st.resort_keyed({ a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
+                out.push(move cs)
+            }
+            s.state = move st
+        }
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: Comparer<T>,
+    Trig,
+> ChangePipe<CacheChange<K, T>> for CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig> {
+    fn has_pending(s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>) -> bool {
+        CacheKeyedSortWithResortPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheKeyedSortWithResortPipe.poll(mut s)?
+    }
+}
+
+/// Dynamic comparer-stream + resort-trigger keyed cache sort pipe.
+pub linear struct CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig> {
+    priv inner: CacheKeyedSortDynamicPipe<P, CP, K, T, C>
+    priv resort_pipe: RP
+    priv _trig: Option<Trig>
+}
+
+pub fn CacheKeyedSortDynamicWithResortPipe.new<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K,
+    T,
+    C: Comparer<T>,
+    Trig,
+>(
+    move upstream: P,
+    move comparers: CP,
+    move resort_pipe: RP,
+) -> CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig> {
+    CacheKeyedSortDynamicWithResortPipe {
+        inner: CacheKeyedSortDynamicPipe.new(move upstream, move comparers),
+        resort_pipe,
+        _trig: .None,
+    }
+}
+
+pub fn CacheKeyedSortDynamicWithResortPipe.into_parts<P: ?Discard, CP: ?Discard, RP: ?Discard, K, T, C, Trig>(
+    move s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>,
+) -> (P, CP, RP) {
+    let CacheKeyedSortDynamicWithResortPipe { inner, resort_pipe, _trig: _t } = s
+    let (up, cp) = CacheKeyedSortDynamicPipe.into_parts(move inner)
+    (move up, move cp, move resort_pipe)
+}
+
+pub fn CacheKeyedSortDynamicWithResortPipe.into_upstream<P: ?Discard, CP, RP, K, T, C, Trig>(
+    move s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>,
+) -> P {
+    let CacheKeyedSortDynamicWithResortPipe { inner, resort_pipe: _rp, _trig: _t } = s
+    CacheKeyedSortDynamicPipe.into_upstream(move inner)
+}
+
+pub fn CacheKeyedSortDynamicWithResortPipe.has_pending<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K,
+    T,
+    C,
+    Trig,
+>(
+    s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>,
+) -> bool {
+    CacheKeyedSortDynamicPipe.has_pending(s.inner) || ValuePipe.has_pending(s.resort_pipe)
+}
+
+pub fn CacheKeyedSortDynamicWithResortPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+    Trig,
+>(
+    mut s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = CacheKeyedSortDynamicPipe.poll(mut s.inner)?
+    if ValuePipe.has_pending(s.resort_pipe) {
+        let trigs: Vec<Trig> = ValuePipe.poll_values(mut s.resort_pipe) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        if !trigs.is_empty() {
+            if s.inner.comparer is .Some(cmp) {
+                let cmp_copy: C = cmp.clone()
+                let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.inner.state, CacheKeyedSort.new<K, T>())
+                if st.resort_keyed({ a, b => Comparer.cmp_items(cmp_copy, a, b) }) is .Some(cs) {
+                    out.push(move cs)
+                }
+                s.inner.state = move st
+            }
+        }
+    }
+    out
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    CP: ValuePipe<C> + ?Discard,
+    RP: ValuePipe<Trig> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    C: std.Clone + Comparer<T>,
+    Trig,
+> ChangePipe<CacheChange<K, T>> for CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig> {
+    fn has_pending(s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>) -> bool {
+        CacheKeyedSortDynamicWithResortPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheKeyedSortDynamicWithResortPipe.poll(mut s)?
     }
 }

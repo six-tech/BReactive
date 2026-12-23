@@ -129,12 +129,58 @@ pub fn dispose_composite_with(move composite: CompositeSubscription, bag: Dispos
 }
 
 /// Moves a nested DisposeBag into a parent DisposeBag so it disposes when the parent disposes.
+/// The child bag stays active (not disposed) until the parent bag disposes, clears, or closes.
 pub fn DisposeBag.add_child(b: DisposeBag, move child: DisposeBag) {
-    // Disposing a child bag directly requires wrapping its subscriptions if called later.
-    let drained: Vec<Subscription> = Shared.with_mutex(child.state) { mut st =>
-        std.mem.replace(mut st.subscriptions, Vec.new_linear<Subscription>())
+    b.add(Subscription.from_dispose_bag(move child))
+}
+
+/// Linear disposable wrapper around a Subscription, ensuring disposal runs once via dispose(move d).
+pub linear struct Disposable {
+    priv subscription: Subscription
+}
+
+pub fn Disposable.new(move subscription: Subscription) -> Disposable {
+    Disposable { subscription: move subscription }
+}
+
+pub fn Disposable.empty() -> Disposable {
+    Disposable { subscription: Subscription.empty() }
+}
+
+pub fn Disposable.dispose(move d: Disposable) {
+    let Disposable { subscription } = d
+    Subscription.dispose(move subscription)
+}
+
+pub fn Disposable.into_subscription(move d: Disposable) -> Subscription {
+    let Disposable { subscription } = d
+    move subscription
+}
+
+/// Hands a subscription-like value to a DisposeBag so it disposes when the bag disposes.
+pub trait DisposeWith {
+    fn dispose_with_bag(move s: Self, bag: DisposeBag)
+}
+
+impl DisposeWith for Subscription {
+    fn dispose_with_bag(move s: Subscription, bag: DisposeBag) {
+        bag.add(move s)
     }
-    child.dispose()
-    DisposeBag.close(move child)
-    b.add(Subscription.many(move drained))
+}
+
+impl DisposeWith for CompositeSubscription {
+    fn dispose_with_bag(move s: CompositeSubscription, bag: DisposeBag) {
+        dispose_composite_with(move s, bag)
+    }
+}
+
+impl DisposeWith for Disposable {
+    fn dispose_with_bag(move s: Disposable, bag: DisposeBag) {
+        bag.add(Disposable.into_subscription(move s))
+    }
+}
+
+/// Uniform resource cleanup trait for linear reactive handles (Signals, Computed, Streams, Mailboxes).
+pub trait Closeable {
+    fn close_handle(move s: Self)
 }

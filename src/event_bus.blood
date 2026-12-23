@@ -100,7 +100,141 @@ pub fn EventMailbox.unsubscribe<T: std.Portable>(m: EventMailbox<T>) -> bool {
     m.mailbox.unsubscribe()
 }
 
+pub fn EventMailbox.unsubscribe_handle<T: std.Portable>(m: EventMailbox<T>) -> Subscription {
+    m.mailbox.unsubscribe_handle()
+}
+
 pub fn EventMailbox.close<T: std.Portable>(move m: EventMailbox<T>) {
     let EventMailbox { mailbox } = m
     DeliveryMailbox.close(move mailbox)
+}
+
+impl<T: std.Portable> Closeable for EventMailbox<T> {
+    fn close_handle(move s: EventMailbox<T>) {
+        EventMailbox.close(move s)
+    }
+}
+
+/// Mapped view of an EventStream<T> transforming each emitted event via OwnedMapper<T, U>.
+pub linear struct MappedEventStream<T, U, M> {
+    priv source: EventStream<T>
+    priv mapper: M
+    priv _tag: u8
+}
+
+/// Per-subscriber FIFO mailbox for a MappedEventStream<T, U, M>, implementing ValuePipe<U>.
+pub linear struct MappedEventMailbox<T, U, M> {
+    priv mailbox: DeliveryMailbox<T>
+    priv mapper: M
+    priv _tag: u8
+}
+
+/// Transforms an EventStream<T> into a MappedEventStream<T, U, M>.
+pub fn EventStream.map<T: std.Portable, U, M: OwnedMapper<T, U>>(
+    move s: EventStream<T>,
+    move mapper: M,
+) -> MappedEventStream<T, U, M> {
+    MappedEventStream {
+        source: move s,
+        mapper: move mapper,
+        _tag: 0,
+    }
+}
+
+pub fn MappedEventStream.share<T: std.Portable, U, M: std.Clone>(
+    s: MappedEventStream<T, U, M>,
+) -> MappedEventStream<T, U, M> {
+    MappedEventStream {
+        source: s.source.share(),
+        mapper: s.mapper.clone(),
+        _tag: 0,
+    }
+}
+
+pub fn MappedEventStream.subscribe<T: std.Portable, U, M: std.Clone>(
+    s: MappedEventStream<T, U, M>,
+) -> MappedEventMailbox<T, U, M> {
+    MappedEventMailbox {
+        mailbox: s.source.subscribe_raw(),
+        mapper: s.mapper.clone(),
+        _tag: 0,
+    }
+}
+
+pub fn MappedEventStream.into_mailbox<T: std.Portable, U, M>(
+    move s: MappedEventStream<T, U, M>,
+) -> MappedEventMailbox<T, U, M> {
+    let MappedEventStream { source, mapper, _tag: _t } = s
+    let mailbox: DeliveryMailbox<T> = source.subscribe_raw()
+    EventStream.close(move source)
+    MappedEventMailbox {
+        mailbox: move mailbox,
+        mapper: move mapper,
+        _tag: 0,
+    }
+}
+
+pub fn MappedEventStream.close<T: std.Portable, U, M>(move s: MappedEventStream<T, U, M>) {
+    let MappedEventStream { source, mapper: _m, _tag: _t } = s
+    EventStream.close(move source)
+}
+
+pub fn MappedEventMailbox.has_pending<T: std.Portable, U, M>(m: MappedEventMailbox<T, U, M>) -> bool {
+    m.mailbox.has_pending()
+}
+
+pub fn MappedEventMailbox.pending_count<T: std.Portable, U, M>(m: MappedEventMailbox<T, U, M>) -> u64 {
+    m.mailbox.pending_count()
+}
+
+pub fn MappedEventMailbox.pop<T: std.Portable, U, M: OwnedMapper<T, U>>(m: MappedEventMailbox<T, U, M>) -> Option<U> {
+    match m.mailbox.pop() {
+        .Some(val) => .Some(OwnedMapper.map_owned(m.mapper, val))
+        .None => .None
+    }
+}
+
+pub fn MappedEventMailbox.drain_into<T: std.Portable, U, M: OwnedMapper<T, U>>(
+    m: MappedEventMailbox<T, U, M>,
+    mut out: Vec<U>,
+) -> u64 {
+    loop (count: u64 = 0) {
+        match m.mailbox.pop() {
+            .Some(val) => {
+                out.push(OwnedMapper.map_owned(m.mapper, val))
+                continue(count + 1)
+            }
+            .None => break count
+        }
+    }
+}
+
+pub fn MappedEventMailbox.unsubscribe<T: std.Portable, U, M>(m: MappedEventMailbox<T, U, M>) -> bool {
+    m.mailbox.unsubscribe()
+}
+
+pub fn MappedEventMailbox.unsubscribe_handle<T: std.Portable, U, M>(m: MappedEventMailbox<T, U, M>) -> Subscription {
+    m.mailbox.unsubscribe_handle()
+}
+
+pub fn MappedEventMailbox.close<T: std.Portable, U, M>(move m: MappedEventMailbox<T, U, M>) {
+    let MappedEventMailbox { mailbox, mapper: _m, _tag: _t } = m
+    DeliveryMailbox.close(move mailbox)
+}
+
+impl<T: std.Portable, U, M: OwnedMapper<T, U>> ValuePipe<U> for MappedEventMailbox<T, U, M> {
+    fn has_pending(s: MappedEventMailbox<T, U, M>) -> bool {
+        s.mailbox.has_pending()
+    }
+    fn poll_values(mut s: MappedEventMailbox<T, U, M>) -> Vec<U> fails { ReactiveError } {
+        let out: Vec<U> = []
+        let _n: u64 = s.drain_into(mut out)
+        out
+    }
+}
+
+impl<T: std.Portable, U, M> Closeable for MappedEventMailbox<T, U, M> {
+    fn close_handle(move s: MappedEventMailbox<T, U, M>) {
+        MappedEventMailbox.close(move s)
+    }
 }

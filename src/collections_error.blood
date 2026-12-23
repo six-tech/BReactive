@@ -1,25 +1,38 @@
 namespace breactive
 
-/// Converts a scalar ReactiveError to a CollectionError without losing Poisoned or Disposed.
+/// Converts a scalar ReactiveError to a CollectionError, round-tripping all 6 variants losslessly.
 pub fn collection_error_from_reactive(err: ReactiveError) -> CollectionError {
     match err {
         .Poisoned => .Poisoned
         .Disposed => .Disposed
         .Cycle => .NestedUpdate
-        .External(_) => .Poisoned
+        .External(tag) => match tag {
+            "CollectionError::MissingKey" => .MissingKey
+            "CollectionError::IndexOutOfRange" => .IndexOutOfRange
+            "CollectionError::NestedUpdate" => .NestedUpdate
+            "CollectionError::Contended" => .Contended
+            "CollectionError::Disposed" => .Disposed
+            "CollectionError::Poisoned" => .Poisoned
+            _ => .Poisoned
+        }
     }
 }
 
-/// Converts a CollectionError into a scalar ReactiveError.
+/// Converts a CollectionError into a scalar ReactiveError preserving the exact variant tag.
 pub fn reactive_error_from_collection(err: CollectionError) -> ReactiveError {
     match err {
         .Poisoned => .Poisoned
         .Disposed => .Disposed
-        .MissingKey => .External("key was not found")
-        .IndexOutOfRange => .External("index was out of range")
-        .NestedUpdate => .External("nested updates are not supported")
-        .Contended => .External("collection state is in use by another thread")
+        .MissingKey => .External("CollectionError::MissingKey")
+        .IndexOutOfRange => .External("CollectionError::IndexOutOfRange")
+        .NestedUpdate => .External("CollectionError::NestedUpdate")
+        .Contended => .External("CollectionError::Contended")
     }
+}
+
+/// Alias for reactive_error_from_collection matching collection_error_from_reactive symmetry.
+pub fn collection_error_to_reactive(err: CollectionError) -> ReactiveError {
+    reactive_error_from_collection(err)
 }
 
 /// Human-readable message for a CollectionError.

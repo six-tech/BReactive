@@ -301,6 +301,26 @@ pub fn CacheUpdater.refresh_key<K: std.Clone + std.Eq + std.Hash + std.Storable,
     }
 }
 
+/// Refreshes key with next_value as its current value in place and records CacheChange.Refresh.
+/// Returns false if key is missing.
+pub fn CacheUpdater.refresh_key_with<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut u: CacheUpdater<K, T>,
+    key: K,
+    move next_value: T,
+) -> bool {
+    if !u.items.contains(key) {
+        return false
+    }
+    u.items.insert(key.clone(), next_value.clone())
+    let cur_idx: Option<u64> = u.order.index_of(key)
+    u.changes.push(.Refresh {
+        key: key.clone(),
+        current: move next_value,
+        current_index: cur_idx,
+    })
+    true
+}
+
 pub fn CacheUpdater.refresh_item<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut u: CacheUpdater<K, T>,
     item: T,
@@ -343,6 +363,12 @@ pub fn CacheUpdater.move_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
 ) -> bool {
     let .Some(from) = u.order.index_of(key) else {
         return false
+    }
+    if target_index >= u.order.len() {
+        return false
+    }
+    if from == target_index {
+        return true
     }
     let to: u64 = u.order.move_to(from, target_index)
     if from != to {
@@ -482,15 +508,65 @@ pub linear struct SourceCache<K, T> {
 }
 
 pub fn SourceCache.new<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable>() -> SourceCache<K, T> {
+    SourceCache.new_with_policy<K, T>(.Blocking)
+}
+
+pub fn SourceCache.new_with_policy<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    policy: LockPolicy,
+) -> SourceCache<K, T> {
     SourceCache {
-        lock: SourceLock.new(CacheState {
+        lock: SourceLock.new_with_policy(CacheState {
             items: Map.new<K, T>(),
             order: KeyOrder.new<K>(),
             version: 0,
             editing: false,
             suspend_depth: 0,
             suspended: [],
-        }),
+        }, policy),
+        changes: DeliveryQueue.new<VersionedChangeSet<CacheChange<K, T>>>(),
+        preview: DeliveryQueue.new<ChangeSet<CacheChange<K, T>>>(),
+        count_changed: DeliveryQueue.new<VersionedCount>(),
+        keyed: KeyedChangeHub.new<K, T>(),
+        pending_resumes: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+    }
+}
+
+pub fn SourceCache.with_lock_policy<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    policy: LockPolicy,
+) -> SourceCache<K, T> {
+    SourceCache.new_with_policy<K, T>(policy)
+}
+
+pub fn SourceCache.lock_policy<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> LockPolicy {
+    c.lock.policy()
+}
+
+/// Creates a SourceCache pre-populated with items at version 0 without publishing initial edits.
+pub fn SourceCache.from_items<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    move items: Vec<T>,
+    key_fn: T -> K,
+) -> SourceCache<K, T> {
+    SourceCache.from_items_with_policy(move items, .Blocking, key_fn)
+}
+
+pub fn SourceCache.from_items_with_policy<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    move items: Vec<T>,
+    policy: LockPolicy,
+    key_fn: T -> K,
+) -> SourceCache<K, T> {
+    let map: Map<K, T> = Map.with_capacity<K, T>(items.len())
+    let order: KeyOrder<K> = KeyOrder.with_capacity<K>(items.len())
+    let u: CacheUpdater<K, T> = CacheUpdater { items: move map, order: move order, changes: [] }
+    u.add_or_update_range(move items, key_fn)
+    SourceCache {
+        lock: SourceLock.new_with_policy(CacheState {
+            items: move u.items,
+            order: move u.order,
+            version: 0,
+            editing: false,
+            suspend_depth: 0,
+            suspended: [],
+        }, policy),
         changes: DeliveryQueue.new<VersionedChangeSet<CacheChange<K, T>>>(),
         preview: DeliveryQueue.new<ChangeSet<CacheChange<K, T>>>(),
         count_changed: DeliveryQueue.new<VersionedCount>(),
@@ -562,21 +638,75 @@ priv fn commit_cache_changes<K: std.Clone + std.Eq + std.Hash + std.Portable + s
 priv fn apply_cache_deferred_resumes<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     c: SourceCache<K, T>,
 ) {
-    if c.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
-        return
-    }
-    let _did: Option<()> = c.lock.try_with_lock { mut st =>
-        let resumes: u64 = c.pending_resumes.with { p => p.value.swap(0, .SeqCst) }
-        if resumes == 0 {
+    loop {
+        if c.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
             return
         }
-        st.suspend_depth = std.u64.saturating_sub(st.suspend_depth, resumes)
-        if st.suspend_depth == 0 && !st.suspended.is_empty() {
-            let ver: u64 = st.version
-            let segments: Vec<VersionSegment<CacheChange<K, T>>> = std.mem.take(mut st.suspended)
-            let versioned: VersionedChangeSet<CacheChange<K, T>> = VersionedChangeSet.segmented(move segments, ver)
-            publish_cache_versioned(c, move versioned)
+        let did: Option<()> = c.lock.try_with_lock { mut st =>
+            let resumes: u64 = c.pending_resumes.with { p => p.value.swap(0, .SeqCst) }
+            if resumes == 0 {
+                return
+            }
+            st.suspend_depth = std.u64.saturating_sub(st.suspend_depth, resumes)
+            if st.suspend_depth == 0 && !st.suspended.is_empty() {
+                let ver: u64 = st.version
+                let segments: Vec<VersionSegment<CacheChange<K, T>>> = std.mem.take(mut st.suspended)
+                let versioned: VersionedChangeSet<CacheChange<K, T>> = VersionedChangeSet.segmented(move segments, ver)
+                publish_cache_versioned(c, move versioned)
+            }
         }
+        if did is .None {
+            c.lock.request_release()
+            if c.lock.try_with_lock({ mut _st => () }) is .None {
+                return
+            }
+            continue
+        }
+        if c.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
+            return
+        }
+    }
+}
+
+priv fn flush_cache_on_release<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+) {
+    if c.lock.take_release_request() {
+        apply_cache_deferred_resumes(c)
+    }
+}
+
+priv fn flush_cache_on_release_light<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+) {
+    if !c.lock.has_release_request() {
+        return
+    }
+    if c.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
+        let _took: bool = c.lock.take_release_request()
+        return
+    }
+    let has_subs: bool = c.preview.has_subscribers() || c.changes.has_subscribers() || c.keyed.has_watchers()
+    let needs_publish: bool = match c.lock.try_with_lock({ mut st =>
+        let resumes: u64 = c.pending_resumes.with { p => p.value.load(.Acquire) }
+        if resumes == 0 {
+            false
+        } else if st.suspend_depth > resumes || st.suspended.is_empty() || !has_subs {
+            let taken: u64 = c.pending_resumes.with { p => p.value.swap(0, .SeqCst) }
+            st.suspend_depth = std.u64.saturating_sub(st.suspend_depth, taken)
+            if st.suspend_depth == 0 && !has_subs {
+                st.suspended.clear()
+            }
+            false
+        } else {
+            true
+        }
+    }) {
+        .Some(flag) => flag
+        .None => true
+    }
+    if !needs_publish {
+        let _took: bool = c.lock.take_release_request()
     }
 }
 
@@ -591,19 +721,25 @@ pub fn SourceCache.keyed_snapshot<K: std.Clone + std.Eq + std.Hash + std.Portabl
 }
 
 pub fn SourceCache.count<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> u64 fails { CollectionError } {
-    c.lock.with_lock { mut st => st.items.len() }?
+    let n: u64 = c.lock.with_lock { mut st => st.items.len() }?
+    flush_cache_on_release_light(c)
+    n
 }
 
 pub fn SourceCache.is_empty<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> bool fails { CollectionError } {
     c.count()? == 0
 }
 
-pub fn SourceCache.version<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> u64 fails { CollectionError } {
-    c.lock.with_lock { mut st => st.version }?
+pub fn SourceCache.version<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> u64 fails { CollectionError } {
+    let ver: u64 = c.lock.with_lock { mut st => st.version }?
+    flush_cache_on_release(c)
+    ver
 }
 
-pub fn SourceCache.contains_key<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>, key: K) -> bool fails { CollectionError } {
-    c.lock.with_lock { mut st => st.items.contains(key) }?
+pub fn SourceCache.contains_key<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>, key: K) -> bool fails { CollectionError } {
+    let hit: bool = c.lock.with_lock { mut st => st.items.contains(key) }?
+    flush_cache_on_release(c)
+    hit
 }
 
 pub fn SourceCache.lookup<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>, key: K) -> Option<T> fails { CollectionError } {
@@ -611,46 +747,53 @@ pub fn SourceCache.lookup<K: std.Clone + std.Eq + std.Hash + std.Portable + std.
         let k: K = clone_detached(key)
         if st.items.get_view(k) is .Some(v) { .Some(clone_detached(v)) } else { .None }
     }?
+    flush_cache_on_release(c)
     match found {
         .Some(v) => .Some(clone_detached(v))
         .None => .None
     }
 }
 
-pub fn SourceCache.keys<K: std.Clone + std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> Vec<K> fails { CollectionError } {
-    c.lock.with_lock { mut st => clone_detached(st.order.to_vec()) }?
+pub fn SourceCache.keys<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> Vec<K> fails { CollectionError } {
+    let ks: Vec<K> = c.lock.with_lock { mut st => clone_detached(st.order.to_vec()) }?
+    flush_cache_on_release(c)
+    ks
 }
 
-pub fn SourceCache.items<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> Vec<T> fails { CollectionError } {
-    c.lock.with_lock { mut st =>
+pub fn SourceCache.items<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> Vec<T> fails { CollectionError } {
+    let out: Vec<T> = c.lock.with_lock { mut st =>
         let n: u64 = st.order.len()
-        let out: Vec<T> = Vec.with_capacity<T>(n)
+        let copy: Vec<T> = Vec.with_capacity<T>(n)
         for i in 0..n {
             if st.order.get_view(i) is .Some(kv) {
                 if st.items.get_view(kv) is .Some(val) {
-                    out.push(clone_detached(val))
+                    copy.push(clone_detached(val))
                 }
             }
         }
-        out
+        copy
     }?
+    flush_cache_on_release(c)
+    out
 }
 
 pub fn SourceCache.key_values<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     c: SourceCache<K, T>,
 ) -> Vec<CacheEntry<K, T>> fails { CollectionError } {
-    c.lock.with_lock { mut st =>
+    let out: Vec<CacheEntry<K, T>> = c.lock.with_lock { mut st =>
         let n: u64 = st.order.len()
-        let out: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(n)
+        let copy: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(n)
         for i in 0..n {
             if st.order.get_view(i) is .Some(kv) {
                 if st.items.get_view(kv) is .Some(val) {
-                    out.push(CacheEntry.new(clone_detached(kv), clone_detached(val)))
+                    copy.push(CacheEntry.new(clone_detached(kv), clone_detached(val)))
                 }
             }
         }
-        out
+        copy
     }?
+    flush_cache_on_release(c)
+    out
 }
 
 pub fn SourceCache.read<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, R: ?Discard>(
@@ -863,7 +1006,26 @@ pub fn SourceCache.add_or_update_range_if_changed<K: std.Clone + std.Eq + std.Ha
         st.order = move u.order
         commit_cache_changes(c, mut st, count_before, new_count, move u.changes)
     }?
-    if c.lock.take_release_request() { apply_cache_deferred_resumes(c) }
+    flush_cache_on_release(c)
+    clone_detached(batch)
+}
+
+pub fn SourceCache.add_or_update_range_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+    move items: Vec<T>,
+    key_fn: T -> K,
+    eq_fn: (T, T) -> bool,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    let batch: ChangeSet<CacheChange<K, T>> = c.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: CacheUpdater<K, T> = CacheUpdater { items: std.mem.replace(mut st.items, Map.new<K, T>()), order: std.mem.replace(mut st.order, KeyOrder.new<K>()), changes: [] }
+        u.add_or_update_range_by(items.clone(), key_fn, eq_fn)
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        st.order = move u.order
+        commit_cache_changes(c, mut st, count_before, new_count, move u.changes)
+    }?
+    flush_cache_on_release(c)
     clone_detached(batch)
 }
 
@@ -883,6 +1045,24 @@ pub fn SourceCache.remove_keys<K: std.Clone + std.Eq + std.Hash + std.Portable +
     c.edit { mut u => u.remove_keys(keys) }?
 }
 
+pub fn SourceCache.remove_item<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+    item: T,
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    c.edit { mut u =>
+        let _old: Option<T> = u.remove_item(item, key_fn)
+    }?
+}
+
+pub fn SourceCache.remove_items<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+    items: [T],
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    c.edit { mut u => u.remove_items(items, key_fn) }?
+}
+
 pub fn SourceCache.refresh_key<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     c: SourceCache<K, T>,
     key: K,
@@ -890,6 +1070,42 @@ pub fn SourceCache.refresh_key<K: std.Clone + std.Eq + std.Hash + std.Portable +
     c.edit { mut u =>
         let _ok: bool = u.refresh_key(key)
     }?
+}
+
+pub fn SourceCache.refresh_key_with<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+    key: K,
+    move next_value: T,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    let batch: ChangeSet<CacheChange<K, T>> = c.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: CacheUpdater<K, T> = CacheUpdater { items: std.mem.replace(mut st.items, Map.new<K, T>()), order: std.mem.replace(mut st.order, KeyOrder.new<K>()), changes: [] }
+        let _ok: bool = u.refresh_key_with(key, next_value.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        st.order = move u.order
+        commit_cache_changes(c, mut st, count_before, new_count, move u.changes)
+    }?
+    flush_cache_on_release(c)
+    clone_detached(batch)
+}
+
+pub fn SourceCache.refresh_item<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+    item: T,
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    c.edit { mut u =>
+        let _ok: bool = u.refresh_item(item, key_fn)
+    }?
+}
+
+pub fn SourceCache.refresh_items<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    c: SourceCache<K, T>,
+    items: [T],
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    c.edit { mut u => u.refresh_items(items, key_fn) }?
 }
 
 pub fn SourceCache.refresh_all<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
@@ -969,6 +1185,7 @@ pub fn SourceCache.suspend_notifications<K: std.Clone + std.Eq + std.Hash + std.
     c.lock.with_lock { mut st =>
         st.suspend_depth = std.u64.saturating_add(st.suspend_depth, 1)
     }?
+    flush_cache_on_release(c)
     CacheNotificationSuspension { source: c.share() }
 }
 
@@ -990,7 +1207,7 @@ priv fn resume_cache_source<K: std.Clone + std.Eq + std.Hash + std.Portable + st
         }?
     }
     match locked_res {
-        .Ok(_) => {}
+        .Ok(_) => flush_cache_on_release(c)
         .Err(.NestedUpdate) | .Err(.Contended) => {
             let _p: u64 = c.pending_resumes.with { p => p.value.fetch_add(1, .SeqCst) }
             c.lock.request_release()
@@ -1192,11 +1409,13 @@ pub fn CacheWatchValuePipe.close<K: std.Clone + std.Eq + std.Hash + std.Portable
     conn.close()
 }
 
-/// Pull-based stream yielding at most one Option<T> per batch reflecting the key's final state.
+/// Pull-based stream yielding at most one Option<T> per batch reflecting the key's final state,
+/// suppressing consecutive equal Option<T> emissions across batches.
 pub linear struct CacheWatchOptionalPipe<K, T> {
     priv key: K
     priv conn: CacheWatchConnection<K, T>
     priv emit_initial_none: bool
+    priv last_value: Option<Option<T>>
 }
 
 pub fn CacheWatchOptionalPipe.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(p: CacheWatchOptionalPipe<K, T>) -> bool {
@@ -1209,7 +1428,7 @@ pub fn CacheWatchOptionalPipe.has_pending<K: std.Portable + std.Storable, T: std
     p.conn.mailbox.has_pending()
 }
 
-pub fn CacheWatchOptionalPipe.poll_options<K: std.Eq + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+pub fn CacheWatchOptionalPipe.poll_options<K: std.Eq + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable>(
     mut p: CacheWatchOptionalPipe<K, T>,
 ) -> Vec<Option<T>> {
     if p.conn.disposed || !p.has_pending() {
@@ -1219,11 +1438,26 @@ pub fn CacheWatchOptionalPipe.poll_options<K: std.Eq + std.Portable + std.Storab
     if std.mem.take(mut p.conn.snapshot) is .Some(snap) {
         p.emit_initial_none = false
         if last_optional_for_key(snap.changes.view_of(), p.key) is .Some(v) {
-            out.push(move v)
+            let same: bool = match p.last_value {
+                .Some(prev) => prev == v
+                .None => false
+            }
+            if !same {
+                p.last_value = .Some(v.clone())
+                out.push(move v)
+            }
         }
     } else if p.emit_initial_none {
         p.emit_initial_none = false
-        out.push(.None)
+        let none_val: Option<T> = .None
+        let same: bool = match p.last_value {
+            .Some(prev) => prev is .None
+            .None => false
+        }
+        if !same {
+            p.last_value = .Some(.None)
+            out.push(move none_val)
+        }
     }
     if p.conn.mailbox.has_pending() {
         let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
@@ -1231,7 +1465,14 @@ pub fn CacheWatchOptionalPipe.poll_options<K: std.Eq + std.Portable + std.Storab
         for vcs in move raw {
             if VersionedChangeSet.take_after(move vcs, p.conn.snapshot_version) is .Some(cs) {
                 if last_optional_for_key(cs.changes.view_of(), p.key) is .Some(v) {
-                    out.push(move v)
+                    let same: bool = match p.last_value {
+                        .Some(prev) => prev == v
+                        .None => false
+                    }
+                    if !same {
+                        p.last_value = .Some(v.clone())
+                        out.push(move v)
+                    }
                 }
             }
         }
@@ -1242,7 +1483,7 @@ pub fn CacheWatchOptionalPipe.poll_options<K: std.Eq + std.Portable + std.Storab
 pub fn CacheWatchOptionalPipe.close<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable>(
     move p: CacheWatchOptionalPipe<K, T>,
 ) {
-    let CacheWatchOptionalPipe { key: _k, conn, emit_initial_none: _e } = p
+    let CacheWatchOptionalPipe { key: _k, conn, emit_initial_none: _e, last_value: _lv } = p
     conn.close()
 }
 
@@ -1277,6 +1518,7 @@ pub fn SourceCache.connect<K: std.Clone + std.Eq + std.Hash + std.Portable + std
             fail err
         }
     }
+    flush_cache_on_release(c)
     let snap_opt: Option<ChangeSet<CacheChange<K, T>>> = if adds.is_empty() {
         .None
     } else {
@@ -1322,6 +1564,7 @@ pub fn SourceCache.connect_with_hooks<K: std.Clone + std.Eq + std.Hash + std.Por
             fail err
         }
     }
+    flush_cache_on_release(c)
     after_snapshot()
     let snap_opt: Option<ChangeSet<CacheChange<K, T>>> = if adds.is_empty() {
         .None
@@ -1336,12 +1579,16 @@ pub fn SourceCache.connect_with_hooks<K: std.Clone + std.Eq + std.Hash + std.Por
     }
 }
 
-pub fn SourceCache.changes<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> CacheChangesPipe<K, T> {
-    CacheChangesPipe { mailbox: c.changes.subscribe() }
+pub fn SourceCache.changes<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> CacheChangesPipe<K, T> {
+    let pipe: CacheChangesPipe<K, T> = CacheChangesPipe { mailbox: c.changes.subscribe() }
+    flush_cache_on_release(c)
+    move pipe
 }
 
-pub fn SourceCache.preview<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> CachePreviewPipe<K, T> {
-    CachePreviewPipe { mailbox: c.preview.subscribe() }
+pub fn SourceCache.preview<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> CachePreviewPipe<K, T> {
+    let pipe: CachePreviewPipe<K, T> = CachePreviewPipe { mailbox: c.preview.subscribe() }
+    flush_cache_on_release(c)
+    move pipe
 }
 
 pub fn SourceCache.watch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
@@ -1379,6 +1626,7 @@ pub fn SourceCache.watch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.S
             fail err
         }
     }
+    flush_cache_on_release(c)
     let snap_opt: Option<ChangeSet<CacheChange<K, T>>> = match move initial {
         .Some(ch) => .Some(ChangeSet.new([move ch], ver))
         .None => .None
@@ -1410,10 +1658,11 @@ pub fn SourceCache.watch_optional<K: std.Clone + std.Eq + std.Hash + std.Portabl
         key,
         conn: move conn,
         emit_initial_none: initial_none_when_missing && missing,
+        last_value: .None,
     }
 }
 
-pub fn SourceCache.count_changed<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> CountChangedPipe fails { CollectionError } {
+pub fn SourceCache.count_changed<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(c: SourceCache<K, T>) -> CountChangedPipe fails { CollectionError } {
     let mailbox: DeliveryMailbox<VersionedCount> = c.count_changed.subscribe()
     let snap_res: Result<(u64, u64), CollectionError> = try {
         c.lock.with_lock { mut st =>
@@ -1427,5 +1676,6 @@ pub fn SourceCache.count_changed<K: std.Portable + std.Storable, T: std.Portable
             fail err
         }
     }
+    flush_cache_on_release(c)
     CountChangedPipe.new(move mailbox, ver, count)
 }

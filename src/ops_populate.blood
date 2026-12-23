@@ -1,8 +1,199 @@
 namespace breactive
 
 // ============================================================================
-// Adapter options & updater replay helpers (exact parity with populate/)
+// ExpirationSelector, OrderedWriter, ErrorChannel & Adapter options
 // ============================================================================
+
+/// Per-item expiration selector returning TTL in nanoseconds (None = never expires).
+pub trait ExpirationSelector<T> {
+    fn expire_after_ns(s: Self, item: T) -> Option<u64>
+}
+
+/// Stateless fn-pointer wrapper implementing ExpirationSelector<T>.
+@derive(Copy)
+pub struct FnExpirationSelector<T> {
+    pub func: fn(T) -> Option<u64>
+}
+
+pub fn FnExpirationSelector.new<T>(func: fn(T) -> Option<u64>) -> FnExpirationSelector<T> {
+    FnExpirationSelector { func }
+}
+
+impl<T> ExpirationSelector<T> for FnExpirationSelector<T> {
+    fn expire_after_ns(s: FnExpirationSelector<T>, item: T) -> Option<u64> {
+        let f: fn(T) -> Option<u64> = s.func
+        f(item)
+    }
+}
+
+/// Fixed-TTL wrapper implementing ExpirationSelector<T>.
+@derive(Copy, Eq, Show)
+pub struct FixedExpirationSelector<T> {
+    pub ttl_ns: Option<u64>
+    priv _phantom: Option<T>
+}
+
+pub fn FixedExpirationSelector.new<T>(ttl_ns: Option<u64>) -> FixedExpirationSelector<T> {
+    FixedExpirationSelector { ttl_ns, _phantom: .None }
+}
+
+impl<T> ExpirationSelector<T> for FixedExpirationSelector<T> {
+    fn expire_after_ns(s: FixedExpirationSelector<T>, _item: T) -> Option<u64> {
+        s.ttl_ns
+    }
+}
+
+priv fn op_pop_is_retryable(err: CollectionError) -> bool {
+    match err {
+        .Contended => true
+        .NestedUpdate => true
+        _ => false
+    }
+}
+
+/// Ordered, loss-free FIFO writer retaining retryable failed batches (Contended / NestedUpdate)
+/// at the head of its queue and dropping non-retryable failures (Poisoned) while recording errors.
+pub struct OrderedWriter<B> {
+    priv pending: std.VecDeque<B>
+    priv latest_wins: bool
+    priv errors: Vec<CollectionError>
+}
+
+pub fn OrderedWriter.new<B>() -> OrderedWriter<B> {
+    OrderedWriter {
+        pending: std.VecDeque.new<B>(),
+        latest_wins: false,
+        errors: [],
+    }
+}
+
+pub fn OrderedWriter.latest_wins<B>() -> OrderedWriter<B> {
+    OrderedWriter {
+        pending: std.VecDeque.new<B>(),
+        latest_wins: true,
+        errors: [],
+    }
+}
+
+pub fn OrderedWriter.pending_len<B>(w: OrderedWriter<B>) -> u64 {
+    w.pending.len()
+}
+
+pub fn OrderedWriter.has_errors<B>(w: OrderedWriter<B>) -> bool {
+    !w.errors.is_empty()
+}
+
+pub fn OrderedWriter.take_errors<B>(mut w: OrderedWriter<B>) -> Vec<CollectionError> {
+    std.mem.take(mut w.errors)
+}
+
+priv fn ordered_writer_drain<B>(
+    mut w: OrderedWriter<B>,
+    apply: B -> Result<(), CollectionError>,
+) -> u64 {
+    let applied: u64 = 0
+    loop {
+        match w.pending.pop_front() {
+            .Some(next) => {
+                match apply(next) {
+                    .Ok(()) => applied += 1
+                    .Err(err) => {
+                        w.errors.push(err)
+                        if op_pop_is_retryable(err) {
+                            if !(w.latest_wins && !w.pending.is_empty()) {
+                                w.pending.push_front(move next)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    applied
+}
+
+/// Submits batch in order (or superseding prior pending batches when latest_wins is true).
+/// Returns the number of batches successfully applied during this call.
+pub fn OrderedWriter.submit<B>(
+    mut w: OrderedWriter<B>,
+    move batch: B,
+    apply: B -> Result<(), CollectionError>,
+) -> u64 {
+    if w.latest_wins {
+        w.pending.clear()
+    }
+    w.pending.push_back(move batch)
+    ordered_writer_drain(mut w, apply)
+}
+
+/// Retries pending batches in FIFO order without submitting a new batch.
+pub fn OrderedWriter.retry<B>(
+    mut w: OrderedWriter<B>,
+    apply: B -> Result<(), CollectionError>,
+) -> u64 {
+    ordered_writer_drain(mut w, apply)
+}
+
+/// Subscription handle reading CollectionErrors from an ErrorChannel (implements ValuePipe).
+pub linear struct ErrorSubscription {
+    priv mailbox: DeliveryMailbox<CollectionError>
+}
+
+pub fn ErrorSubscription.has_pending(s: ErrorSubscription) -> bool {
+    s.mailbox.has_pending()
+}
+
+pub fn ErrorSubscription.poll(mut s: ErrorSubscription) -> Vec<CollectionError> {
+    if !s.mailbox.has_pending() {
+        return []
+    }
+    let out: Vec<CollectionError> = []
+    let _n: u64 = s.mailbox.drain_into(mut out)
+    out
+}
+
+pub fn ErrorSubscription.close(move s: ErrorSubscription) {
+    let ErrorSubscription { mailbox } = s
+    DeliveryMailbox.close(move mailbox)
+}
+
+impl ValuePipe<CollectionError> for ErrorSubscription {
+    fn has_pending(s: ErrorSubscription) -> bool {
+        ErrorSubscription.has_pending(s)
+    }
+
+    fn poll_values(mut s: ErrorSubscription) -> Vec<CollectionError> fails { ReactiveError } {
+        ErrorSubscription.poll(mut s)
+    }
+}
+
+/// Thread-safe DeliveryQueue-backed error channel for materializers and adapters.
+pub linear struct ErrorChannel {
+    priv queue: DeliveryQueue<CollectionError>
+}
+
+pub fn ErrorChannel.new() -> ErrorChannel {
+    ErrorChannel { queue: DeliveryQueue.new<CollectionError>() }
+}
+
+pub fn ErrorChannel.share(ch: ErrorChannel) -> ErrorChannel {
+    ErrorChannel { queue: ch.queue.share() }
+}
+
+pub fn ErrorChannel.report(ch: ErrorChannel, err: CollectionError) {
+    ch.queue.push(err)
+}
+
+pub fn ErrorChannel.subscribe(ch: ErrorChannel) -> ErrorSubscription {
+    ErrorSubscription { mailbox: ch.queue.subscribe() }
+}
+
+pub fn ErrorChannel.close(move ch: ErrorChannel) {
+    let ErrorChannel { queue } = ch
+    DeliveryQueue.close(move queue)
+}
 
 /// Bounds for ValuePipe -> ChangeSet adapters (size limit and expiration interval).
 @derive(Copy, Eq, Show)
@@ -73,8 +264,8 @@ pub fn apply_cache_changes_to_updater<K: std.Clone + std.Eq + std.Hash + std.Sto
             .Update { key, current, current_index, .. } => {
                 cache.add_or_update_key_at(key.clone(), current.clone(), current_index)
             }
-            .Refresh { key, .. } => {
-                let _ok: bool = cache.refresh_key(key)
+            .Refresh { key, current, .. } => {
+                let _ok: bool = cache.refresh_key_with(key, current.clone())
             }
             .Move { key, current, current_index, .. } => {
                 if !cache.move_key(key, current_index) {
@@ -225,6 +416,68 @@ pub fn populate_cache_from_batches<K: std.Clone + std.Eq + std.Hash + std.Portab
         }
     }
     added
+}
+
+/// Pulls values from value pipe, appends into dst, and reports any error to on_error.
+pub fn populate_list_from_with_errors<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<T>>(
+    mut pipe: P,
+    dst: SourceList<T>,
+    on_error: CollectionError -> (),
+) -> u64 {
+    match try { populate_list_from(mut pipe, dst)? } {
+        .Ok(n) => n
+        .Err(err) => {
+            on_error(err)
+            0
+        }
+    }
+}
+
+/// Pulls Vec<T> batches from value pipe, appends into dst, and reports any error to on_error.
+pub fn populate_list_from_batches_with_errors<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<Vec<T>>>(
+    mut pipe: P,
+    dst: SourceList<T>,
+    on_error: CollectionError -> (),
+) -> u64 {
+    match try { populate_list_from_batches(mut pipe, dst)? } {
+        .Ok(n) => n
+        .Err(err) => {
+            on_error(err)
+            0
+        }
+    }
+}
+
+/// Pulls values from value pipe, upserts into dst via key_fn, and reports any error to on_error.
+pub fn populate_cache_from_with_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<T>>(
+    mut pipe: P,
+    dst: SourceCache<K, T>,
+    key_fn: T -> K,
+    on_error: CollectionError -> (),
+) -> u64 {
+    match try { populate_cache_from(mut pipe, dst, key_fn)? } {
+        .Ok(n) => n
+        .Err(err) => {
+            on_error(err)
+            0
+        }
+    }
+}
+
+/// Pulls Vec<T> batches from value pipe, upserts into dst via key_fn, and reports any error to on_error.
+pub fn populate_cache_from_batches_with_errors<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ValuePipe<Vec<T>>>(
+    mut pipe: P,
+    dst: SourceCache<K, T>,
+    key_fn: T -> K,
+    on_error: CollectionError -> (),
+) -> u64 {
+    match try { populate_cache_from_batches(mut pipe, dst, key_fn)? } {
+        .Ok(n) => n
+        .Err(err) => {
+            on_error(err)
+            0
+        }
+    }
 }
 
 // ============================================================================
@@ -385,23 +638,49 @@ pub fn CachePopulator.close<K: std.Portable + std.Storable, T: std.Portable + st
 }
 
 // ============================================================================
-// Layer A: ValuePipe -> ChangeSet state machines
+// Layer A: ValuePipe -> ChangeSet state machines (with limit & expiration)
 // ============================================================================
 
 /// Pure list adapter state turning scalar values/batches into ChangeSet<ListChange<T>>
-/// with optional size-limit eviction.
+/// with optional size-limit eviction and TTL expiration.
 pub struct ListValueAdapterState<T> {
     priv items: Vec<T>
+    priv ids: Vec<u64>
+    priv next_id: u64
     priv version: u64
     priv limit_size_to: Option<u64>
+    priv expire_after_ns: Option<u64>
+    priv expiry_queue: ExpiryQueue<u64>
+    priv timer: ExpiryTimer
 }
 
 pub fn ListValueAdapterState.new<T>(options: ChangeSetAdapterOptions) -> ListValueAdapterState<T> {
     ListValueAdapterState {
         items: [],
+        ids: [],
+        next_id: 0,
         version: 0,
         limit_size_to: options.limit_size_to,
+        expire_after_ns: options.expire_after_ns,
+        expiry_queue: ExpiryQueue.new<u64>(),
+        timer: ExpiryTimer.new(options.polling_interval_ns),
     }
+}
+
+pub fn ListValueAdapterState.len<T>(st: ListValueAdapterState<T>) -> u64 {
+    st.items.len()
+}
+
+pub fn ListValueAdapterState.next_due_ns<T>(st: ListValueAdapterState<T>) -> Option<u64> {
+    st.expiry_queue.next_due_ns()
+}
+
+pub fn ListValueAdapterState.is_timer_armed<T>(st: ListValueAdapterState<T>) -> bool {
+    st.timer.is_armed()
+}
+
+pub fn ListValueAdapterState.active_timer_generation<T>(st: ListValueAdapterState<T>) -> u64 {
+    st.timer.active_generation()
 }
 
 priv fn op_pop_trim_list<T: std.Clone + std.Storable>(
@@ -413,12 +692,17 @@ priv fn op_pop_trim_list<T: std.Clone + std.Storable>(
             let evicted: Vec<T> = Vec.with_capacity<T>(excess)
             for i in 0..excess {
                 evicted.push(clone_detached(st.items[i]))
+                if i < st.ids.len() {
+                    st.expiry_queue.remove(st.ids[i])
+                }
             }
             let keep: u64 = st.items.len() - excess
             for i in 0..keep {
                 st.items.swap(i, i + excess)
+                st.ids.swap(i, i + excess)
             }
             st.items.truncate(keep)
+            st.ids.truncate(keep)
             if evicted.len() == 1 {
                 return .Some(.Remove { index: 0, old: clone_detached(evicted[0]) })
             } else {
@@ -429,13 +713,27 @@ priv fn op_pop_trim_list<T: std.Clone + std.Storable>(
     .None
 }
 
-pub fn ListValueAdapterState.push_value<T: std.Clone + std.Storable>(
+@overflow(wrap)
+priv fn op_pop_next_list_id<T>(mut st: ListValueAdapterState<T>) -> u64 {
+    let id: u64 = st.next_id + 1
+    st.next_id = id
+    id
+}
+
+pub fn ListValueAdapterState.push_value_at<T: std.Clone + std.Storable>(
     mut st: ListValueAdapterState<T>,
     move item: T,
+    now_ns: u64,
+    ttl_ns: Option<u64>,
 ) -> ChangeSet<ListChange<T>> from {} {
     let owned: T = clone_detached(item)
+    let id: u64 = op_pop_next_list_id(mut st)
     let idx: u64 = st.items.len()
     st.items.push(owned.clone())
+    st.ids.push(id)
+    if ttl_ns is .Some(ttl) {
+        st.expiry_queue.set(id, .Some(std.u64.saturating_add(now_ns, ttl)))
+    }
     let out: Vec<ListChange<T>> = [.Add { index: idx, item: move owned }]
     if op_pop_trim_list(mut st) is .Some(ev) {
         out.push(move ev)
@@ -444,9 +742,18 @@ pub fn ListValueAdapterState.push_value<T: std.Clone + std.Storable>(
     ChangeSet.new(move out, st.version)
 }
 
-pub fn ListValueAdapterState.push_batch<T: std.Clone + std.Storable>(
+pub fn ListValueAdapterState.push_value<T: std.Clone + std.Storable>(
+    mut st: ListValueAdapterState<T>,
+    move item: T,
+) -> ChangeSet<ListChange<T>> from {} {
+    st.push_value_at(move item, 0u64, .None)
+}
+
+pub fn ListValueAdapterState.push_batch_at<T: std.Clone + std.Storable>(
     mut st: ListValueAdapterState<T>,
     move items: Vec<T>,
+    now_ns: u64,
+    ttl_fn: T -> Option<u64>,
 ) -> Option<ChangeSet<ListChange<T>>> from {} {
     if items.is_empty() {
         return .None
@@ -455,7 +762,12 @@ pub fn ListValueAdapterState.push_batch<T: std.Clone + std.Storable>(
     let owned: Vec<T> = Vec.with_capacity<T>(items.len())
     for x in move items {
         let c: T = clone_detached(x)
+        let id: u64 = op_pop_next_list_id(mut st)
+        if ttl_fn(c) is .Some(ttl) {
+            st.expiry_queue.set(id, .Some(std.u64.saturating_add(now_ns, ttl)))
+        }
         st.items.push(c.clone())
+        st.ids.push(id)
         owned.push(move c)
     }
     let out: Vec<ListChange<T>> = [.AddRange { index: idx, items: move owned }]
@@ -466,22 +778,92 @@ pub fn ListValueAdapterState.push_batch<T: std.Clone + std.Storable>(
     .Some(ChangeSet.new(move out, st.version))
 }
 
+pub fn ListValueAdapterState.push_batch<T: std.Clone + std.Storable>(
+    mut st: ListValueAdapterState<T>,
+    move items: Vec<T>,
+) -> Option<ChangeSet<ListChange<T>>> from {} {
+    st.push_batch_at(move items, 0u64) { _x => .None }
+}
+
+/// Removes all list adapter items whose TTL expired at or before now_ns.
+pub fn ListValueAdapterState.expire_due<T: std.Clone + std.Storable>(
+    mut st: ListValueAdapterState<T>,
+    now_ns: u64,
+) -> Option<ChangeSet<ListChange<T>>> from {} {
+    let due_vec: Vec<u64> = st.expiry_queue.pop_due(now_ns)
+    if due_vec.is_empty() {
+        return .None
+    }
+    let due: Set<u64> = Set.new<u64>()
+    for id in due_vec {
+        let _ins: bool = due.insert(id)
+    }
+    let out: Vec<ListChange<T>> = []
+    let n: u64 = st.ids.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break
+        }
+        let idx: u64 = i - 1
+        if due.contains(st.ids[idx]) {
+            let _rid: Option<u64> = st.ids.try_remove(idx)
+            if st.items.try_remove(idx) is .Some(old) {
+                out.push(.Remove { index: idx, old: clone_detached(old) })
+            }
+        }
+        continue(idx)
+    }
+    if out.is_empty() {
+        return .None
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move out, st.version))
+}
+
 /// Pure cache adapter state turning scalar values/batches into ChangeSet<CacheChange<K, T>>
-/// with optional LRU-like oldest-entry size eviction.
+/// updating existing keys in place while tracking LRU separately in WriteOrder<K> and TTL in ExpiryQueue<K>.
 pub struct CacheValueAdapterState<K, T> {
     priv items: Map<K, T>
     priv order: KeyOrder<K>
+    priv write_order: WriteOrder<K>
     priv version: u64
     priv limit_size_to: Option<u64>
+    priv expire_after_ns: Option<u64>
+    priv expiry_queue: ExpiryQueue<K>
+    priv timer: ExpiryTimer
 }
 
 pub fn CacheValueAdapterState.new<K, T>(options: ChangeSetAdapterOptions) -> CacheValueAdapterState<K, T> {
     CacheValueAdapterState {
         items: Map.new<K, T>(),
         order: KeyOrder.new<K>(),
+        write_order: write_order_new<K>(),
         version: 0,
         limit_size_to: options.limit_size_to,
+        expire_after_ns: options.expire_after_ns,
+        expiry_queue: ExpiryQueue.new<K>(),
+        timer: ExpiryTimer.new(options.polling_interval_ns),
     }
+}
+
+pub fn CacheValueAdapterState.len<K, T>(st: CacheValueAdapterState<K, T>) -> u64 {
+    st.order.len()
+}
+
+pub fn CacheValueAdapterState.keys<K: std.Clone, T>(st: CacheValueAdapterState<K, T>) -> Vec<K> {
+    st.order.to_vec()
+}
+
+pub fn CacheValueAdapterState.next_due_ns<K, T>(st: CacheValueAdapterState<K, T>) -> Option<u64> {
+    st.expiry_queue.next_due_ns()
+}
+
+pub fn CacheValueAdapterState.is_timer_armed<K, T>(st: CacheValueAdapterState<K, T>) -> bool {
+    st.timer.is_armed()
+}
+
+pub fn CacheValueAdapterState.active_timer_generation<K, T>(st: CacheValueAdapterState<K, T>) -> u64 {
+    st.timer.active_generation()
 }
 
 priv fn op_pop_trim_cache<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
@@ -489,49 +871,51 @@ priv fn op_pop_trim_cache<K: std.Clone + std.Eq + std.Hash + std.Storable, T: st
 ) -> Vec<CacheChange<K, T>> from {} {
     let evicted: Vec<CacheChange<K, T>> = []
     if st.limit_size_to is .Some(limit) {
-        loop {
-            if st.order.len() <= limit {
-                break
-            }
-            let oldest_opt: Option<K> = match st.order.get_view(0) {
-                .Some(kv) => .Some(clone_detached(kv))
-                .None => .None
-            }
-            match move oldest_opt {
-                .Some(oldest_k) => {
-                    let _rm_o: Option<u64> = st.order.remove(oldest_k)
-                    if st.items.remove(oldest_k) is .Some(prev) {
-                        evicted.push(.Remove {
-                            key: clone_detached(oldest_k),
-                            previous: clone_detached(prev),
-                            previous_index: .Some(0),
-                        })
-                    }
+        if write_order_len(st.write_order) > limit {
+            let oldest_keys: Vec<K> = []
+            write_order_take_oldest(mut st.write_order, limit, mut oldest_keys)
+            for oldest_k in move oldest_keys {
+                let prev_idx: Option<u64> = st.order.remove(oldest_k)
+                st.expiry_queue.remove(oldest_k)
+                if st.items.remove(oldest_k) is .Some(prev) {
+                    evicted.push(.Remove {
+                        key: clone_detached(oldest_k),
+                        previous: clone_detached(prev),
+                        previous_index: prev_idx,
+                    })
                 }
-                .None => break
             }
         }
     }
     evicted
 }
 
-pub fn CacheValueAdapterState.upsert_value<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+pub fn CacheValueAdapterState.upsert_value_at<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut st: CacheValueAdapterState<K, T>,
     move item: T,
+    now_ns: u64,
+    ttl_ns: Option<u64>,
     key_fn: T -> K,
 ) -> ChangeSet<CacheChange<K, T>> from {} {
     let owned: T = clone_detached(item)
     let key: K = clone_detached(key_fn(owned))
     let out: Vec<CacheChange<K, T>> = []
+    write_order_record(mut st.write_order, key.clone())
+    if ttl_ns is .Some(ttl) {
+        st.expiry_queue.set(key.clone(), .Some(std.u64.saturating_add(now_ns, ttl)))
+    } else if st.expire_after_ns is .None {
+        // No expiration configured.
+    } else {
+        st.expiry_queue.remove(key)
+    }
     if st.items.replace(key.clone(), owned.clone()) is .Some(prev) {
-        let prev_idx: Option<u64> = st.order.index_of(key)
-        let cur_idx: u64 = st.order.push(key.clone())
+        let cur_idx: Option<u64> = st.order.index_of(key)
         out.push(.Update {
             key: move key,
             current: move owned,
             previous: clone_detached(prev),
-            current_index: .Some(cur_idx),
-            previous_index: prev_idx,
+            current_index: cur_idx,
+            previous_index: cur_idx,
         })
     } else {
         let cur_idx: u64 = st.order.push(key.clone())
@@ -549,10 +933,20 @@ pub fn CacheValueAdapterState.upsert_value<K: std.Clone + std.Eq + std.Hash + st
     ChangeSet.new(move out, st.version)
 }
 
-pub fn CacheValueAdapterState.upsert_batch<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+pub fn CacheValueAdapterState.upsert_value<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheValueAdapterState<K, T>,
+    move item: T,
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> from {} {
+    st.upsert_value_at(move item, 0u64, .None, key_fn)
+}
+
+pub fn CacheValueAdapterState.upsert_batch_at<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut st: CacheValueAdapterState<K, T>,
     move items: Vec<T>,
+    now_ns: u64,
     key_fn: T -> K,
+    ttl_fn: T -> Option<u64>,
 ) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
     if items.is_empty() {
         return .None
@@ -561,15 +955,19 @@ pub fn CacheValueAdapterState.upsert_batch<K: std.Clone + std.Eq + std.Hash + st
     for item in move items {
         let owned: T = clone_detached(item)
         let key: K = clone_detached(key_fn(owned))
+        write_order_record(mut st.write_order, key.clone())
+        match ttl_fn(owned) {
+            .Some(ttl) => st.expiry_queue.set(key.clone(), .Some(std.u64.saturating_add(now_ns, ttl)))
+            .None => st.expiry_queue.remove(key)
+        }
         if st.items.replace(key.clone(), owned.clone()) is .Some(prev) {
-            let prev_idx: Option<u64> = st.order.index_of(key)
-            let cur_idx: u64 = st.order.push(key.clone())
+            let cur_idx: Option<u64> = st.order.index_of(key)
             out.push(.Update {
                 key: move key,
                 current: move owned,
                 previous: clone_detached(prev),
-                current_index: .Some(cur_idx),
-                previous_index: prev_idx,
+                current_index: cur_idx,
+                previous_index: cur_idx,
             })
         } else {
             let cur_idx: u64 = st.order.push(key.clone())
@@ -588,21 +986,121 @@ pub fn CacheValueAdapterState.upsert_batch<K: std.Clone + std.Eq + std.Hash + st
     .Some(ChangeSet.new(move out, st.version))
 }
 
+pub fn CacheValueAdapterState.upsert_batch<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheValueAdapterState<K, T>,
+    move items: Vec<T>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
+    st.upsert_batch_at(move items, 0u64, key_fn) { _x => .None }
+}
+
+/// Removes all cache adapter entries whose TTL expired at or before now_ns.
+pub fn CacheValueAdapterState.expire_due<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheValueAdapterState<K, T>,
+    now_ns: u64,
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
+    let due_keys: Vec<K> = st.expiry_queue.pop_due(now_ns)
+    if due_keys.is_empty() {
+        return .None
+    }
+    let out: Vec<CacheChange<K, T>> = []
+    for k in move due_keys {
+        let prev_idx: Option<u64> = st.order.remove(k)
+        write_order_remove(mut st.write_order, k)
+        if st.items.remove(k) is .Some(prev) {
+            out.push(.Remove {
+                key: clone_detached(k),
+                previous: clone_detached(prev),
+                previous_index: prev_idx,
+            })
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    .Some(ChangeSet.new(move out, st.version))
+}
+
 // ============================================================================
-// Layer B: ValuePipe -> ChangePipe adapters
+// Layer B: ValuePipe -> ChangePipe adapters (single & batch, with expiration & errors)
 // ============================================================================
 
-/// Adapts a ValuePipe<T> into a ChangePipe<ListChange<T>>.
+priv fn op_pop_map_reactive_err(re: ReactiveError) -> CollectionError {
+    match re {
+        .Disposed => .Disposed
+        .Cycle => .NestedUpdate
+        _ => .Poisoned
+    }
+}
+
+/// Adapts a ValuePipe<T> into a ChangePipe<ListChange<T>> with optional size limit, expiration & error capture.
 pub linear struct ValueToListChangeSetPipe<P, T> {
     priv upstream: P
     priv state: ListValueAdapterState<T>
+    priv collect_errors: bool
+    priv errors: Vec<CollectionError>
 }
 
 pub fn ValueToListChangeSetPipe.new<P: ?Discard + ValuePipe<T>, T>(
     move upstream: P,
     options: ChangeSetAdapterOptions,
 ) -> ValueToListChangeSetPipe<P, T> {
-    ValueToListChangeSetPipe { upstream, state: ListValueAdapterState.new<T>(options) }
+    ValueToListChangeSetPipe {
+        upstream,
+        state: ListValueAdapterState.new<T>(options),
+        collect_errors: false,
+        errors: [],
+    }
+}
+
+pub fn ValueToListChangeSetPipe.with_errors<P: ?Discard + ValuePipe<T>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueToListChangeSetPipe<P, T> {
+    ValueToListChangeSetPipe {
+        upstream,
+        state: ListValueAdapterState.new<T>(options),
+        collect_errors: true,
+        errors: [],
+    }
+}
+
+pub fn to_list_change_set<P: ?Discard + ValuePipe<T>, T>(
+    move upstream: P,
+) -> ValueToListChangeSetPipe<P, T> {
+    ValueToListChangeSetPipe.new(move upstream, ChangeSetAdapterOptions.default_options())
+}
+
+pub fn to_list_change_set_with_options<P: ?Discard + ValuePipe<T>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueToListChangeSetPipe<P, T> {
+    ValueToListChangeSetPipe.new(move upstream, options)
+}
+
+pub fn to_list_change_set_with_errors<P: ?Discard + ValuePipe<T>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueToListChangeSetPipe<P, T> {
+    ValueToListChangeSetPipe.with_errors(move upstream, options)
+}
+
+pub fn ValueToListChangeSetPipe.into_upstream<P: ?Discard, T>(move s: ValueToListChangeSetPipe<P, T>) -> P {
+    let ValueToListChangeSetPipe { upstream, state: _st, collect_errors: _ce, errors: _e } = s
+    move upstream
+}
+
+pub fn ValueToListChangeSetPipe.take_errors<P: ?Discard, T>(mut s: ValueToListChangeSetPipe<P, T>) -> Vec<CollectionError> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn ValueToListChangeSetPipe.is_timer_armed<P: ?Discard, T>(s: ValueToListChangeSetPipe<P, T>) -> bool {
+    s.state.is_timer_armed()
+}
+
+pub fn ValueToListChangeSetPipe.active_timer_generation<P: ?Discard, T>(s: ValueToListChangeSetPipe<P, T>) -> u64 {
+    s.state.active_timer_generation()
 }
 
 pub fn ValueToListChangeSetPipe.has_pending<P: ?Discard + ValuePipe<T>, T>(s: ValueToListChangeSetPipe<P, T>) -> bool {
@@ -615,10 +1113,16 @@ pub fn ValueToListChangeSetPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone + 
     if !ValuePipe.has_pending(s.upstream) {
         return []
     }
-    let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
-        re => match re {
-            .Disposed => fail .Disposed
-            _ => fail .Poisoned
+    let vals_res: Result<Vec<T>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+    let vals: Vec<T> = match move vals_res {
+        .Ok(v) => move v
+        .Err(re) => {
+            let cerr: CollectionError = op_pop_map_reactive_err(re)
+            if s.collect_errors {
+                s.errors.push(cerr)
+                return []
+            }
+            fail cerr
         }
     }
     if vals.is_empty() {
@@ -631,27 +1135,243 @@ pub fn ValueToListChangeSetPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone + 
     out
 }
 
+/// Polls with service Scheduler active, applying ChangeSetAdapterOptions expiration and planning timers.
+pub fn ValueToListChangeSetPipe.poll_scheduled<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable>(
+    mut s: ValueToListChangeSetPipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> needs { Scheduler } fails { CollectionError } {
+    let fixed: FixedExpirationSelector<T> = FixedExpirationSelector.new<T>(s.state.expire_after_ns)
+    s.poll_with_expiration_selector(fixed)?
+}
+
+/// Polls with a per-item ExpirationSelector<T> on service Scheduler.
+pub fn ValueToListChangeSetPipe.poll_with_expiration_selector<
+    P: ?Discard + ValuePipe<T>,
+    T: std.Clone + std.Storable,
+    ES: ExpirationSelector<T>,
+>(
+    mut s: ValueToListChangeSetPipe<P, T>,
+    selector: ES,
+) -> Vec<ChangeSet<ListChange<T>>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let now_ns: u64 = Scheduler.now_ns()
+    if ValuePipe.has_pending(s.upstream) {
+        let vals_res: Result<Vec<T>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+        let vals: Vec<T> = match move vals_res {
+            .Ok(v) => move v
+            .Err(re) => {
+                let cerr: CollectionError = op_pop_map_reactive_err(re)
+                if s.collect_errors {
+                    s.errors.push(cerr)
+                    []
+                } else {
+                    fail cerr
+                }
+            }
+        }
+        if !vals.is_empty() {
+            if s.state.push_batch_at(move vals, now_ns, { item => ExpirationSelector.expire_after_ns(selector, item) }) is .Some(cs) {
+                out.push(move cs)
+            }
+            s.state.timer.plan(s.state.next_due_ns(), now_ns)
+        }
+    }
+    if !s.state.timer.is_polling() {
+        if s.state.expire_due(now_ns) is .Some(exp) {
+            out.push(move exp)
+            s.state.timer.plan(s.state.next_due_ns(), now_ns)
+        }
+    }
+    out
+}
+
+pub fn ValueToListChangeSetPipe.on_timer_fired<P: ?Discard, T: std.Clone + std.Storable>(
+    mut s: ValueToListChangeSetPipe<P, T>,
+    generation: u64,
+) -> Option<ChangeSet<ListChange<T>>> needs { Scheduler } {
+    if !s.state.timer.fire(generation) {
+        return .None
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    let expired: Option<ChangeSet<ListChange<T>>> = s.state.expire_due(now_ns)
+    s.state.timer.plan(s.state.next_due_ns(), now_ns)
+    move expired
+}
+
+pub fn ValueToListChangeSetPipe.close_timer<P: ?Discard, T>(mut s: ValueToListChangeSetPipe<P, T>) needs { Scheduler } {
+    s.state.timer.close()
+}
+
 impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable> ChangePipe<ListChange<T>> for ValueToListChangeSetPipe<P, T> {
     fn has_pending(s: ValueToListChangeSetPipe<P, T>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
 
     fn poll_changes(mut s: ValueToListChangeSetPipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
-        let out: Vec<ChangeSet<ListChange<T>>> = []
-        if ValuePipe.has_pending(s.upstream) {
-            let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
-                re => match re {
-                    .Disposed => fail .Disposed
-                    _ => fail .Poisoned
-                }
+        s.poll()?
+    }
+}
+
+/// Adapts a ValuePipe<Vec<T>> of item batches into a ChangePipe<ListChange<T>>.
+pub linear struct ValueBatchToListChangeSetPipe<P, T> {
+    priv upstream: P
+    priv state: ListValueAdapterState<T>
+    priv collect_errors: bool
+    priv errors: Vec<CollectionError>
+}
+
+pub fn ValueBatchToListChangeSetPipe.new<P: ?Discard + ValuePipe<Vec<T>>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToListChangeSetPipe<P, T> {
+    ValueBatchToListChangeSetPipe {
+        upstream,
+        state: ListValueAdapterState.new<T>(options),
+        collect_errors: false,
+        errors: [],
+    }
+}
+
+pub fn ValueBatchToListChangeSetPipe.with_errors<P: ?Discard + ValuePipe<Vec<T>>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToListChangeSetPipe<P, T> {
+    ValueBatchToListChangeSetPipe {
+        upstream,
+        state: ListValueAdapterState.new<T>(options),
+        collect_errors: true,
+        errors: [],
+    }
+}
+
+pub fn to_list_change_set_batches<P: ?Discard + ValuePipe<Vec<T>>, T>(
+    move upstream: P,
+) -> ValueBatchToListChangeSetPipe<P, T> {
+    ValueBatchToListChangeSetPipe.new(move upstream, ChangeSetAdapterOptions.default_options())
+}
+
+pub fn to_list_change_set_batches_with_options<P: ?Discard + ValuePipe<Vec<T>>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToListChangeSetPipe<P, T> {
+    ValueBatchToListChangeSetPipe.new(move upstream, options)
+}
+
+pub fn to_list_change_set_batches_with_errors<P: ?Discard + ValuePipe<Vec<T>>, T>(
+    move upstream: P,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToListChangeSetPipe<P, T> {
+    ValueBatchToListChangeSetPipe.with_errors(move upstream, options)
+}
+
+pub fn ValueBatchToListChangeSetPipe.into_upstream<P: ?Discard, T>(move s: ValueBatchToListChangeSetPipe<P, T>) -> P {
+    let ValueBatchToListChangeSetPipe { upstream, state: _st, collect_errors: _ce, errors: _e } = s
+    move upstream
+}
+
+pub fn ValueBatchToListChangeSetPipe.take_errors<P: ?Discard, T>(mut s: ValueBatchToListChangeSetPipe<P, T>) -> Vec<CollectionError> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn ValueBatchToListChangeSetPipe.has_pending<P: ?Discard + ValuePipe<Vec<T>>, T>(
+    s: ValueBatchToListChangeSetPipe<P, T>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ValueBatchToListChangeSetPipe.poll<P: ?Discard + ValuePipe<Vec<T>>, T: std.Clone + std.Storable>(
+    mut s: ValueBatchToListChangeSetPipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches_res: Result<Vec<Vec<T>>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+    let batches: Vec<Vec<T>> = match move batches_res {
+        .Ok(v) => move v
+        .Err(re) => {
+            let cerr: CollectionError = op_pop_map_reactive_err(re)
+            if s.collect_errors {
+                s.errors.push(cerr)
+                return []
             }
-            if !vals.is_empty() {
-                if s.state.push_batch(move vals) is .Some(cs) {
-                    out.push(move cs)
+            fail cerr
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for items in move batches {
+        if s.state.push_batch(move items) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+pub fn ValueBatchToListChangeSetPipe.poll_scheduled<P: ?Discard + ValuePipe<Vec<T>>, T: std.Clone + std.Storable>(
+    mut s: ValueBatchToListChangeSetPipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> needs { Scheduler } fails { CollectionError } {
+    let fixed: FixedExpirationSelector<T> = FixedExpirationSelector.new<T>(s.state.expire_after_ns)
+    s.poll_with_expiration_selector(fixed)?
+}
+
+pub fn ValueBatchToListChangeSetPipe.poll_with_expiration_selector<
+    P: ?Discard + ValuePipe<Vec<T>>,
+    T: std.Clone + std.Storable,
+    ES: ExpirationSelector<T>,
+>(
+    mut s: ValueBatchToListChangeSetPipe<P, T>,
+    selector: ES,
+) -> Vec<ChangeSet<ListChange<T>>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let now_ns: u64 = Scheduler.now_ns()
+    if ValuePipe.has_pending(s.upstream) {
+        let batches_res: Result<Vec<Vec<T>>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+        let batches: Vec<Vec<T>> = match move batches_res {
+            .Ok(v) => move v
+            .Err(re) => {
+                let cerr: CollectionError = op_pop_map_reactive_err(re)
+                if s.collect_errors {
+                    s.errors.push(cerr)
+                    []
+                } else {
+                    fail cerr
                 }
             }
         }
-        out
+        for items in move batches {
+            if s.state.push_batch_at(move items, now_ns, { item => ExpirationSelector.expire_after_ns(selector, item) }) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state.timer.plan(s.state.next_due_ns(), now_ns)
+    }
+    if !s.state.timer.is_polling() {
+        if s.state.expire_due(now_ns) is .Some(exp) {
+            out.push(move exp)
+            s.state.timer.plan(s.state.next_due_ns(), now_ns)
+        }
+    }
+    out
+}
+
+pub fn ValueBatchToListChangeSetPipe.on_timer_fired<P: ?Discard, T: std.Clone + std.Storable>(
+    mut s: ValueBatchToListChangeSetPipe<P, T>,
+    generation: u64,
+) -> Option<ChangeSet<ListChange<T>>> needs { Scheduler } {
+    if !s.state.timer.fire(generation) {
+        return .None
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    let expired: Option<ChangeSet<ListChange<T>>> = s.state.expire_due(now_ns)
+    s.state.timer.plan(s.state.next_due_ns(), now_ns)
+    move expired
+}
+
+impl<P: ?Discard + ValuePipe<Vec<T>>, T: std.Clone + std.Storable> ChangePipe<ListChange<T>> for ValueBatchToListChangeSetPipe<P, T> {
+    fn has_pending(s: ValueBatchToListChangeSetPipe<P, T>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ValueBatchToListChangeSetPipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        s.poll()?
     }
 }
 
@@ -660,6 +1380,8 @@ pub linear struct ValueToCacheChangeSetPipe<P, K, T, KS> {
     priv upstream: P
     priv state: CacheValueAdapterState<K, T>
     priv key_selector: KS
+    priv collect_errors: bool
+    priv errors: Vec<CollectionError>
 }
 
 pub fn ValueToCacheChangeSetPipe.new<P: ?Discard + ValuePipe<T>, K, T, KS: OwnedMapper<T, K>>(
@@ -671,7 +1393,71 @@ pub fn ValueToCacheChangeSetPipe.new<P: ?Discard + ValuePipe<T>, K, T, KS: Owned
         upstream,
         state: CacheValueAdapterState.new<K, T>(options),
         key_selector,
+        collect_errors: false,
+        errors: [],
     }
+}
+
+pub fn ValueToCacheChangeSetPipe.with_errors<P: ?Discard + ValuePipe<T>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueToCacheChangeSetPipe<P, K, T, KS> {
+    ValueToCacheChangeSetPipe {
+        upstream,
+        state: CacheValueAdapterState.new<K, T>(options),
+        key_selector,
+        collect_errors: true,
+        errors: [],
+    }
+}
+
+pub fn to_cache_change_set<P: ?Discard + ValuePipe<T>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+) -> ValueToCacheChangeSetPipe<P, K, T, KS> {
+    ValueToCacheChangeSetPipe.new(move upstream, move key_selector, ChangeSetAdapterOptions.default_options())
+}
+
+pub fn to_cache_change_set_with_options<P: ?Discard + ValuePipe<T>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueToCacheChangeSetPipe<P, K, T, KS> {
+    ValueToCacheChangeSetPipe.new(move upstream, move key_selector, options)
+}
+
+pub fn to_cache_change_set_with_errors<P: ?Discard + ValuePipe<T>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueToCacheChangeSetPipe<P, K, T, KS> {
+    ValueToCacheChangeSetPipe.with_errors(move upstream, move key_selector, options)
+}
+
+pub fn ValueToCacheChangeSetPipe.into_upstream<P: ?Discard, K, T, KS>(
+    move s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> P {
+    let ValueToCacheChangeSetPipe { upstream, state: _st, key_selector: _ks, collect_errors: _ce, errors: _e } = s
+    move upstream
+}
+
+pub fn ValueToCacheChangeSetPipe.take_errors<P: ?Discard, K, T, KS>(
+    mut s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> Vec<CollectionError> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn ValueToCacheChangeSetPipe.is_timer_armed<P: ?Discard, K, T, KS>(
+    s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> bool {
+    s.state.is_timer_armed()
+}
+
+pub fn ValueToCacheChangeSetPipe.active_timer_generation<P: ?Discard, K, T, KS>(
+    s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> u64 {
+    s.state.active_timer_generation()
 }
 
 pub fn ValueToCacheChangeSetPipe.has_pending<P: ?Discard + ValuePipe<T>, K, T, KS>(
@@ -687,10 +1473,16 @@ pub fn ValueToCacheChangeSetPipe.poll<P: ?Discard + ValuePipe<T>, K: std.Clone +
         return []
     }
     let ks: KS = s.key_selector.clone()
-    let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
-        re => match re {
-            .Disposed => fail .Disposed
-            _ => fail .Poisoned
+    let vals_res: Result<Vec<T>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+    let vals: Vec<T> = match move vals_res {
+        .Ok(v) => move v
+        .Err(re) => {
+            let cerr: CollectionError = op_pop_map_reactive_err(re)
+            if s.collect_errors {
+                s.errors.push(cerr)
+                return []
+            }
+            fail cerr
         }
     }
     if vals.is_empty() {
@@ -703,29 +1495,284 @@ pub fn ValueToCacheChangeSetPipe.poll<P: ?Discard + ValuePipe<T>, K: std.Clone +
     out
 }
 
+pub fn ValueToCacheChangeSetPipe.poll_scheduled<
+    P: ?Discard + ValuePipe<T>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: std.Clone + OwnedMapper<T, K>,
+>(
+    mut s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> needs { Scheduler } fails { CollectionError } {
+    let fixed: FixedExpirationSelector<T> = FixedExpirationSelector.new<T>(s.state.expire_after_ns)
+    s.poll_with_expiration_selector(fixed)?
+}
+
+pub fn ValueToCacheChangeSetPipe.poll_with_expiration_selector<
+    P: ?Discard + ValuePipe<T>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: std.Clone + OwnedMapper<T, K>,
+    ES: ExpirationSelector<T>,
+>(
+    mut s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+    selector: ES,
+) -> Vec<ChangeSet<CacheChange<K, T>>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let now_ns: u64 = Scheduler.now_ns()
+    if ValuePipe.has_pending(s.upstream) {
+        let ks: KS = s.key_selector.clone()
+        let vals_res: Result<Vec<T>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+        let vals: Vec<T> = match move vals_res {
+            .Ok(v) => move v
+            .Err(re) => {
+                let cerr: CollectionError = op_pop_map_reactive_err(re)
+                if s.collect_errors {
+                    s.errors.push(cerr)
+                    []
+                } else {
+                    fail cerr
+                }
+            }
+        }
+        if !vals.is_empty() {
+            if s.state.upsert_batch_at(
+                move vals,
+                now_ns,
+                { item => clone_detached(ks.map_owned(item)) },
+                { item => ExpirationSelector.expire_after_ns(selector, item) },
+            ) is .Some(cs) {
+                out.push(move cs)
+            }
+            s.state.timer.plan(s.state.next_due_ns(), now_ns)
+        }
+    }
+    if !s.state.timer.is_polling() {
+        if s.state.expire_due(now_ns) is .Some(exp) {
+            out.push(move exp)
+            s.state.timer.plan(s.state.next_due_ns(), now_ns)
+        }
+    }
+    out
+}
+
+pub fn ValueToCacheChangeSetPipe.on_timer_fired<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS>(
+    mut s: ValueToCacheChangeSetPipe<P, K, T, KS>,
+    generation: u64,
+) -> Option<ChangeSet<CacheChange<K, T>>> needs { Scheduler } {
+    if !s.state.timer.fire(generation) {
+        return .None
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    let expired: Option<ChangeSet<CacheChange<K, T>>> = s.state.expire_due(now_ns)
+    s.state.timer.plan(s.state.next_due_ns(), now_ns)
+    move expired
+}
+
+pub fn ValueToCacheChangeSetPipe.close_timer<P: ?Discard, K, T, KS>(mut s: ValueToCacheChangeSetPipe<P, K, T, KS>) needs { Scheduler } {
+    s.state.timer.close()
+}
+
 impl<P: ?Discard + ValuePipe<T>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS: std.Clone + OwnedMapper<T, K>> ChangePipe<CacheChange<K, T>> for ValueToCacheChangeSetPipe<P, K, T, KS> {
     fn has_pending(s: ValueToCacheChangeSetPipe<P, K, T, KS>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
 
     fn poll_changes(mut s: ValueToCacheChangeSetPipe<P, K, T, KS>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
-        if !ValuePipe.has_pending(s.upstream) {
-            return []
-        }
-        let ks: KS = s.key_selector.clone()
-        let vals: Vec<T> = ValuePipe.poll_values(mut s.upstream) catch {
-            re => match re {
-                .Disposed => fail .Disposed
-                _ => fail .Poisoned
+        s.poll()?
+    }
+}
+
+/// Adapts a ValuePipe<Vec<T>> of item batches into a ChangePipe<CacheChange<K, T>>.
+pub linear struct ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    priv upstream: P
+    priv state: CacheValueAdapterState<K, T>
+    priv key_selector: KS
+    priv collect_errors: bool
+    priv errors: Vec<CollectionError>
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.new<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    ValueBatchToCacheChangeSetPipe {
+        upstream,
+        state: CacheValueAdapterState.new<K, T>(options),
+        key_selector,
+        collect_errors: false,
+        errors: [],
+    }
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.with_errors<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    ValueBatchToCacheChangeSetPipe {
+        upstream,
+        state: CacheValueAdapterState.new<K, T>(options),
+        key_selector,
+        collect_errors: true,
+        errors: [],
+    }
+}
+
+pub fn to_cache_change_set_batches<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+) -> ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    ValueBatchToCacheChangeSetPipe.new(move upstream, move key_selector, ChangeSetAdapterOptions.default_options())
+}
+
+pub fn to_cache_change_set_batches_with_options<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    ValueBatchToCacheChangeSetPipe.new(move upstream, move key_selector, options)
+}
+
+pub fn to_cache_change_set_batches_with_errors<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS: OwnedMapper<T, K>>(
+    move upstream: P,
+    move key_selector: KS,
+    options: ChangeSetAdapterOptions,
+) -> ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    ValueBatchToCacheChangeSetPipe.with_errors(move upstream, move key_selector, options)
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.into_upstream<P: ?Discard, K, T, KS>(
+    move s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+) -> P {
+    let ValueBatchToCacheChangeSetPipe { upstream, state: _st, key_selector: _ks, collect_errors: _ce, errors: _e } = s
+    move upstream
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.take_errors<P: ?Discard, K, T, KS>(
+    mut s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+) -> Vec<CollectionError> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.has_pending<P: ?Discard + ValuePipe<Vec<T>>, K, T, KS>(
+    s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.poll<
+    P: ?Discard + ValuePipe<Vec<T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: std.Clone + OwnedMapper<T, K>,
+>(
+    mut s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let ks: KS = s.key_selector.clone()
+    let batches_res: Result<Vec<Vec<T>>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+    let batches: Vec<Vec<T>> = match move batches_res {
+        .Ok(v) => move v
+        .Err(re) => {
+            let cerr: CollectionError = op_pop_map_reactive_err(re)
+            if s.collect_errors {
+                s.errors.push(cerr)
+                return []
             }
+            fail cerr
         }
-        if vals.is_empty() {
-            return []
-        }
-        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
-        if s.state.upsert_batch(move vals, { item => clone_detached(ks.map_owned(item)) }) is .Some(cs) {
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for items in move batches {
+        if s.state.upsert_batch(move items, { item => clone_detached(ks.map_owned(item)) }) is .Some(cs) {
             out.push(move cs)
         }
-        out
+    }
+    out
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.poll_scheduled<
+    P: ?Discard + ValuePipe<Vec<T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: std.Clone + OwnedMapper<T, K>,
+>(
+    mut s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> needs { Scheduler } fails { CollectionError } {
+    let fixed: FixedExpirationSelector<T> = FixedExpirationSelector.new<T>(s.state.expire_after_ns)
+    s.poll_with_expiration_selector(fixed)?
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.poll_with_expiration_selector<
+    P: ?Discard + ValuePipe<Vec<T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: std.Clone + OwnedMapper<T, K>,
+    ES: ExpirationSelector<T>,
+>(
+    mut s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+    selector: ES,
+) -> Vec<ChangeSet<CacheChange<K, T>>> needs { Scheduler } fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let now_ns: u64 = Scheduler.now_ns()
+    if ValuePipe.has_pending(s.upstream) {
+        let ks: KS = s.key_selector.clone()
+        let batches_res: Result<Vec<Vec<T>>, ReactiveError> = try { ValuePipe.poll_values(mut s.upstream)? }
+        let batches: Vec<Vec<T>> = match move batches_res {
+            .Ok(v) => move v
+            .Err(re) => {
+                let cerr: CollectionError = op_pop_map_reactive_err(re)
+                if s.collect_errors {
+                    s.errors.push(cerr)
+                    []
+                } else {
+                    fail cerr
+                }
+            }
+        }
+        for items in move batches {
+            if s.state.upsert_batch_at(
+                move items,
+                now_ns,
+                { item => clone_detached(ks.map_owned(item)) },
+                { item => ExpirationSelector.expire_after_ns(selector, item) },
+            ) is .Some(cs) {
+                out.push(move cs)
+            }
+        }
+        s.state.timer.plan(s.state.next_due_ns(), now_ns)
+    }
+    if !s.state.timer.is_polling() {
+        if s.state.expire_due(now_ns) is .Some(exp) {
+            out.push(move exp)
+            s.state.timer.plan(s.state.next_due_ns(), now_ns)
+        }
+    }
+    out
+}
+
+pub fn ValueBatchToCacheChangeSetPipe.on_timer_fired<P: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS>(
+    mut s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>,
+    generation: u64,
+) -> Option<ChangeSet<CacheChange<K, T>>> needs { Scheduler } {
+    if !s.state.timer.fire(generation) {
+        return .None
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    let expired: Option<ChangeSet<CacheChange<K, T>>> = s.state.expire_due(now_ns)
+    s.state.timer.plan(s.state.next_due_ns(), now_ns)
+    move expired
+}
+
+impl<P: ?Discard + ValuePipe<Vec<T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS: std.Clone + OwnedMapper<T, K>> ChangePipe<CacheChange<K, T>> for ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    fn has_pending(s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_changes(mut s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        s.poll()?
     }
 }

@@ -20,6 +20,13 @@ priv linear enum SubscriptionInner {
     Many {
         items: Vec<Subscription>
     }
+    UnsubFlag {
+        alive: Shared<std.sync.CachePadded<Atomic<bool>>>
+        active_subs: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>
+    }
+    Bag {
+        bag: DisposeBag
+    }
 }
 
 /// Active linear subscription handle; disposing it ends the subscription once.
@@ -63,6 +70,22 @@ pub fn Subscription.many(move items: Vec<Subscription>) -> Subscription {
     Subscription { inner: .Many { items: move items } }
 }
 
+/// Creates a subscription that atomically flips alive from true to false and, if it was true,
+/// decrements active_subs (if provided). Idempotent across concurrent unsubscribe and disposal.
+pub fn Subscription.from_unsub_flag(
+    move alive: Shared<std.sync.CachePadded<Atomic<bool>>>,
+    move active_subs: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>,
+) -> Subscription {
+    Subscription {
+        inner: .UnsubFlag { alive: move alive, active_subs: move active_subs },
+    }
+}
+
+/// Creates a subscription that disposes and closes a child DisposeBag when disposed.
+pub fn Subscription.from_dispose_bag(move bag: DisposeBag) -> Subscription {
+    Subscription { inner: .Bag { bag: move bag } }
+}
+
 /// Ends the subscription immediately, executing its teardown exactly once.
 pub fn Subscription.dispose(move s: Subscription) {
     let Subscription { inner } = s
@@ -90,6 +113,23 @@ pub fn Subscription.dispose(move s: Subscription) {
         }
         .Many { items } => {
             dispose_subscription_vec(move items)
+        }
+        .UnsubFlag { alive, active_subs } => {
+            let was_alive: bool = alive.with { p => p.value.swap(false, .AcqRel) }
+            match move active_subs {
+                .Some(subs) => {
+                    if was_alive {
+                        let _prev: u64 = subs.with { p => p.value.fetch_sub(1, .AcqRel) }
+                    }
+                    Shared.release(move subs)
+                }
+                .None => {}
+            }
+            Shared.release(move alive)
+        }
+        .Bag { bag } => {
+            bag.dispose()
+            DisposeBag.close(move bag)
         }
     }
 }

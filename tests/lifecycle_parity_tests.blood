@@ -1,0 +1,1626 @@
+namespace breactive
+
+// ============================================================================
+// Shared Test Fixtures & Helpers
+// ============================================================================
+
+priv fn lp_assert_eq_u64(actual: [u64], expected: [u64]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn lp_assert_eq_i32(actual: [i32], expected: [i32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn lp_assert_eq_u32(actual: [u32], expected: [u32]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+priv fn lp_assert_eq_str(actual: [str], expected: [str]) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpPair {
+    id: u32
+    ver: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpAsyncItem {
+    id: u32
+    ver: u32
+    should_fail: bool
+}
+
+impl FallibleAsyncDisposeItem for LpAsyncItem {
+    fn try_dispose_async(item: LpAsyncItem) -> Result<(), ReactiveError> {
+        if item.should_fail {
+            .Err(.External("fail"))
+        } else {
+            .Ok(())
+        }
+    }
+}
+
+impl AsyncDisposeItem for LpAsyncItem {
+    fn dispose_async(_item: LpAsyncItem) {}
+}
+
+priv linear struct LpCustomAsyncDisposer {
+    sink: std.sync.Sink<u32>
+}
+
+priv fn LpCustomAsyncDisposer.close(move d: LpCustomAsyncDisposer) {
+    let LpCustomAsyncDisposer { sink } = d
+    std.sync.Sink.release(move sink)
+}
+
+impl AsyncCacheDisposer<u32, LpAsyncItem> for LpCustomAsyncDisposer {
+    fn share_disposer(s: LpCustomAsyncDisposer) -> LpCustomAsyncDisposer {
+        LpCustomAsyncDisposer { sink: std.sync.Sink.share(s.sink) }
+    }
+    fn close_disposer(move s: LpCustomAsyncDisposer) {
+        LpCustomAsyncDisposer.close(move s)
+    }
+    fn dispose_keyed_async(s: LpCustomAsyncDisposer, item: LpAsyncItem, key: u32) -> Result<(), ReactiveError> {
+        if item.should_fail {
+            return .Err(.External("custom fail"))
+        }
+        let _sr: std.Result<(), std.sync.SendError<u32>> = s.sink.try_send(key * 100 + item.ver)
+        .Ok(())
+    }
+}
+
+@derive(Copy)
+priv struct LpSamePairId {}
+
+impl SameItemPredicate<LpPair> for LpSamePairId {
+    fn same_item(_s: LpSamePairId, previous: LpPair, current: LpPair) -> bool {
+        previous.id == current.id
+    }
+}
+
+@derive(Copy)
+priv struct LpSameAsyncId {}
+
+impl SameItemPredicate<LpAsyncItem> for LpSameAsyncId {
+    fn same_item(_s: LpSameAsyncId, previous: LpAsyncItem, current: LpAsyncItem) -> bool {
+        previous.id == current.id
+    }
+}
+
+priv struct LpListCollector {
+    items: Vec<u32>
+}
+
+impl ListItemAction<u32> for LpListCollector {
+    fn call_item(mut s: LpListCollector, item: u32) {
+        s.items.push(item)
+    }
+}
+
+priv struct LpPairCollector {
+    ids: Vec<u32>
+    vers: Vec<u32>
+}
+
+impl ListItemAction<LpPair> for LpPairCollector {
+    fn call_item(mut s: LpPairCollector, item: LpPair) {
+        s.ids.push(item.id)
+        s.vers.push(item.ver)
+    }
+}
+
+priv struct LpCacheCollector {
+    events: Vec<str>
+}
+
+impl CacheItemAction<u32, u32> for LpCacheCollector {
+    fn call_keyed_item(mut s: LpCacheCollector, item: u32, key: u32) {
+        s.events.push("${key}:${item}")
+    }
+}
+
+priv struct LpCacheUpdateCollector {
+    events: Vec<str>
+}
+
+impl CacheUpdateAction<u32, u32> for LpCacheUpdateCollector {
+    fn call_updated(mut s: LpCacheUpdateCollector, current: u32, previous: u32, key: u32) {
+        s.events.push("${key}:${previous}->${current}")
+    }
+}
+
+priv linear struct LpSharedEventAction {
+    tag: str
+    log: Shared<Mutex<Vec<str>>>
+}
+
+priv fn LpSharedEventAction.close(move s: LpSharedEventAction) {
+    let LpSharedEventAction { tag: _t, log } = s
+    Shared.release_mutex(move log)
+}
+
+impl ListItemAction<u32> for LpSharedEventAction {
+    fn call_item(mut s: LpSharedEventAction, item: u32) {
+        let entry: str = "${s.tag}:${item}"
+        Shared.with_mutex(s.log) { mut v => v.push(entry.clone()) }
+    }
+}
+
+impl CacheItemAction<u32, u32> for LpSharedEventAction {
+    fn call_keyed_item(mut s: LpSharedEventAction, item: u32, key: u32) {
+        let entry: str = "${s.tag}:${key}:${item}"
+        Shared.with_mutex(s.log) { mut v => v.push(entry.clone()) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpSlotItem {
+    id: u32
+    slot: u64
+}
+
+priv linear struct LpI32SignalHub {
+    sigs: Vec<Signal<i32>>
+}
+
+priv fn LpI32SignalHub.new(vals: [i32]) -> LpI32SignalHub {
+    let sigs: Vec<Signal<i32>> = Vec.new_linear<Signal<i32>>()
+    for v in vals {
+        Vec.push_linear(mut sigs, Signal.new(v))
+    }
+    LpI32SignalHub { sigs: move sigs }
+}
+
+priv fn LpI32SignalHub.share(h: LpI32SignalHub) -> LpI32SignalHub {
+    let copy: Vec<Signal<i32>> = Vec.new_linear<Signal<i32>>()
+    let vs: [Signal<i32>] = Vec.view_linear(h.sigs)
+    for s in vs {
+        Vec.push_linear(mut copy, s.share())
+    }
+    LpI32SignalHub { sigs: move copy }
+}
+
+priv fn LpI32SignalHub.set(h: LpI32SignalHub, slot: u64, val: i32) {
+    let vs: [Signal<i32>] = Vec.view_linear(h.sigs)
+    let _prev: Option<SignalChange<i32>> = vs[slot].set(val)
+}
+
+priv fn LpI32SignalHub.close(move h: LpI32SignalHub) {
+    let LpI32SignalHub { sigs } = h
+    Vec.drain_with(move sigs) { move s => s.close() }
+}
+
+priv linear struct LpI32ValuesSel {
+    hub: LpI32SignalHub
+}
+
+priv fn LpI32ValuesSel.close(move s: LpI32ValuesSel) {
+    let LpI32ValuesSel { hub } = s
+    hub.close()
+}
+
+impl ItemStreamSelector<LpSlotItem, SignalValueStream<i32>> for LpI32ValuesSel {
+    fn select_stream(s: LpI32ValuesSel, item: LpSlotItem) -> SignalValueStream<i32> {
+        let vs: [Signal<i32>] = Vec.view_linear(s.hub.sigs)
+        vs[item.slot].values()
+    }
+}
+
+impl KeyedItemStreamSelector<u32, LpSlotItem, SignalValueStream<i32>> for LpI32ValuesSel {
+    fn select_keyed_stream(s: LpI32ValuesSel, item: LpSlotItem, _key: u32) -> SignalValueStream<i32> {
+        let vs: [Signal<i32>] = Vec.view_linear(s.hub.sigs)
+        vs[item.slot].values()
+    }
+}
+
+impl TransformOnObservableSelector<u32, LpSlotItem, SignalValueStream<i32>> for LpI32ValuesSel {
+    fn select_transform_stream(s: LpI32ValuesSel, item: LpSlotItem, _key: u32) -> SignalValueStream<i32> {
+        let vs: [Signal<i32>] = Vec.view_linear(s.hub.sigs)
+        vs[item.slot].values()
+    }
+}
+
+priv linear struct LpI32ChangesSel {
+    hub: LpI32SignalHub
+}
+
+priv fn LpI32ChangesSel.close(move s: LpI32ChangesSel) {
+    let LpI32ChangesSel { hub } = s
+    hub.close()
+}
+
+impl ItemStreamSelector<LpSlotItem, SignalChangeStream<i32>> for LpI32ChangesSel {
+    fn select_stream(s: LpI32ChangesSel, item: LpSlotItem) -> SignalChangeStream<i32> {
+        let vs: [Signal<i32>] = Vec.view_linear(s.hub.sigs)
+        vs[item.slot].changes()
+    }
+}
+
+impl KeyedItemStreamSelector<u32, LpSlotItem, SignalChangeStream<i32>> for LpI32ChangesSel {
+    fn select_keyed_stream(s: LpI32ChangesSel, item: LpSlotItem, _key: u32) -> SignalChangeStream<i32> {
+        let vs: [Signal<i32>] = Vec.view_linear(s.hub.sigs)
+        vs[item.slot].changes()
+    }
+}
+
+priv linear struct LpStrSignalHub {
+    sigs: Vec<Signal<str>>
+}
+
+priv fn LpStrSignalHub.new(vals: [str]) -> LpStrSignalHub {
+    let sigs: Vec<Signal<str>> = Vec.new_linear<Signal<str>>()
+    for v in vals {
+        Vec.push_linear(mut sigs, Signal.new(v.clone()))
+    }
+    LpStrSignalHub { sigs: move sigs }
+}
+
+priv fn LpStrSignalHub.share(h: LpStrSignalHub) -> LpStrSignalHub {
+    let copy: Vec<Signal<str>> = Vec.new_linear<Signal<str>>()
+    let vs: [Signal<str>] = Vec.view_linear(h.sigs)
+    for s in vs {
+        Vec.push_linear(mut copy, s.share())
+    }
+    LpStrSignalHub { sigs: move copy }
+}
+
+priv fn LpStrSignalHub.set(h: LpStrSignalHub, slot: u64, val: str) {
+    let vs: [Signal<str>] = Vec.view_linear(h.sigs)
+    let _prev: Option<SignalChange<str>> = vs[slot].set(val.clone())
+}
+
+priv fn LpStrSignalHub.close(move h: LpStrSignalHub) {
+    let LpStrSignalHub { sigs } = h
+    Vec.drain_with(move sigs) { move s => s.close() }
+}
+
+impl KeyedItemStreamSelector<u32, LpSlotItem, SignalValueStream<str>> for LpStrSignalHub {
+    fn select_keyed_stream(s: LpStrSignalHub, item: LpSlotItem, _key: u32) -> SignalValueStream<str> {
+        let vs: [Signal<str>] = Vec.view_linear(s.sigs)
+        vs[item.slot].values()
+    }
+}
+
+priv linear struct LpChildListHub {
+    lists: Vec<SourceList<u32>>
+}
+
+priv fn LpChildListHub.new(count: u64) -> LpChildListHub {
+    let lists: Vec<SourceList<u32>> = Vec.new_linear<SourceList<u32>>()
+    for _i in 0..count {
+        Vec.push_linear(mut lists, SourceList.empty<u32>())
+    }
+    LpChildListHub { lists: move lists }
+}
+
+priv fn LpChildListHub.share(h: LpChildListHub) -> LpChildListHub {
+    let copy: Vec<SourceList<u32>> = Vec.new_linear<SourceList<u32>>()
+    let vs: [SourceList<u32>] = Vec.view_linear(h.lists)
+    for l in vs {
+        Vec.push_linear(mut copy, l.share())
+    }
+    LpChildListHub { lists: move copy }
+}
+
+priv fn LpChildListHub.push_item(h: LpChildListHub, slot: u64, val: u32) fails { CollectionError } {
+    let vs: [SourceList<u32>] = Vec.view_linear(h.lists)
+    let _b: ChangeSet<ListChange<u32>> = vs[slot].push(val)?
+}
+
+priv fn LpChildListHub.replace_item(h: LpChildListHub, slot: u64, idx: u64, val: u32) fails { CollectionError } {
+    let vs: [SourceList<u32>] = Vec.view_linear(h.lists)
+    let _b: ChangeSet<ListChange<u32>> = vs[slot].replace(idx, val)?
+}
+
+priv fn LpChildListHub.remove_item(h: LpChildListHub, slot: u64, idx: u64) fails { CollectionError } {
+    let vs: [SourceList<u32>] = Vec.view_linear(h.lists)
+    let _b: ChangeSet<ListChange<u32>> = vs[slot].remove(idx)?
+}
+
+priv fn LpChildListHub.close(move h: LpChildListHub) {
+    let LpChildListHub { lists } = h
+    Vec.drain_with(move lists) { move l => l.close() }
+}
+
+priv linear struct LpOptListPipe {
+    conn: Result<ListConnection<u32>, CollectionError>
+}
+
+impl ChangePipe<ListChange<u32>> for LpOptListPipe {
+    fn has_pending(s: LpOptListPipe) -> bool {
+        match s.conn {
+            .Ok(c) => ChangePipe.has_pending(c)
+            .Err(_) => true
+        }
+    }
+    fn poll_changes(mut s: LpOptListPipe) -> Vec<ChangeSet<ListChange<u32>>> fails { CollectionError } {
+        let taken: Result<ListConnection<u32>, CollectionError> = std.mem.replace(mut s.conn, .Err(.Disposed))
+        match move taken {
+            .Ok(c) => {
+                let res: Result<Vec<ChangeSet<ListChange<u32>>>, CollectionError> = try {
+                    ChangePipe.poll_changes(mut c)?
+                }
+                let prev_err: Result<ListConnection<u32>, CollectionError> = std.mem.replace(mut s.conn, .Ok(move c))
+                match move prev_err {
+                    .Ok(x) => x.close()
+                    .Err(_) => {}
+                }
+                res?
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+impl ClosePipe for LpOptListPipe {
+    fn close_pipe(move s: LpOptListPipe) {
+        let LpOptListPipe { conn } = s
+        match move conn {
+            .Ok(c) => c.close()
+            .Err(_) => {}
+        }
+    }
+}
+
+impl KeyedItemStreamSelector<u32, LpSlotItem, LpOptListPipe> for LpChildListHub {
+    fn select_keyed_stream(s: LpChildListHub, item: LpSlotItem, _key: u32) -> LpOptListPipe {
+        let vs: [SourceList<u32>] = Vec.view_linear(s.lists)
+        let conn: Result<ListConnection<u32>, CollectionError> = try { vs[item.slot].connect()? }
+        LpOptListPipe { conn: move conn }
+    }
+}
+
+impl ItemStreamSelector<LpSlotItem, LpOptListPipe> for LpChildListHub {
+    fn select_stream(s: LpChildListHub, item: LpSlotItem) -> LpOptListPipe {
+        let vs: [SourceList<u32>] = Vec.view_linear(s.lists)
+        let conn: Result<ListConnection<u32>, CollectionError> = try { vs[item.slot].connect()? }
+        LpOptListPipe { conn: move conn }
+    }
+}
+
+priv linear struct LpChildCacheHub {
+    caches: Vec<SourceCache<u32, i32>>
+}
+
+priv fn LpChildCacheHub.new(count: u64) -> LpChildCacheHub {
+    let caches: Vec<SourceCache<u32, i32>> = Vec.new_linear<SourceCache<u32, i32>>()
+    for _i in 0..count {
+        Vec.push_linear(mut caches, SourceCache.new<u32, i32>())
+    }
+    LpChildCacheHub { caches: move caches }
+}
+
+priv fn LpChildCacheHub.share(h: LpChildCacheHub) -> LpChildCacheHub {
+    let copy: Vec<SourceCache<u32, i32>> = Vec.new_linear<SourceCache<u32, i32>>()
+    let vs: [SourceCache<u32, i32>] = Vec.view_linear(h.caches)
+    for c in vs {
+        Vec.push_linear(mut copy, c.share())
+    }
+    LpChildCacheHub { caches: move copy }
+}
+
+priv fn LpChildCacheHub.put(h: LpChildCacheHub, slot: u64, key: u32, val: i32) fails { CollectionError } {
+    let vs: [SourceCache<u32, i32>] = Vec.view_linear(h.caches)
+    let _b: ChangeSet<CacheChange<u32, i32>> = vs[slot].add_or_update_key(key, val)?
+}
+
+priv fn LpChildCacheHub.remove(h: LpChildCacheHub, slot: u64, key: u32) fails { CollectionError } {
+    let vs: [SourceCache<u32, i32>] = Vec.view_linear(h.caches)
+    let _b: ChangeSet<CacheChange<u32, i32>> = vs[slot].remove_key(key)?
+}
+
+priv fn LpChildCacheHub.close(move h: LpChildCacheHub) {
+    let LpChildCacheHub { caches } = h
+    Vec.drain_with(move caches) { move c => c.close() }
+}
+
+priv linear struct LpOptCachePipe {
+    conn: Result<CacheConnection<u32, i32>, CollectionError>
+}
+
+impl ChangePipe<CacheChange<u32, i32>> for LpOptCachePipe {
+    fn has_pending(s: LpOptCachePipe) -> bool {
+        match s.conn {
+            .Ok(c) => ChangePipe.has_pending(c)
+            .Err(_) => true
+        }
+    }
+    fn poll_changes(mut s: LpOptCachePipe) -> Vec<ChangeSet<CacheChange<u32, i32>>> fails { CollectionError } {
+        let taken: Result<CacheConnection<u32, i32>, CollectionError> = std.mem.replace(mut s.conn, .Err(.Disposed))
+        match move taken {
+            .Ok(c) => {
+                let res: Result<Vec<ChangeSet<CacheChange<u32, i32>>>, CollectionError> = try {
+                    ChangePipe.poll_changes(mut c)?
+                }
+                let prev_err: Result<CacheConnection<u32, i32>, CollectionError> = std.mem.replace(mut s.conn, .Ok(move c))
+                match move prev_err {
+                    .Ok(x) => x.close()
+                    .Err(_) => {}
+                }
+                res?
+            }
+            .Err(e) => fail e
+        }
+    }
+}
+
+impl ClosePipe for LpOptCachePipe {
+    fn close_pipe(move s: LpOptCachePipe) {
+        let LpOptCachePipe { conn } = s
+        match move conn {
+            .Ok(c) => c.close()
+            .Err(_) => {}
+        }
+    }
+}
+
+impl KeyedItemStreamSelector<u32, LpSlotItem, LpOptCachePipe> for LpChildCacheHub {
+    fn select_keyed_stream(s: LpChildCacheHub, item: LpSlotItem, _key: u32) -> LpOptCachePipe {
+        let vs: [SourceCache<u32, i32>] = Vec.view_linear(s.caches)
+        let conn: Result<CacheConnection<u32, i32>, CollectionError> = try { vs[item.slot].connect()? }
+        LpOptCachePipe { conn: move conn }
+    }
+}
+
+impl ItemStreamSelector<LpSlotItem, LpOptCachePipe> for LpChildCacheHub {
+    fn select_stream(s: LpChildCacheHub, item: LpSlotItem) -> LpOptCachePipe {
+        let vs: [SourceCache<u32, i32>] = Vec.view_linear(s.caches)
+        let conn: Result<CacheConnection<u32, i32>, CollectionError> = try { vs[item.slot].connect()? }
+        LpOptCachePipe { conn: move conn }
+    }
+}
+
+@derive(Copy)
+priv struct LpMinI32Cmp {}
+
+impl Comparer<i32> for LpMinI32Cmp {
+    fn cmp_items(_s: LpMinI32Cmp, a: i32, b: i32) -> Ordering {
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv linear struct LpSubTagFactory {
+    log: Shared<Mutex<Vec<u64>>>
+}
+
+priv fn LpSubTagFactory.close(move f: LpSubTagFactory) {
+    let LpSubTagFactory { log } = f
+    Shared.release_mutex(move log)
+}
+
+impl ListSubscriptionFactory<u32> for LpSubTagFactory {
+    fn make_subscription(s: LpSubTagFactory, item: u32) -> Subscription {
+        Subscription.from_tag_log(item.to_u64(), s.log.share())
+    }
+}
+
+impl CacheSubscriptionFactory<u32, u32> for LpSubTagFactory {
+    fn make_keyed_subscription(s: LpSubTagFactory, item: u32, key: u32) -> Subscription {
+        Subscription.from_tag_log(key.to_u64() * 1000 + item.to_u64(), s.log.share())
+    }
+}
+
+// ============================================================================
+// Tests: Bug #18 — CacheAsyncDisposePipe.is_completed() & Post-Delivery Disposal
+// ============================================================================
+
+test "bug18 cache async dispose pipe tracks completed transitions false to true and back" {
+    let res: Result<(), CollectionError> = try {
+        provide { std.tasks.PoolTasks } {
+            let cache: SourceCache<u32, LpAsyncItem> = SourceCache.new()
+            let inner: Result<(), CollectionError> = try {
+                let pipe: CacheAsyncDisposePipe<u32, LpAsyncItem, CacheConnection<u32, LpAsyncItem>> = CacheAsyncDisposePipe.new(cache.connect()?, 2)
+                let p_res: Result<(), CollectionError> = try {
+                    assert !pipe.is_completed()
+                    let _a1: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.add_or_update_key(1u32, LpAsyncItem { id: 1u32, ver: 1u32, should_fail: false })?
+                    let _a2: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.add_or_update_key(2u32, LpAsyncItem { id: 2u32, ver: 1u32, should_fail: true })?
+                    let _r1: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.remove_key(1u32)?
+                    let polled: Vec<ChangeSet<CacheChange<u32, LpAsyncItem>>> = ChangePipe.poll_changes(mut pipe)?
+                    assert polled.len() == 3
+                    assert pipe.queued_count() == 1
+                    assert !pipe.is_completed()
+
+                    let r_flush1: AsyncDisposeResult = pipe.flush_fallible()
+                    assert r_flush1.succeeded == 1 && r_flush1.failed == 0
+                    assert pipe.queued_count() == 0
+                    assert pipe.is_completed()
+
+                    let _r2: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.remove_key(2u32)?
+                    let _p2: Vec<ChangeSet<CacheChange<u32, LpAsyncItem>>> = pipe.poll()?
+                    assert pipe.queued_count() == 1
+                    assert !pipe.is_completed()
+
+                    let r_flush2: AsyncDisposeResult = pipe.flush_fallible()
+                    assert r_flush2.succeeded == 0 && r_flush2.failed == 1
+                    assert pipe.is_completed()
+                }
+                ClosePipe.close_pipe(move pipe)
+                p_res?
+            }
+            cache.close()
+            inner?
+        }
+    }
+    res?
+}
+
+test "bug18 cache async dispose many with and by run custom disposer and complete" {
+    let ch: std.sync.Channel<u32> = std.sync.Channel.new<u32>(0)
+    let res: Result<(), CollectionError> = try {
+        provide { std.tasks.PoolTasks } {
+            let cache: SourceCache<u32, LpAsyncItem> = SourceCache.new()
+            let inner: Result<(), CollectionError> = try {
+                let pipe: CacheAsyncDisposeByPipe<u32, LpAsyncItem, CacheConnection<u32, LpAsyncItem>, LpSameAsyncId, LpCustomAsyncDisposer> = cache_async_dispose_many_by(
+                    cache.connect()?,
+                    LpSameAsyncId {},
+                    LpCustomAsyncDisposer { sink: ch.sink() },
+                    2,
+                )
+                let p_res: Result<(), CollectionError> = try {
+                    assert !pipe.is_completed()
+                    let _a1: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.add_or_update_key(1u32, LpAsyncItem { id: 1u32, ver: 1u32, should_fail: false })?
+                    let _u1: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.add_or_update_key(1u32, LpAsyncItem { id: 1u32, ver: 2u32, should_fail: false })?
+                    let _u2: ChangeSet<CacheChange<u32, LpAsyncItem>> = cache.add_or_update_key(1u32, LpAsyncItem { id: 9u32, ver: 3u32, should_fail: false })?
+                    let _polled: Vec<ChangeSet<CacheChange<u32, LpAsyncItem>>> = pipe.poll()?
+                    assert pipe.queued_count() == 1
+                    assert !pipe.is_completed()
+                    let r1: AsyncDisposeResult = pipe.flush_async()
+                    assert r1.succeeded == 1 && r1.failed == 0
+                    assert pipe.is_completed()
+                }
+                let (conn, r2) = pipe.close_and_await()
+                conn.close()
+                p_res?
+                assert r2.succeeded == 1 && r2.failed == 0
+            }
+            cache.close()
+            inner?
+        }
+    }
+    std.sync.Channel.close(ch)
+    let recorded: Vec<u32> = std.sync.Channel.into_vec(move ch)
+    res?
+    assert recorded.len() == 2
+    assert recorded.contains(102u32)
+    assert recorded.contains(103u32)
+}
+
+test "bug18 list and cache dispose pipes deliver batches before disposal" {
+    let list_log: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    let lres: Result<(), CollectionError> = try {
+        let list: SourceList<u32> = SourceList.new([10u32, 20u32])
+        let inner: Result<(), CollectionError> = try {
+            let pipe: ListDisposeByPipe<u32, ListConnection<u32>, EqSameItem<u32>, LpSharedEventAction> = list_dispose_many_with(
+                list.connect()?,
+                LpSharedEventAction { tag: "disposed", log: list_log.share() },
+            )
+            let p_res: Result<(), CollectionError> = try {
+                let _rm: ChangeSet<ListChange<u32>> = list.remove(0)?
+                let delivered: u64 = pipe.poll_with_delivery { _b =>
+                    Shared.with_mutex(list_log) { mut v => v.push("delivered") }
+                }?
+                assert delivered == 2
+                let snap: Vec<str> = Shared.with_mutex(list_log) { mut v =>
+                    let copy: Vec<str> = []
+                    for s in v { copy.push(s.clone()) }
+                    copy
+                }
+                lp_assert_eq_str(snap.view_of(), ["delivered", "delivered", "disposed:10"])
+            }
+            let (up, act) = pipe.close()
+            up.close()
+            act.close()
+            p_res?
+        }
+        list.close()
+        inner?
+    }
+    let final_list_log: Vec<str> = Shared.with_mutex(list_log) { mut v => std.mem.take(mut v) }
+    Shared.release_mutex(move list_log)
+    lres?
+    lp_assert_eq_str(final_list_log.view_of(), ["delivered", "delivered", "disposed:10", "disposed:20"])
+
+    let cache_log: Shared<Mutex<Vec<str>>> = Shared.new_mutex<Vec<str>>([])
+    let cres: Result<(), CollectionError> = try {
+        let cache: SourceCache<u32, u32> = SourceCache.new()
+        let inner: Result<(), CollectionError> = try {
+            let pipe: CacheDisposeByPipe<u32, u32, CacheConnection<u32, u32>, EqSameItem<u32>, LpSharedEventAction> = cache_dispose_many_with(
+                cache.connect()?,
+                LpSharedEventAction { tag: "disposed", log: cache_log.share() },
+            )
+            let p_res: Result<(), CollectionError> = try {
+                let _a1: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(1u32, 100u32)?
+                let _a2: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(2u32, 200u32)?
+                let _rm: ChangeSet<CacheChange<u32, u32>> = cache.remove_key(1u32)?
+                let delivered: u64 = pipe.poll_with_delivery { _b =>
+                    Shared.with_mutex(cache_log) { mut v => v.push("delivered") }
+                }?
+                assert delivered == 3
+            }
+            let (up, act) = pipe.close()
+            up.close()
+            act.close()
+            p_res?
+        }
+        cache.close()
+        inner?
+    }
+    let final_cache_log: Vec<str> = Shared.with_mutex(cache_log) { mut v => std.mem.take(mut v) }
+    Shared.release_mutex(move cache_log)
+    cres?
+    lp_assert_eq_str(final_cache_log.view_of(), ["delivered", "delivered", "delivered", "disposed:1:100", "disposed:2:200"])
+}
+
+// ============================================================================
+// Tests: Layer B on_item_*, on_item_removed_with_unsubscribe, dispose_many_by, invoke_evaluate_with
+// ============================================================================
+
+test "layer B on_item callbacks and on_item_removed_with_unsubscribe for cache and list" {
+    let cache: SourceCache<u32, u32> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let p_add: CacheOnItemAddedPipe<u32, u32, CacheConnection<u32, u32>, LpCacheCollector> = cache_on_item_added(cache.connect()?, LpCacheCollector { events: [] })
+        let r1: Result<(), CollectionError> = try {
+            let p_upd: CacheOnItemUpdatedPipe<u32, u32, CacheConnection<u32, u32>, LpCacheUpdateCollector> = cache_on_item_updated(cache.connect()?, LpCacheUpdateCollector { events: [] })
+            let r2: Result<(), CollectionError> = try {
+                let p_ref: CacheOnItemRefreshedPipe<u32, u32, CacheConnection<u32, u32>, LpCacheCollector> = cache_on_item_refreshed(cache.connect()?, LpCacheCollector { events: [] })
+                let r3: Result<(), CollectionError> = try {
+                    let p_ev: CacheEvalWithPipe<u32, u32, CacheConnection<u32, u32>, LpCacheCollector> = cache_invoke_evaluate_with(cache.connect()?, LpCacheCollector { events: [] })
+                    let r4: Result<(), CollectionError> = try {
+                        let p_rem_yes: CacheOnItemRemovedPipe<u32, u32, CacheConnection<u32, u32>, LpCacheCollector> = cache_on_item_removed_with_unsubscribe(cache.connect()?, LpCacheCollector { events: [] }, true)
+                        let r5: Result<(), CollectionError> = try {
+                            let p_rem_no: CacheOnItemRemovedPipe<u32, u32, CacheConnection<u32, u32>, LpCacheCollector> = cache_on_item_removed_with_unsubscribe(cache.connect()?, LpCacheCollector { events: [] }, false)
+                            let inner: Result<(), CollectionError> = try {
+                                let _a1: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(1u32, 10u32)?
+                                let _a2: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(2u32, 20u32)?
+                                let _u1: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(1u32, 15u32)?
+                                let _r1: ChangeSet<CacheChange<u32, u32>> = cache.refresh_key(1u32)?
+                                let _rm: ChangeSet<CacheChange<u32, u32>> = cache.remove_key(2u32)?
+
+                                assert ChangePipe.poll_changes(mut p_add)?.len() == 5
+                                assert ChangePipe.poll_changes(mut p_upd)?.len() == 5
+                                assert ChangePipe.poll_changes(mut p_ref)?.len() == 5
+                                assert ChangePipe.poll_changes(mut p_ev)?.len() == 5
+                                assert ChangePipe.poll_changes(mut p_rem_yes)?.len() == 5
+                                assert ChangePipe.poll_changes(mut p_rem_no)?.len() == 5
+                            }
+                            let (c6, act_rn) = p_rem_no.close()
+                            c6.close()
+                            inner?
+                            lp_assert_eq_str(act_rn.events.view_of(), ["2:20"])
+                        }
+                        let (c5, act_ry) = p_rem_yes.close()
+                        c5.close()
+                        r5?
+                        lp_assert_eq_str(act_ry.events.view_of(), ["2:20", "1:15"])
+                    }
+                    let (c4, act_ev) = p_ev.into_parts()
+                    c4.close()
+                    r4?
+                    lp_assert_eq_str(act_ev.events.view_of(), ["1:15"])
+                }
+                let (c3, act_ref) = p_ref.into_parts()
+                c3.close()
+                r3?
+                lp_assert_eq_str(act_ref.events.view_of(), ["1:15"])
+            }
+            let (c2, act_upd) = p_upd.into_parts()
+            c2.close()
+            r2?
+            lp_assert_eq_str(act_upd.events.view_of(), ["1:10->15"])
+        }
+        let (c1, act_add) = p_add.into_parts()
+        c1.close()
+        r1?
+        lp_assert_eq_str(act_add.events.view_of(), ["1:10", "2:20"])
+    }
+    cache.close()
+    cres?
+
+    let list: SourceList<u32> = SourceList.new([1u32, 2u32])
+    let lres: Result<(), CollectionError> = try {
+        let l_add: ListOnItemAddedPipe<u32, ListConnection<u32>, LpListCollector> = list_on_item_added(list.connect()?, LpListCollector { items: [] })
+        let lr1: Result<(), CollectionError> = try {
+            let l_ref: ListOnItemRefreshedPipe<u32, ListConnection<u32>, LpListCollector> = list_on_item_refreshed(list.connect()?, LpListCollector { items: [] })
+            let lr2: Result<(), CollectionError> = try {
+                let l_ev: ListEvalWithPipe<u32, ListConnection<u32>, LpListCollector> = list_invoke_evaluate_with(list.connect()?, LpListCollector { items: [] })
+                let lr3: Result<(), CollectionError> = try {
+                    let l_ry: ListOnItemRemovedPipe<u32, ListConnection<u32>, LpListCollector> = list_on_item_removed_with_unsubscribe(list.connect()?, LpListCollector { items: [] }, true)
+                    let lr4: Result<(), CollectionError> = try {
+                        let l_rn: ListOnItemRemovedPipe<u32, ListConnection<u32>, LpListCollector> = list_on_item_removed_with_unsubscribe(list.connect()?, LpListCollector { items: [] }, false)
+                        let inner: Result<(), CollectionError> = try {
+                            let _rp: ChangeSet<ListChange<u32>> = list.replace(0, 3u32)?
+                            let _rf: ChangeSet<ListChange<u32>> = list.refresh(0)?
+                            let _rm: ChangeSet<ListChange<u32>> = list.remove(1)?
+                            assert ChangePipe.poll_changes(mut l_add)?.len() == 4
+                            assert ChangePipe.poll_changes(mut l_ref)?.len() == 4
+                            assert ChangePipe.poll_changes(mut l_ev)?.len() == 4
+                            assert ChangePipe.poll_changes(mut l_ry)?.len() == 4
+                            assert ChangePipe.poll_changes(mut l_rn)?.len() == 4
+                        }
+                        let (u5, a5) = l_rn.close()
+                        u5.close()
+                        inner?
+                        lp_assert_eq_u32(a5.items.view_of(), [1u32, 2u32])
+                    }
+                    let (u4, a4) = l_ry.close()
+                    u4.close()
+                    lr4?
+                    lp_assert_eq_u32(a4.items.view_of(), [1u32, 2u32, 3u32])
+                }
+                let (u3, a3) = l_ev.into_parts()
+                u3.close()
+                lr3?
+                lp_assert_eq_u32(a3.items.view_of(), [3u32])
+            }
+            let (u2, a2) = l_ref.into_parts()
+            u2.close()
+            lr2?
+            lp_assert_eq_u32(a2.items.view_of(), [3u32])
+        }
+        let (u1, a1) = l_add.into_parts()
+        u1.close()
+        lr1?
+        lp_assert_eq_u32(a1.items.view_of(), [1u32, 2u32, 3u32])
+    }
+    list.close()
+    lres?
+
+    let plist: SourceList<LpPair> = SourceList.new([LpPair { id: 1u32, ver: 1u32 }])
+    let pres: Result<(), CollectionError> = try {
+        let p_by: ListDisposeByPipe<LpPair, ListConnection<LpPair>, LpSamePairId, LpPairCollector> = list_dispose_many_by(
+            plist.connect()?,
+            LpSamePairId {},
+            LpPairCollector { ids: [], vers: [] },
+        )
+        let inner: Result<(), CollectionError> = try {
+            let _r1: ChangeSet<ListChange<LpPair>> = plist.replace(0, LpPair { id: 1u32, ver: 2u32 })?
+            let _r2: ChangeSet<ListChange<LpPair>> = plist.replace(0, LpPair { id: 2u32, ver: 1u32 })?
+            assert ChangePipe.poll_changes(mut p_by)?.len() == 3
+        }
+        let (up, col) = p_by.close()
+        up.close()
+        inner?
+        lp_assert_eq_u32(col.ids.view_of(), [1u32, 2u32])
+        lp_assert_eq_u32(col.vers.view_of(), [2u32, 1u32])
+    }
+    plist.close()
+    pres?
+}
+
+// ============================================================================
+// Tests: Per-Item auto_refresh & auto_refresh_buffered (Cache & List)
+// ============================================================================
+
+test "per-item cache and list auto_refresh emit refreshes and clean up removed children" {
+    let hub: LpI32SignalHub = LpI32SignalHub.new([10i32, 20i32])
+    let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let pipe: CacheAutoRefreshItemPipe<u32, LpSlotItem, SignalChange<i32>, CacheConnection<u32, LpSlotItem>, SignalChangeStream<i32>, LpI32ChangesSel> = cache_auto_refresh(
+            cache.connect()?,
+            LpI32ChangesSel { hub: hub.share() },
+        )
+        let inner: Result<(), CollectionError> = try {
+            let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+            let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+            let b0: Vec<ChangeSet<CacheChange<u32, LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            assert b0.len() == 2
+
+            hub.set(0, 11i32)
+            let b1: Vec<ChangeSet<CacheChange<u32, LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            assert b1.len() == 1
+            assert b1[0].changes[0] is .Refresh { key: 1u32, .. }
+
+            // Removing key 1 closes its child stream; later signal edits emit nothing
+            let _rm: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.remove_key(1u32)?
+            let _b2: Vec<ChangeSet<CacheChange<u32, LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            hub.set(0, 12i32)
+            assert ChangePipe.poll_changes(mut pipe)?.is_empty()
+
+            // Key 2 is still live
+            hub.set(1, 21i32)
+            let b3: Vec<ChangeSet<CacheChange<u32, LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            assert b3.len() == 1
+            assert b3[0].changes[0] is .Refresh { key: 2u32, .. }
+        }
+        let (conn, sel) = pipe.into_parts()
+        conn.close()
+        sel.close()
+        inner?
+    }
+    cache.close()
+    hub.close()
+    cres?
+
+    // List auto_refresh
+    let lhub: LpI32SignalHub = LpI32SignalHub.new([1i32, 2i32])
+    let list: SourceList<LpSlotItem> = SourceList.new([LpSlotItem { id: 1u32, slot: 0 }, LpSlotItem { id: 2u32, slot: 1 }])
+    let lres: Result<(), CollectionError> = try {
+        let pipe: ListAutoRefreshItemPipe<LpSlotItem, SignalChange<i32>, ListConnection<LpSlotItem>, SignalChangeStream<i32>, LpI32ChangesSel> = list_auto_refresh(
+            list.connect()?,
+            LpI32ChangesSel { hub: lhub.share() },
+        )
+        let inner: Result<(), CollectionError> = try {
+            let b0: Vec<ChangeSet<ListChange<LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            assert b0.len() == 1
+            // Move item 0 -> 1, then trigger slot 0 -> refresh index must be 1
+            let _mv: ChangeSet<ListChange<LpSlotItem>> = list.move_item(0, 1)?
+            let _bm: Vec<ChangeSet<ListChange<LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            lhub.set(0, 99i32)
+            let br: Vec<ChangeSet<ListChange<LpSlotItem>>> = ChangePipe.poll_changes(mut pipe)?
+            assert br.len() == 1
+            assert br[0].changes[0] is .Refresh { index: 1, .. }
+        }
+        let (conn, sel) = pipe.into_parts()
+        conn.close()
+        sel.close()
+        inner?
+    }
+    list.close()
+    lhub.close()
+    lres?
+}
+
+test "per-item cache and list auto_refresh_buffered coalesce refreshes under ManualScheduler" {
+    let clock: ManualClock = ManualClock.new()
+    let hub: LpI32SignalHub = LpI32SignalHub.new([1i32, 2i32])
+    let res: Result<(), CollectionError> = try {
+        provide { ManualScheduler(clock.share_state()) } {
+            let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+            let cres: Result<(), CollectionError> = try {
+                let pipe: CacheAutoRefreshItemPipe<u32, LpSlotItem, SignalChange<i32>, CacheConnection<u32, LpSlotItem>, SignalChangeStream<i32>, LpI32ChangesSel> = cache_auto_refresh_buffered(
+                    cache.connect()?,
+                    LpI32ChangesSel { hub: hub.share() },
+                    20_000_000u64,
+                )
+                let inner: Result<(), CollectionError> = try {
+                    let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+                    let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+                    let _b0: Vec<ChangeSet<CacheChange<u32, LpSlotItem>>> = pipe.poll_scheduled()?
+
+                    // Burst multiple signal updates across both items -> buffered, 0 immediate refresh batches
+                    hub.set(0, 10i32)
+                    hub.set(0, 11i32)
+                    hub.set(1, 20i32)
+                    assert pipe.poll_scheduled()?.is_empty()
+                    assert pipe.is_timer_armed()
+                    assert clock.pending_count() == 1
+
+                    assert clock.advance_ns(19_000_000u64).is_empty()
+                    let due: Vec<u64> = clock.advance_ns(1_000_000u64)
+                    assert due.len() == 1
+                    let flushed: Option<ChangeSet<CacheChange<u32, LpSlotItem>>> = pipe.on_timer_fired(due[0])
+                    assert flushed is .Some(cs) && cs.changes.len() == 2
+                    assert !pipe.is_timer_armed()
+
+                    // Closing while armed cancels pending timer
+                    hub.set(0, 12i32)
+                    let _b_arm: Vec<ChangeSet<CacheChange<u32, LpSlotItem>>> = pipe.poll_scheduled()?
+                    assert clock.pending_count() == 1
+                }
+                let (conn, sel) = pipe.close_scheduled_parts()
+                conn.close()
+                sel.close()
+                inner?
+            }
+            cache.close()
+            cres?
+            assert clock.pending_count() == 0
+
+            // List auto_refresh_buffered_with_scheduler
+            let list: SourceList<LpSlotItem> = SourceList.new([LpSlotItem { id: 1u32, slot: 0 }, LpSlotItem { id: 2u32, slot: 1 }])
+            let lres: Result<(), CollectionError> = try {
+                let lpipe: ListAutoRefreshItemPipe<LpSlotItem, SignalChange<i32>, ListConnection<LpSlotItem>, SignalChangeStream<i32>, LpI32ChangesSel> = list_auto_refresh_buffered_with_scheduler(
+                    list.connect()?,
+                    LpI32ChangesSel { hub: hub.share() },
+                    RefreshBuffer.new(15_000_000u64),
+                )
+                let inner: Result<(), CollectionError> = try {
+                    let _b0: Vec<ChangeSet<ListChange<LpSlotItem>>> = lpipe.poll_scheduled()?
+                    hub.set(0, 100i32)
+                    hub.set(1, 200i32)
+                    hub.set(0, 101i32)
+                    assert lpipe.poll_scheduled()?.is_empty()
+                    let due: Vec<u64> = clock.advance_ns(15_000_000u64)
+                    assert due.len() == 1
+                    let flushed: Option<ChangeSet<ListChange<LpSlotItem>>> = lpipe.on_timer_fired(due[0])
+                    assert flushed is .Some(cs) && cs.changes.len() == 2
+                }
+                let (conn, sel) = lpipe.close_scheduled_parts()
+                conn.close()
+                sel.close()
+                inner?
+            }
+            list.close()
+            lres?
+        }
+    }
+    hub.close()
+    clock.close()
+    res?
+}
+
+// ============================================================================
+// Tests: transform_on_observable & group_on_observable (Cache)
+// ============================================================================
+
+test "transform_on_observable projects child streams updates suppresses duplicates and removes" {
+    let hub: LpI32SignalHub = LpI32SignalHub.new([10i32, 20i32, 30i32])
+    let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let pipe: CacheTransformOnObservablePipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_transform_on_observable(
+            cache.connect()?,
+            LpI32ValuesSel { hub: hub.share() },
+        )
+        let inner: Result<(), CollectionError> = try {
+            let mirror: Map<u32, i32> = Map.new<u32, i32>()
+            let order: KeyOrder<u32> = KeyOrder.new<u32>()
+            let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+            let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+            for b in move ChangePipe.poll_changes(mut pipe)? {
+                apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+            }
+            assert mirror.get_cloned(1u32) == .Some(10i32)
+            assert mirror.get_cloned(2u32) == .Some(20i32)
+
+            // Child update changes projected value
+            hub.set(0, 15i32)
+            let upd_b: Vec<ChangeSet<CacheChange<u32, i32>>> = ChangePipe.poll_changes(mut pipe)?
+            assert upd_b.len() == 1
+            assert upd_b[0].changes[0] is .Update { key: 1u32, current: 15i32, previous: 10i32, .. }
+            for b in move upd_b {
+                apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+            }
+            assert mirror.get_cloned(1u32) == .Some(15i32)
+
+            // Re-point key 1 to slot 2 (value 30) via source update -> emits Update 15 -> 30
+            let _u1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 2 })?
+            for b in move ChangePipe.poll_changes(mut pipe)? {
+                apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+            }
+            assert mirror.get_cloned(1u32) == .Some(30i32)
+            // Old slot 0 is now closed; mutating it does nothing
+            hub.set(0, 999i32)
+            assert ChangePipe.poll_changes(mut pipe)?.is_empty()
+
+            // Remove key 2
+            let _rm: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.remove_key(2u32)?
+            for b in move ChangePipe.poll_changes(mut pipe)? {
+                apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+            }
+            assert !mirror.contains(2u32)
+            assert mirror.len() == 1
+        }
+        let (conn, sel) = pipe.into_parts()
+        conn.close()
+        sel.close()
+        inner?
+    }
+    cache.close()
+    hub.close()
+    cres?
+}
+
+test "group_on_observable dynamically regroups items and removes empty groups" {
+    let hub: LpStrSignalHub = LpStrSignalHub.new(["a", "a"])
+    let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let pipe: CacheGroupOnObservablePipe<u32, LpSlotItem, str, CacheConnection<u32, LpSlotItem>, SignalValueStream<str>, LpStrSignalHub> = cache_group_on_observable(
+            cache.connect()?,
+            hub.share(),
+        )
+        let inner: Result<(), CollectionError> = try {
+            let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+            let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+            let b0: Vec<ChangeSet<CacheChange<str, LiveCacheGroup<u32, LpSlotItem, str>>>> = ChangePipe.poll_changes(mut pipe)?
+            assert !b0.is_empty()
+            assert pipe.group_count() == 1
+            assert pipe.group_view("a") is .Some(ga) && ga.count() == 2
+
+            // Move item 1 from group "a" to group "b"
+            hub.set(0, "b")
+            let b1: Vec<ChangeSet<CacheChange<str, LiveCacheGroup<u32, LpSlotItem, str>>>> = ChangePipe.poll_changes(mut pipe)?
+            assert b1.len() == 1
+            assert b1[0].changes[0] is .Add { key: "b", .. }
+            assert pipe.group_count() == 2
+            assert pipe.group_view("a") is .Some(ga2) && ga2.count() == 1
+            assert pipe.group_view("b") is .Some(gb) && gb.count() == 1
+
+            // Move item 2 from group "a" to group "b" -> group "a" becomes empty and is removed!
+            hub.set(1, "b")
+            let b2: Vec<ChangeSet<CacheChange<str, LiveCacheGroup<u32, LpSlotItem, str>>>> = ChangePipe.poll_changes(mut pipe)?
+            assert b2.len() == 1
+            assert b2[0].changes[0] is .Remove { key: "a", .. }
+            assert pipe.group_count() == 1
+            assert pipe.group_view("a") is .None
+            assert pipe.group_view("b") is .Some(gb2) && gb2.count() == 2
+
+            let member_batches: Vec<GroupMemberBatch<str, CacheChange<u32, LpSlotItem>>> = pipe.drain_member_batches()
+            assert !member_batches.is_empty()
+        }
+        let (conn, sel) = pipe.into_parts()
+        conn.close()
+        sel.close()
+        inner?
+    }
+    cache.close()
+    hub.close()
+    cres?
+}
+
+// ============================================================================
+// Tests: merge_many* & when_*_value_changed* (Cache & List)
+// ============================================================================
+
+test "merge_many and when_value_changed variants for cache and list respect initial flag" {
+    let hub: LpI32SignalHub = LpI32SignalHub.new([10i32, 20i32])
+    let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+        let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+
+        let p_mm: CacheMergeManyValuesPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_merge_many(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+        let cr1: Result<(), CollectionError> = try {
+            let p_mmi: CacheMergeManyItemsPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_merge_many_items(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+            let cr2: Result<(), CollectionError> = try {
+                let p_mmk: CacheMergeManyKeyedItemsPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_merge_many_keyed_items(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                let cr3: Result<(), CollectionError> = try {
+                    let p_wvc: CacheMergeManyValuesPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_when_value_changed(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                    let cr4: Result<(), CollectionError> = try {
+                        let p_wvci: CacheMergeManyValuesPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_when_value_changed_with_initial(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                        let cr5: Result<(), CollectionError> = try {
+                            let p_wivc: CacheMergeManyItemsPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_when_item_value_changed(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                            let cr6: Result<(), CollectionError> = try {
+                                let p_wivci: CacheMergeManyItemsPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_when_item_value_changed_with_initial(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                                let cr7: Result<(), CollectionError> = try {
+                                    let p_wkvc: CacheMergeManyKeyedItemsPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_when_keyed_value_changed(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                                    let cr8: Result<(), CollectionError> = try {
+                                        let p_wkvci: CacheMergeManyKeyedItemsPipe<u32, LpSlotItem, i32, CacheConnection<u32, LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = cache_when_keyed_value_changed_with_initial(cache.connect()?, LpI32ValuesSel { hub: hub.share() })
+                                        let inner: Result<(), ReactiveError> = try {
+                                            lp_assert_eq_i32(ValuePipe.poll_values(mut p_mm)?.view_of(), [10i32, 20i32])
+                                            let mmi0: Vec<ItemValue<LpSlotItem, i32>> = ValuePipe.poll_values(mut p_mmi)?
+                                            assert mmi0.len() == 2 && mmi0[0].item.id == 1u32 && mmi0[0].value == 10i32
+                                            let mmk0: Vec<KeyedItemValue<u32, LpSlotItem, i32>> = ValuePipe.poll_values(mut p_mmk)?
+                                            assert mmk0.len() == 2 && mmk0[1].key == 2u32 && mmk0[1].value == 20i32
+
+                                            assert ValuePipe.poll_values(mut p_wvc)?.is_empty()
+                                            lp_assert_eq_i32(ValuePipe.poll_values(mut p_wvci)?.view_of(), [10i32, 20i32])
+                                            assert ValuePipe.poll_values(mut p_wivc)?.is_empty()
+                                            assert ValuePipe.poll_values(mut p_wivci)?.len() == 2
+                                            assert ValuePipe.poll_values(mut p_wkvc)?.is_empty()
+                                            assert ValuePipe.poll_values(mut p_wkvci)?.len() == 2
+
+                                            hub.set(0, 15i32)
+                                            lp_assert_eq_i32(ValuePipe.poll_values(mut p_mm)?.view_of(), [15i32])
+                                            lp_assert_eq_i32(ValuePipe.poll_values(mut p_wvc)?.view_of(), [15i32])
+                                            lp_assert_eq_i32(ValuePipe.poll_values(mut p_wvci)?.view_of(), [15i32])
+                                            let wivc1: Vec<ItemValue<LpSlotItem, i32>> = ValuePipe.poll_values(mut p_wivc)?
+                                            assert wivc1.len() == 1 && wivc1[0].item.id == 1u32 && wivc1[0].value == 15i32
+                                            let wkvc1: Vec<KeyedItemValue<u32, LpSlotItem, i32>> = ValuePipe.poll_values(mut p_wkvc)?
+                                            assert wkvc1.len() == 1 && wkvc1[0].key == 1u32 && wkvc1[0].value == 15i32
+                                        }
+                                        let (c9, s9) = p_wkvci.into_parts()
+                                        c9.close()
+                                        s9.close()
+                                        assert inner.is_ok()
+                                    }
+                                    let (c8, s8) = p_wkvc.into_parts()
+                                    c8.close()
+                                    s8.close()
+                                    cr8?
+                                }
+                                let (c7, s7) = p_wivci.into_parts()
+                                c7.close()
+                                s7.close()
+                                cr7?
+                            }
+                            let (c6, s6) = p_wivc.into_parts()
+                            c6.close()
+                            s6.close()
+                            cr6?
+                        }
+                        let (c5, s5) = p_wvci.into_parts()
+                        c5.close()
+                        s5.close()
+                        cr5?
+                    }
+                    let (c4, s4) = p_wvc.into_parts()
+                    c4.close()
+                    s4.close()
+                    cr4?
+                }
+                let (c3, s3) = p_mmk.into_parts()
+                c3.close()
+                s3.close()
+                cr3?
+            }
+            let (c2, s2) = p_mmi.into_parts()
+            c2.close()
+            s2.close()
+            cr2?
+        }
+        let (c1, s1) = p_mm.into_parts()
+        c1.close()
+        s1.close()
+        cr1?
+    }
+    cache.close()
+    let lres: Result<(), CollectionError> = if cres is .Ok(_) {
+        let list: SourceList<LpSlotItem> = SourceList.new([LpSlotItem { id: 1u32, slot: 0 }, LpSlotItem { id: 2u32, slot: 1 }])
+        let lr0: Result<(), CollectionError> = try {
+            let lp_mm: ListMergeManyValuesPipe<LpSlotItem, i32, ListConnection<LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = list_merge_many(list.connect()?, LpI32ValuesSel { hub: hub.share() })
+            let lr1: Result<(), CollectionError> = try {
+                let lp_wvc: ListMergeManyValuesPipe<LpSlotItem, i32, ListConnection<LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = list_when_value_changed(list.connect()?, LpI32ValuesSel { hub: hub.share() })
+                let lr2: Result<(), CollectionError> = try {
+                    let lp_wvci: ListMergeManyValuesPipe<LpSlotItem, i32, ListConnection<LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = list_when_value_changed_with_initial(list.connect()?, LpI32ValuesSel { hub: hub.share() })
+                    let lr3: Result<(), CollectionError> = try {
+                        let lp_wivc: ListMergeManyItemsPipe<LpSlotItem, i32, ListConnection<LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = list_when_item_value_changed(list.connect()?, LpI32ValuesSel { hub: hub.share() })
+                        let lr4: Result<(), CollectionError> = try {
+                            let lp_wivci: ListMergeManyItemsPipe<LpSlotItem, i32, ListConnection<LpSlotItem>, SignalValueStream<i32>, LpI32ValuesSel> = list_when_item_value_changed_with_initial(list.connect()?, LpI32ValuesSel { hub: hub.share() })
+                            let inner: Result<(), ReactiveError> = try {
+                                lp_assert_eq_i32(ValuePipe.poll_values(mut lp_mm)?.view_of(), [15i32, 20i32])
+                                assert ValuePipe.poll_values(mut lp_wvc)?.is_empty()
+                                lp_assert_eq_i32(ValuePipe.poll_values(mut lp_wvci)?.view_of(), [15i32, 20i32])
+                                assert ValuePipe.poll_values(mut lp_wivc)?.is_empty()
+                                assert ValuePipe.poll_values(mut lp_wivci)?.len() == 2
+
+                                hub.set(1, 25i32)
+                                lp_assert_eq_i32(ValuePipe.poll_values(mut lp_wvc)?.view_of(), [25i32])
+                                let ivs: Vec<ItemValue<LpSlotItem, i32>> = ValuePipe.poll_values(mut lp_wivc)?
+                                assert ivs.len() == 1 && ivs[0].item.id == 2u32 && ivs[0].value == 25i32
+                            }
+                            let (u5, ls5) = lp_wivci.into_parts()
+                            u5.close()
+                            ls5.close()
+                            assert inner.is_ok()
+                        }
+                        let (u4, ls4) = lp_wivc.into_parts()
+                        u4.close()
+                        ls4.close()
+                        lr4?
+                    }
+                    let (u3, ls3) = lp_wvci.into_parts()
+                    u3.close()
+                    ls3.close()
+                    lr3?
+                }
+                let (u2, ls2) = lp_wvc.into_parts()
+                u2.close()
+                ls2.close()
+                lr2?
+            }
+            let (u1, ls1) = lp_mm.into_parts()
+            u1.close()
+            ls1.close()
+            lr1?
+        }
+        list.close()
+        lr0
+    } else {
+        cres
+    }
+    hub.close()
+    lres?
+}
+
+// ============================================================================
+// Tests: merge_many_list_change_sets (Cache & List)
+// ============================================================================
+
+test "merge_many_list_change_sets merges child lists reconciles identical updates and cleans up" {
+    let hub: LpChildListHub = LpChildListHub.new(3)
+    let res: Result<(), CollectionError> = try {
+        hub.push_item(0, 10u32)?
+        hub.push_item(0, 20u32)?
+        hub.push_item(1, 30u32)?
+        hub.push_item(2, 10u32)?
+        hub.push_item(2, 20u32)?
+
+        // Cache parent -> merged child lists
+        let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+        let cres: Result<(), CollectionError> = try {
+            let pipe: CacheMergeManyListChangeSetsPipe<u32, LpSlotItem, u32, CacheConnection<u32, LpSlotItem>, LpOptListPipe, LpChildListHub> = cache_merge_many_list_change_sets(
+                cache.connect()?,
+                hub.share(),
+            )
+            let inner: Result<(), CollectionError> = try {
+                let mirror: Vec<u32> = []
+                let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+                let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+                for b in move ChangePipe.poll_changes(mut pipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                lp_assert_eq_u32(mirror.view_of(), [10u32, 20u32, 30u32])
+
+                // Updating parent 1 to slot 2 (identical items [10, 20]) produces ZERO churn via reconcile_merged_children!
+                let _u1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 2 })?
+                assert ChangePipe.poll_changes(mut pipe)?.is_empty()
+
+                // Mutate child list 1 -> propagates into merged list
+                hub.push_item(1, 40u32)?
+                for b in move ChangePipe.poll_changes(mut pipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                lp_assert_eq_u32(mirror.view_of(), [10u32, 20u32, 30u32, 40u32])
+
+                // Remove parent 1 -> removes [10, 20]
+                let _rm: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.remove_key(1u32)?
+                for b in move ChangePipe.poll_changes(mut pipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                lp_assert_eq_u32(mirror.view_of(), [30u32, 40u32])
+
+                // Clear parent -> empties merged list
+                let _cl: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.clear()?
+                for b in move ChangePipe.poll_changes(mut pipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                assert mirror.is_empty()
+            }
+            let (conn, sel) = pipe.into_parts()
+            conn.close()
+            sel.close()
+            inner?
+        }
+        cache.close()
+        cres?
+
+        // List parent -> merged child lists
+        let plist: SourceList<LpSlotItem> = SourceList.new([LpSlotItem { id: 1u32, slot: 0 }, LpSlotItem { id: 2u32, slot: 1 }])
+        let lres: Result<(), CollectionError> = try {
+            let lpipe: ListMergeManyListChangeSetsPipe<LpSlotItem, u32, ListConnection<LpSlotItem>, LpOptListPipe, LpChildListHub> = list_merge_many_list_change_sets(
+                plist.connect()?,
+                hub.share(),
+            )
+            let inner: Result<(), CollectionError> = try {
+                let mirror: Vec<u32> = []
+                for b in move ChangePipe.poll_changes(mut lpipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                lp_assert_eq_u32(mirror.view_of(), [10u32, 20u32, 30u32, 40u32])
+
+                // Replace parent 0 with slot 2 (identical [10, 20]) -> zero churn!
+                let _rp: ChangeSet<ListChange<LpSlotItem>> = plist.replace(0, LpSlotItem { id: 1u32, slot: 2 })?
+                assert ChangePipe.poll_changes(mut lpipe)?.is_empty()
+
+                // Child mutation on slot 2 -> propagates!
+                hub.replace_item(2, 1, 25u32)?
+                for b in move ChangePipe.poll_changes(mut lpipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                lp_assert_eq_u32(mirror.view_of(), [10u32, 25u32, 30u32, 40u32])
+
+                // Remove parent 1 -> removes [30, 40]
+                let _rm: ChangeSet<ListChange<LpSlotItem>> = plist.remove(1)?
+                for b in move ChangePipe.poll_changes(mut lpipe)? {
+                    apply_list_changes(mut mirror, b.changes.view_of())
+                }
+                lp_assert_eq_u32(mirror.view_of(), [10u32, 25u32])
+            }
+            let (conn, sel) = lpipe.into_parts()
+            conn.close()
+            sel.close()
+            inner?
+        }
+        plist.close()
+        lres?
+    }
+    hub.close()
+    res?
+}
+
+// ============================================================================
+// Tests: merge_many_cache_change_sets & *_by (Cache & List)
+// ============================================================================
+
+test "merge_many_cache_change_sets resolves duplicate keys first-parent-wins and by comparer" {
+    let hub: LpChildCacheHub = LpChildCacheHub.new(2)
+    let res: Result<(), CollectionError> = try {
+        hub.put(0, 10u32, 100i32)?
+        hub.put(1, 10u32, 50i32)?
+        hub.put(1, 20u32, 70i32)?
+
+        // Cache parent: default (first-parent-wins) vs _by (smallest wins)
+        let cache: SourceCache<u32, LpSlotItem> = SourceCache.new()
+        let cres: Result<(), CollectionError> = try {
+            let p_def: CacheMergeManyCacheChangeSetsPipe<u32, LpSlotItem, u32, i32, CacheConnection<u32, LpSlotItem>, LpOptCachePipe, LpChildCacheHub> = cache_merge_many_cache_change_sets(
+                cache.connect()?,
+                hub.share(),
+            )
+            let cr1: Result<(), CollectionError> = try {
+                let p_by: CacheMergeManyCacheChangeSetsByPipe<u32, LpSlotItem, u32, i32, CacheConnection<u32, LpSlotItem>, LpOptCachePipe, LpChildCacheHub, LpMinI32Cmp> = cache_merge_many_cache_change_sets_by(
+                    cache.connect()?,
+                    hub.share(),
+                    LpMinI32Cmp {},
+                )
+                let inner: Result<(), CollectionError> = try {
+                    let m_def: Map<u32, i32> = Map.new<u32, i32>()
+                    let o_def: KeyOrder<u32> = KeyOrder.new<u32>()
+                    let m_by: Map<u32, i32> = Map.new<u32, i32>()
+                    let o_by: KeyOrder<u32> = KeyOrder.new<u32>()
+
+                    let _a1: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(1u32, LpSlotItem { id: 1u32, slot: 0 })?
+                    let _a2: ChangeSet<CacheChange<u32, LpSlotItem>> = cache.add_or_update_key(2u32, LpSlotItem { id: 2u32, slot: 1 })?
+                    for b in move ChangePipe.poll_changes(mut p_def)? {
+                        apply_cache_changes(mut m_def, mut o_def, b.changes.view_of())
+                    }
+                    for b in move ChangePipe.poll_changes(mut p_by)? {
+                        apply_cache_changes(mut m_by, mut o_by, b.changes.view_of())
+                    }
+                    assert m_def.get_cloned(10u32) == .Some(100i32)
+                    assert m_def.get_cloned(20u32) == .Some(70i32)
+                    assert m_by.get_cloned(10u32) == .Some(50i32)
+                    assert m_by.get_cloned(20u32) == .Some(70i32)
+
+                    hub.remove(0, 10u32)?
+                    for b in move ChangePipe.poll_changes(mut p_def)? {
+                        apply_cache_changes(mut m_def, mut o_def, b.changes.view_of())
+                    }
+                    assert m_def.get_cloned(10u32) == .Some(50i32)
+                    assert ChangePipe.poll_changes(mut p_by)?.is_empty()
+
+                    hub.put(0, 10u32, 25i32)?
+                    for b in move ChangePipe.poll_changes(mut p_def)? {
+                        apply_cache_changes(mut m_def, mut o_def, b.changes.view_of())
+                    }
+                    for b in move ChangePipe.poll_changes(mut p_by)? {
+                        apply_cache_changes(mut m_by, mut o_by, b.changes.view_of())
+                    }
+                    assert m_def.get_cloned(10u32) == .Some(25i32)
+                    assert m_by.get_cloned(10u32) == .Some(25i32)
+                }
+                let (c2, s2) = p_by.into_parts()
+                c2.close()
+                s2.close()
+                inner?
+            }
+            let (c1, s1) = p_def.into_parts()
+            c1.close()
+            s1.close()
+            cr1?
+        }
+        cache.close()
+        cres?
+
+        // List parent: default & _by
+        hub.put(0, 10u32, 200i32)?
+        let plist: SourceList<LpSlotItem> = SourceList.new([LpSlotItem { id: 1u32, slot: 0 }, LpSlotItem { id: 2u32, slot: 1 }])
+        let lres: Result<(), CollectionError> = try {
+            let l_def: ListMergeManyCacheChangeSetsPipe<LpSlotItem, u32, i32, ListConnection<LpSlotItem>, LpOptCachePipe, LpChildCacheHub> = list_merge_many_cache_change_sets(
+                plist.connect()?,
+                hub.share(),
+            )
+            let lr1: Result<(), CollectionError> = try {
+                let l_by: ListMergeManyCacheChangeSetsByPipe<LpSlotItem, u32, i32, ListConnection<LpSlotItem>, LpOptCachePipe, LpChildCacheHub, LpMinI32Cmp> = list_merge_many_cache_change_sets_by(
+                    plist.connect()?,
+                    hub.share(),
+                    LpMinI32Cmp {},
+                )
+                let inner: Result<(), CollectionError> = try {
+                    let m_def: Map<u32, i32> = Map.new<u32, i32>()
+                    let o_def: KeyOrder<u32> = KeyOrder.new<u32>()
+                    let m_by: Map<u32, i32> = Map.new<u32, i32>()
+                    let o_by: KeyOrder<u32> = KeyOrder.new<u32>()
+
+                    for b in move ChangePipe.poll_changes(mut l_def)? {
+                        apply_cache_changes(mut m_def, mut o_def, b.changes.view_of())
+                    }
+                    for b in move ChangePipe.poll_changes(mut l_by)? {
+                        apply_cache_changes(mut m_by, mut o_by, b.changes.view_of())
+                    }
+                    assert m_def.get_cloned(10u32) == .Some(200i32)
+                    assert m_by.get_cloned(10u32) == .Some(50i32)
+
+                    let _mv: ChangeSet<ListChange<LpSlotItem>> = plist.move_item(1, 0)?
+                    for b in move ChangePipe.poll_changes(mut l_def)? {
+                        apply_cache_changes(mut m_def, mut o_def, b.changes.view_of())
+                    }
+                    assert m_def.get_cloned(10u32) == .Some(50i32)
+                }
+                let (u2, s2) = l_by.into_parts()
+                u2.close()
+                s2.close()
+                inner?
+            }
+            let (u1, s1) = l_def.into_parts()
+            u1.close()
+            s1.close()
+            lr1?
+        }
+        plist.close()
+        lres?
+    }
+    hub.close()
+    res?
+}
+
+// ============================================================================
+// Tests: subscribe_many (Cache & List)
+// ============================================================================
+
+test "subscribe_many disposes per-item subscriptions on update replace remove clear and close" {
+    // Cache subscribe_many
+    let clog: Shared<Mutex<Vec<u64>>> = Shared.new_mutex<Vec<u64>>([])
+    let cres: Result<(), CollectionError> = try {
+        let cache: SourceCache<u32, u32> = SourceCache.new()
+        let inner: Result<(), CollectionError> = try {
+            let pipe: CacheSubscribeManyPipe<u32, u32, CacheConnection<u32, u32>, LpSubTagFactory> = cache_subscribe_many(
+                cache.connect()?,
+                LpSubTagFactory { log: clog.share() },
+            )
+            let p_res: Result<(), CollectionError> = try {
+                let _a1: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(1u32, 10u32)?
+                let _a2: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(2u32, 20u32)?
+                assert ChangePipe.poll_changes(mut pipe)?.len() == 2
+                assert pipe.active_count() == 2
+                let d0: u64 = Shared.with_mutex(clog) { mut v => v.len() }
+                assert d0 == 0
+
+                // Update key 1 -> disposes old sub (1010), creates new sub (1011)
+                let _u1: ChangeSet<CacheChange<u32, u32>> = cache.add_or_update_key(1u32, 11u32)?
+                let _b1: Vec<ChangeSet<CacheChange<u32, u32>>> = ChangePipe.poll_changes(mut pipe)?
+                assert pipe.active_count() == 2
+
+                // Remove key 2 -> disposes sub (2020)
+                let _rm: ChangeSet<CacheChange<u32, u32>> = cache.remove_key(2u32)?
+                let _b2: Vec<ChangeSet<CacheChange<u32, u32>>> = ChangePipe.poll_changes(mut pipe)?
+                assert pipe.active_count() == 1
+            }
+            let (conn, fac) = pipe.close_parts()
+            conn.close()
+            fac.close()
+            p_res?
+        }
+        cache.close()
+        inner?
+    }
+    let cache_disposed: Vec<u64> = Shared.with_mutex(clog) { mut v => std.mem.take(mut v) }
+    Shared.release_mutex(move clog)
+    cres?
+    // Disposed in exact order: old key 1 (1010), removed key 2 (2020), remaining key 1 on close (1011)
+    lp_assert_eq_u64(cache_disposed.view_of(), [1010u64, 2020u64, 1011u64])
+
+    // List subscribe_many
+    let llog: Shared<Mutex<Vec<u64>>> = Shared.new_mutex<Vec<u64>>([])
+    let lres: Result<(), CollectionError> = try {
+        let list: SourceList<u32> = SourceList.new([1u32, 2u32, 3u32])
+        let inner: Result<(), CollectionError> = try {
+            let pipe: ListSubscribeManyPipe<u32, ListConnection<u32>, LpSubTagFactory> = list_subscribe_many(
+                list.connect()?,
+                LpSubTagFactory { log: llog.share() },
+            )
+            let p_res: Result<(), CollectionError> = try {
+                assert ChangePipe.poll_changes(mut pipe)?.len() == 1
+                assert pipe.active_count() == 3
+
+                let _rp: ChangeSet<ListChange<u32>> = list.replace(0, 10u32)?
+                let _rm: ChangeSet<ListChange<u32>> = list.remove(1)?
+                let _b1: Vec<ChangeSet<ListChange<u32>>> = ChangePipe.poll_changes(mut pipe)?
+                assert pipe.active_count() == 2
+            }
+            let (conn, fac) = pipe.close_parts()
+            conn.close()
+            fac.close()
+            p_res?
+        }
+        list.close()
+        inner?
+    }
+    let list_disposed: Vec<u64> = Shared.with_mutex(llog) { mut v => std.mem.take(mut v) }
+    Shared.release_mutex(move llog)
+    lres?
+    // Replaced 1, removed 2, then remaining 3 and 10 disposed on close
+    assert list_disposed.len() == 4
+    assert list_disposed[0] == 1u64
+    assert list_disposed[1] == 2u64
+    assert list_disposed.contains(3u64)
+    assert list_disposed.contains(10u64)
+}
+
+@derive(Copy, Eq)
+priv struct LpNoopDispEval {
+    id: u32
+}
+
+impl DisposeItem for LpNoopDispEval {
+    fn dispose(_item: LpNoopDispEval) {}
+}
+
+impl EvaluateItem for LpNoopDispEval {
+    fn evaluate(_item: LpNoopDispEval) {}
+}
+
+test "bug18 dispose eval and async dispose pipes implement ChangePipe into_upstream and ClosePipe" {
+    let list: SourceList<LpNoopDispEval> = SourceList.new([LpNoopDispEval { id: 1u32 }])
+    let lres: Result<(), CollectionError> = try {
+        let ld: ListDisposePipe<LpNoopDispEval, ListConnection<LpNoopDispEval>> = ListDisposePipe.new(list.connect()?)
+        let r1: Result<(), CollectionError> = try {
+            assert ChangePipe.has_pending(ld)
+            assert ChangePipe.poll_changes(mut ld)?.len() == 1
+        }
+        ClosePipe.close_pipe(move ld)
+        r1?
+
+        let le: ListEvalPipe<ListConnection<LpNoopDispEval>> = ListEvalPipe.new(list.connect()?)
+        let r2: Result<(), CollectionError> = try {
+            let _rf: ChangeSet<ListChange<LpNoopDispEval>> = list.refresh(0)?
+            assert ChangePipe.poll_changes(mut le)?.len() == 2
+        }
+        let up_le: ListConnection<LpNoopDispEval> = le.into_upstream()
+        up_le.close()
+        r2?
+    }
+    list.close()
+    lres?
+
+    let cache: SourceCache<u32, LpNoopDispEval> = SourceCache.new()
+    let cres: Result<(), CollectionError> = try {
+        let _a: ChangeSet<CacheChange<u32, LpNoopDispEval>> = cache.add_or_update_key(1u32, LpNoopDispEval { id: 1u32 })?
+        let cd: CacheDisposePipe<u32, LpNoopDispEval, CacheConnection<u32, LpNoopDispEval>> = CacheDisposePipe.new(cache.connect()?)
+        let r1: Result<(), CollectionError> = try {
+            assert ChangePipe.poll_changes(mut cd)?.len() == 1
+        }
+        ClosePipe.close_pipe(move cd)
+        r1?
+
+        let ce: CacheEvalPipe<CacheConnection<u32, LpNoopDispEval>> = CacheEvalPipe.new(cache.connect()?)
+        let r2: Result<(), CollectionError> = try {
+            let _rf: ChangeSet<CacheChange<u32, LpNoopDispEval>> = cache.refresh_key(1u32)?
+            assert ChangePipe.poll_changes(mut ce)?.len() == 2
+        }
+        ClosePipe.close_pipe(move ce)
+        r2?
+    }
+    cache.close()
+    cres?
+
+    let ch: std.sync.Channel<u32> = std.sync.Channel.new<u32>(0)
+    let ares: Result<(), CollectionError> = try {
+        provide { std.tasks.PoolTasks } {
+            let ac: SourceCache<u32, LpAsyncItem> = SourceCache.new()
+            let inner: Result<(), CollectionError> = try {
+                let _a1: ChangeSet<CacheChange<u32, LpAsyncItem>> = ac.add_or_update_key(1u32, LpAsyncItem { id: 1u32, ver: 1u32, should_fail: false })?
+                let ap: CacheAsyncDisposeByPipe<u32, LpAsyncItem, CacheConnection<u32, LpAsyncItem>, EqSameItem<LpAsyncItem>, LpCustomAsyncDisposer> = cache_async_dispose_many_with(
+                    ac.connect()?,
+                    LpCustomAsyncDisposer { sink: ch.sink() },
+                    2,
+                )
+                let p_res: Result<(), CollectionError> = try {
+                    let _rm: ChangeSet<CacheChange<u32, LpAsyncItem>> = ac.remove_key(1u32)?
+                    assert ChangePipe.poll_changes(mut ap)?.len() == 2
+                    let r: AsyncDisposeResult = ap.flush_async()
+                    assert r.succeeded == 1 && r.failed == 0
+                    assert ap.is_completed()
+                }
+                ClosePipe.close_pipe(move ap)
+                p_res?
+            }
+            ac.close()
+            inner?
+        }
+    }
+    std.sync.Channel.close(ch)
+    let items: Vec<u32> = std.sync.Channel.into_vec(move ch)
+    ares?
+    lp_assert_eq_u32(items.view_of(), [101u32])
+}

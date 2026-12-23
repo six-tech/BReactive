@@ -509,3 +509,222 @@ pub fn ActivationToken.dispose(move t: ActivationToken) {
     Shared.release(move phase)
     ViewModelActivator.close(move activator)
 }
+
+/// A ViewModel exposing a ViewModelActivator so view code can activate any ViewModel uniformly.
+pub trait ActivatableViewModel {
+    fn activator(s: Self) -> ViewModelActivator
+}
+
+/// Functor trait for activation callbacks registered with ActivatorWithHooks.
+pub trait ActivationHook {
+    fn on_activate(s: Self, bag: DisposeBag) -> () fails { ReactiveError }
+}
+
+impl ActivatableViewModel for ViewModelActivator {
+    fn activator(s: ViewModelActivator) -> ViewModelActivator {
+        s.share()
+    }
+}
+
+/// Runs a single ActivationHook against the current active (or activating) generation's DisposeBag.
+pub fn ViewModelActivator.when_activated<H: ?Discard + ActivationHook>(
+    a: ViewModelActivator,
+    hook: H,
+) -> () fails { ReactiveError } {
+    let active_bag: Option<DisposeBag> = current_active_bag(a)
+    match move active_bag {
+        .Some(bag) => {
+            let child: DisposeBag = DisposeBag.new()
+            let res: Result<(), ReactiveError> = try { hook.on_activate(child)? }
+            match res {
+                .Ok(_) => {
+                    bag.add_child(move child)
+                    DisposeBag.close(move bag)
+                }
+                .Err(err) => {
+                    child.dispose()
+                    DisposeBag.close(move child)
+                    DisposeBag.close(move bag)
+                    fail err
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Functor-based ViewModelActivator holding registered ActivationHooks that run immediately
+/// when already active and again on every future activation cycle.
+pub linear struct ActivatorWithHooks<H> {
+    priv activator: ViewModelActivator
+    priv hooks: Vec<H>
+}
+
+pub fn ActivatorWithHooks.new<H: ?Discard>() -> ActivatorWithHooks<H> {
+    ActivatorWithHooks {
+        activator: ViewModelActivator.new(),
+        hooks: Vec.new_linear<H>(),
+    }
+}
+
+pub fn ActivatorWithHooks.from_activator<H: ?Discard>(move activator: ViewModelActivator) -> ActivatorWithHooks<H> {
+    ActivatorWithHooks {
+        activator: move activator,
+        hooks: Vec.new_linear<H>(),
+    }
+}
+
+pub fn ActivatorWithHooks.activator<H: ?Discard>(a: ActivatorWithHooks<H>) -> ViewModelActivator {
+    a.activator.share()
+}
+
+pub fn ActivatorWithHooks.is_active<H: ?Discard>(a: ActivatorWithHooks<H>) -> bool {
+    a.activator.is_active()
+}
+
+pub fn ActivatorWithHooks.active_count<H: ?Discard>(a: ActivatorWithHooks<H>) -> u64 {
+    a.activator.active_count()
+}
+
+pub fn ActivatorWithHooks.hook_count<H: ?Discard>(a: ActivatorWithHooks<H>) -> u64 {
+    a.hooks.len_linear()
+}
+
+/// Registers hook to run on every activation cycle; if already active, runs immediately against
+/// the current generation's bag (disposing partial work and skipping registration on error).
+pub fn ActivatorWithHooks.when_activated<H: ActivationHook>(
+    mut a: ActivatorWithHooks<H>,
+    move hook: H,
+) -> () fails { ReactiveError } {
+    let active_bag: Option<DisposeBag> = current_active_bag(a.activator)
+    match move active_bag {
+        .Some(bag) => {
+            let child: DisposeBag = DisposeBag.new()
+            let res: Result<(), ReactiveError> = try { hook.on_activate(child)? }
+            match res {
+                .Ok(_) => {
+                    bag.add_child(move child)
+                    DisposeBag.close(move bag)
+                    a.hooks.push_linear(move hook)
+                }
+                .Err(err) => {
+                    child.dispose()
+                    DisposeBag.close(move child)
+                    DisposeBag.close(move bag)
+                    fail err
+                }
+            }
+        }
+        .None => {
+            a.hooks.push_linear(move hook)
+        }
+    }
+}
+
+/// Registers a linear Closeable ActivationHook to run immediately if active and on every future cycle.
+pub fn ActivatorWithHooks.when_activated_linear<H: ?Discard + ActivationHook + Closeable>(
+    mut a: ActivatorWithHooks<H>,
+    move hook: H,
+) -> () fails { ReactiveError } {
+    let active_bag: Option<DisposeBag> = current_active_bag(a.activator)
+    match move active_bag {
+        .Some(bag) => {
+            let child: DisposeBag = DisposeBag.new()
+            let res: Result<(), ReactiveError> = try { hook.on_activate(child)? }
+            match res {
+                .Ok(_) => {
+                    bag.add_child(move child)
+                    DisposeBag.close(move bag)
+                    a.hooks.push_linear(move hook)
+                }
+                .Err(err) => {
+                    child.dispose()
+                    DisposeBag.close(move child)
+                    DisposeBag.close(move bag)
+                    Closeable.close_handle(move hook)
+                    fail err
+                }
+            }
+        }
+        .None => {
+            a.hooks.push_linear(move hook)
+        }
+    }
+}
+
+/// Acquires an ActivationToken; if this starts a new generation, runs every registered hook
+/// against a fresh child DisposeBag attached to the generation's bag. Rolls back completely on error.
+pub fn ActivatorWithHooks.activate<H: ?Discard + ActivationHook>(
+    a: ActivatorWithHooks<H>,
+) -> ActivationToken fails { ReactiveError } {
+    let outcome: BeginOutcome = begin_activation(a.activator)
+    match move outcome {
+        .Started { generation, phase, bag } => {
+            let n: u64 = a.hooks.len_linear()
+            let failed: Option<ReactiveError> = .None
+            for i in 0..n {
+                let child: DisposeBag = DisposeBag.new()
+                let res: Result<(), ReactiveError> = try { a.hooks[i].on_activate(child)? }
+                match res {
+                    .Ok(_) => {
+                        bag.add_child(move child)
+                    }
+                    .Err(err) => {
+                        child.dispose()
+                        DisposeBag.close(move child)
+                        failed = .Some(move err)
+                        break
+                    }
+                }
+            }
+            match failed {
+                .Some(err) => {
+                    phase.with { p => p.value.store(ACTIVATION_PHASE_ENDED, .Release) }
+                    if detach_generation(a.activator, generation) is .Some(gen) {
+                        release_generation(move gen)
+                    }
+                    bag.dispose()
+                    DisposeBag.close(move bag)
+                    Shared.release(move phase)
+                    fail err
+                }
+                .None => {
+                    DisposeBag.close(move bag)
+                    phase.with { p => p.value.store(ACTIVATION_PHASE_ACTIVE, .Release) }
+                    ActivationToken {
+                        activator: a.activator.share(),
+                        generation,
+                        phase: move phase,
+                        active: true,
+                    }
+                }
+            }
+        }
+        .Joined { generation, phase } => {
+            ActivationToken {
+                activator: a.activator.share(),
+                generation,
+                phase: move phase,
+                active: true,
+            }
+        }
+    }
+}
+
+pub fn ActivatorWithHooks.close<H>(move a: ActivatorWithHooks<H>) {
+    let ActivatorWithHooks { activator, hooks } = a
+    Vec.drain_with(move hooks) { move _h => {} }
+    ViewModelActivator.close(move activator)
+}
+
+pub fn ActivatorWithHooks.close_linear<H: ?Discard + Closeable>(move a: ActivatorWithHooks<H>) {
+    let ActivatorWithHooks { activator, hooks } = a
+    Vec.drain_with(move hooks) { move h => Closeable.close_handle(move h) }
+    ViewModelActivator.close(move activator)
+}
+
+impl<H: ?Discard> ActivatableViewModel for ActivatorWithHooks<H> {
+    fn activator(s: ActivatorWithHooks<H>) -> ViewModelActivator {
+        s.activator.share()
+    }
+}

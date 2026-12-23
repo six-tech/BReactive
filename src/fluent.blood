@@ -1,11 +1,15 @@
-// Zero-cost fluent dot-chaining API: ClosePipe, ListStream, CacheStream, and signal/computed chaining.
+// Zero-cost fluent dot-chaining API: ClosePipe, ListStream, CacheStream, ValueStream, and signal/computed chaining.
 namespace breactive
 
-/// Uniform destructor trait for linear ChangePipe stages so composed streams and views
+/// Uniform destructor trait for linear ChangePipe and ValuePipe stages so composed streams and views
 /// close their entire upstream chain in a single call.
 pub trait ClosePipe {
     fn close_pipe(move s: Self)
 }
+
+// ============================================================================
+// ClosePipe implementations: source_list / source_cache / value_stream extras
+// ============================================================================
 
 impl<T: std.Portable> ClosePipe for ListConnection<T> {
     fn close_pipe(move s: ListConnection<T>) {
@@ -22,6 +26,12 @@ impl<T: std.Portable> ClosePipe for ListChangesPipe<T> {
 impl<T: std.Portable> ClosePipe for ListPreviewPipe<T> {
     fn close_pipe(move s: ListPreviewPipe<T>) {
         ListPreviewPipe.close(move s)
+    }
+}
+
+impl ClosePipe for CountChangedPipe {
+    fn close_pipe(move s: CountChangedPipe) {
+        CountChangedPipe.close(move s)
     }
 }
 
@@ -43,6 +53,41 @@ impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe f
     }
 }
 
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe
+    for CacheWatchConnection<K, T>
+{
+    fn close_pipe(move s: CacheWatchConnection<K, T>) {
+        CacheWatchConnection.close(move s)
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe
+    for CacheWatchValuePipe<K, T>
+{
+    fn close_pipe(move s: CacheWatchValuePipe<K, T>) {
+        CacheWatchValuePipe.close(move s)
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe
+    for CacheWatchOptionalPipe<K, T>
+{
+    fn close_pipe(move s: CacheWatchOptionalPipe<K, T>) {
+        CacheWatchOptionalPipe.close(move s)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, U: std.Portable> ClosePipe for SwitchMapPipe<P, K, U> {
+    fn close_pipe(move s: SwitchMapPipe<P, K, U>) {
+        let upstream: P = SwitchMapPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+// ============================================================================
+// ClosePipe implementations: ops_filter
+// ============================================================================
+
 impl<P: ?Discard + ClosePipe, T, F> ClosePipe for ListFilterPipe<P, T, F> {
     fn close_pipe(move s: ListFilterPipe<P, T, F>) {
         let ListFilterPipe { upstream, state: _st, predicate: _p } = s
@@ -56,6 +101,123 @@ impl<P: ?Discard + ClosePipe, K, T, F> ClosePipe for CacheFilterPipe<P, K, T, F>
         ClosePipe.close_pipe(move upstream)
     }
 }
+
+impl<P: ?Discard + ClosePipe, SP: ?Discard + ClosePipe, S, T, F> ClosePipe for ListFilterWithStatePipe<P, SP, S, T, F> {
+    fn close_pipe(move s: ListFilterWithStatePipe<P, SP, S, T, F>) {
+        let (upstream, state_stream) = ListFilterWithStatePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move state_stream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, SP: ?Discard + ClosePipe, K, S, T, F> ClosePipe
+    for CacheFilterWithStatePipe<P, SP, K, S, T, F>
+{
+    fn close_pipe(move s: CacheFilterWithStatePipe<P, SP, K, S, T, F>) {
+        let (upstream, state_stream) = CacheFilterWithStatePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move state_stream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, SP: ?Discard + ClosePipe, K, T, F> ClosePipe for CacheFilterDynamicPipe<P, SP, K, T, F> {
+    fn close_pipe(move s: CacheFilterDynamicPipe<P, SP, K, T, F>) {
+        let (upstream, predicates) = CacheFilterDynamicPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move predicates)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, SP: ?Discard + ClosePipe, T, F> ClosePipe for ListFilterDynamicPipe<P, SP, T, F> {
+    fn close_pipe(move s: ListFilterDynamicPipe<P, SP, T, F>) {
+        let (upstream, predicates) = ListFilterDynamicPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move predicates)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for ListFilterMapPipe<P, T, U, M> {
+    fn close_pipe(move s: ListFilterMapPipe<P, T, U, M>) {
+        let upstream: P = ListFilterMapPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, U, M> ClosePipe for CacheFilterMapPipe<P, K, T, U, M> {
+    fn close_pipe(move s: CacheFilterMapPipe<P, K, T, U, M>) {
+        let upstream: P = CacheFilterMapPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListWhereReasonsPipe<P, T> {
+    fn close_pipe(move s: ListWhereReasonsPipe<P, T>) {
+        let upstream: P = ListWhereReasonsPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheWhereReasonsPipe<P, K, T> {
+    fn close_pipe(move s: CacheWhereReasonsPipe<P, K, T>) {
+        let upstream: P = CacheWhereReasonsPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheIgnoreSameValueUpdatePipe<P, K, T> {
+    fn close_pipe(move s: CacheIgnoreSameValueUpdatePipe<P, K, T>) {
+        let upstream: P = CacheIgnoreSameValueUpdatePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, F> ClosePipe for CacheIgnoreUpdatesWhenPipe<P, K, T, F> {
+    fn close_pipe(move s: CacheIgnoreUpdatesWhenPipe<P, K, T, F>) {
+        let upstream: P = CacheIgnoreUpdatesWhenPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, F> ClosePipe for CacheIncludeUpdatesWhenPipe<P, K, T, F> {
+    fn close_pipe(move s: CacheIncludeUpdatesWhenPipe<P, K, T, F>) {
+        let upstream: P = CacheIncludeUpdatesWhenPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, F> ClosePipe for CacheFilterImmutablePipe<P, K, T, F> {
+    fn close_pipe(move s: CacheFilterImmutablePipe<P, K, T, F>) {
+        let upstream: P = CacheFilterImmutablePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, F> ClosePipe for ListFilterImmutablePipe<P, T, F> {
+    fn close_pipe(move s: ListFilterImmutablePipe<P, T, F>) {
+        let upstream: P = ListFilterImmutablePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe, K, T> ClosePipe for CacheFilterOnObservablePipe<P, TP, K, T> {
+    fn close_pipe(move s: CacheFilterOnObservablePipe<P, TP, K, T>) {
+        let (upstream, toggles) = CacheFilterOnObservablePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move toggles)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe, T> ClosePipe for ListFilterOnObservablePipe<P, TP, T> {
+    fn close_pipe(move s: ListFilterOnObservablePipe<P, TP, T>) {
+        let (upstream, toggles) = ListFilterOnObservablePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move toggles)
+    }
+}
+
+// ============================================================================
+// ClosePipe implementations: ops_transform
+// ============================================================================
 
 impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for ListTransformPipe<P, T, U, M> {
     fn close_pipe(move s: ListTransformPipe<P, T, U, M>) {
@@ -71,9 +233,200 @@ impl<P: ?Discard + ClosePipe, K, T, U, M> ClosePipe for CacheTransformPipe<P, K,
     }
 }
 
+impl<P: ?Discard + ClosePipe, K, T, U, E, M> ClosePipe for CacheTransformSafePipe<P, K, T, U, E, M> {
+    fn close_pipe(move s: CacheTransformSafePipe<P, K, T, U, E, M>) {
+        let upstream: P = CacheTransformSafePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for ListTransformManyPipe<P, T, U, M> {
+    fn close_pipe(move s: ListTransformManyPipe<P, T, U, M>) {
+        let upstream: P = ListTransformManyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe, K, T, Trig> ClosePipe for CacheAutoRefreshPipe<P, TP, K, T, Trig> {
+    fn close_pipe(move s: CacheAutoRefreshPipe<P, TP, K, T, Trig>) {
+        let (upstream, trigger) = CacheAutoRefreshPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move trigger)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe, T, Trig> ClosePipe for ListAutoRefreshPipe<P, TP, T, Trig> {
+    fn close_pipe(move s: ListAutoRefreshPipe<P, TP, T, Trig>) {
+        let (upstream, trigger) = ListAutoRefreshPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move trigger)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, DK, T, S> ClosePipe for ChangeKeyPipe<P, K, DK, T, S> {
+    fn close_pipe(move s: ChangeKeyPipe<P, K, DK, T, S>) {
+        let upstream: P = ChangeKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheRemoveKeyPipe<P, K, T> {
+    fn close_pipe(move s: CacheRemoveKeyPipe<P, K, T>) {
+        let upstream: P = CacheRemoveKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS> ClosePipe for ListAddKeyPipe<P, K, T, KS> {
+    fn close_pipe(move s: ListAddKeyPipe<P, K, T, KS>) {
+        let upstream: P = ListAddKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListReversePipe<P, T> {
+    fn close_pipe(move s: ListReversePipe<P, T>) {
+        let upstream: P = ListReversePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListBindToVec<P, T> {
+    fn close_pipe(move s: ListBindToVec<P, T>) {
+        let upstream: P = ListBindToVec.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheBindToVec<P, K, T> {
+    fn close_pipe(move s: CacheBindToVec<P, K, T>) {
+        let upstream: P = CacheBindToVec.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheStartWithItemPipe<P, K, T> {
+    fn close_pipe(move s: CacheStartWithItemPipe<P, K, T>) {
+        let upstream: P = CacheStartWithItemPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheStreamWatchPipe<P, K, T> {
+    fn close_pipe(move s: CacheStreamWatchPipe<P, K, T>) {
+        let upstream: P = CacheStreamWatchPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheStreamWatchValuePipe<P, K, T> {
+    fn close_pipe(move s: CacheStreamWatchValuePipe<P, K, T>) {
+        let upstream: P = CacheStreamWatchValuePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheStreamWatchOptionalPipe<P, K, T> {
+    fn close_pipe(move s: CacheStreamWatchOptionalPipe<P, K, T>) {
+        let upstream: P = CacheStreamWatchOptionalPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheUpdateIndexPipe<P, K, T> {
+    fn close_pipe(move s: CacheUpdateIndexPipe<P, K, T>) {
+        let upstream: P = CacheUpdateIndexPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListTreatMovesAsRemoveAddPipe<P, T> {
+    fn close_pipe(move s: ListTreatMovesAsRemoveAddPipe<P, T>) {
+        let upstream: P = ListTreatMovesAsRemoveAddPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheTreatMovesAsRemoveAddPipe<P, K, T> {
+    fn close_pipe(move s: CacheTreatMovesAsRemoveAddPipe<P, K, T>) {
+        let upstream: P = CacheTreatMovesAsRemoveAddPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheEnsureUniqueKeysPipe<P, K, T> {
+    fn close_pipe(move s: CacheEnsureUniqueKeysPipe<P, K, T>) {
+        let upstream: P = CacheEnsureUniqueKeysPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, CK, C, M, KS> ClosePipe for CacheTransformManyPipe<P, K, T, CK, C, M, KS> {
+    fn close_pipe(move s: CacheTransformManyPipe<P, K, T, CK, C, M, KS>) {
+        let upstream: P = CacheTransformManyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, U, M, Upd> ClosePipe for CacheTransformInlinePipe<P, K, T, U, M, Upd> {
+    fn close_pipe(move s: CacheTransformInlinePipe<P, K, T, U, M, Upd>) {
+        let upstream: P = CacheTransformInlinePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, E, M> ClosePipe for ListTransformSafePipe<P, T, U, E, M> {
+    fn close_pipe(move s: ListTransformSafePipe<P, T, U, E, M>) {
+        let upstream: P = ListTransformSafePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe, K, T, U, M, FP> ClosePipe
+    for CacheTransformForcePipe<P, TP, K, T, U, M, FP>
+{
+    fn close_pipe(move s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>) {
+        let (upstream, triggers) = CacheTransformForcePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move triggers)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, U, M> ClosePipe for CacheTransformWithKeyPipe<P, K, T, U, M> {
+    fn close_pipe(move s: CacheTransformWithKeyPipe<P, K, T, U, M>) {
+        let upstream: P = CacheTransformWithKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, U, M> ClosePipe for CacheTransformWithPreviousPipe<P, K, T, U, M> {
+    fn close_pipe(move s: CacheTransformWithPreviousPipe<P, K, T, U, M>) {
+        let upstream: P = CacheTransformWithPreviousPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, U, M> ClosePipe for CacheTransformImmutablePipe<P, K, T, U, M> {
+    fn close_pipe(move s: CacheTransformImmutablePipe<P, K, T, U, M>) {
+        let upstream: P = CacheTransformImmutablePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+// ============================================================================
+// ClosePipe implementations: ops_sort & ops_page_virtualize & ops_limit & ops_distinct
+// ============================================================================
+
 impl<P: ?Discard + ClosePipe, T, C> ClosePipe for ListSortPipe<P, T, C> {
     fn close_pipe(move s: ListSortPipe<P, T, C>) {
         let upstream: P = ListSortPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, K, S> ClosePipe for ListSortByKeyPipe<P, T, K, S> {
+    fn close_pipe(move s: ListSortByKeyPipe<P, T, K, S>) {
+        let upstream: P = ListSortByKeyPipe.into_upstream(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
@@ -82,6 +435,103 @@ impl<P: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheKeyedSortPipe<P, K, T,
     fn close_pipe(move s: CacheKeyedSortPipe<P, K, T, C>) {
         let upstream: P = CacheKeyedSortPipe.into_upstream(move s)
         ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, SK, S> ClosePipe for CacheKeyedSortByKeyPipe<P, K, T, SK, S> {
+    fn close_pipe(move s: CacheKeyedSortByKeyPipe<P, K, T, SK, S>) {
+        let upstream: P = CacheKeyedSortByKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheSortToListPipe<P, K, T, C> {
+    fn close_pipe(move s: CacheSortToListPipe<P, K, T, C>) {
+        let upstream: P = CacheSortToListPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, SK, S> ClosePipe for CacheSortByKeyToListPipe<P, K, T, SK, S> {
+    fn close_pipe(move s: CacheSortByKeyToListPipe<P, K, T, SK, S>) {
+        let upstream: P = CacheSortByKeyToListPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, CP: ?Discard + ClosePipe, T, C> ClosePipe for ListSortDynamicPipe<P, CP, T, C> {
+    fn close_pipe(move s: ListSortDynamicPipe<P, CP, T, C>) {
+        let (upstream, comparers) = ListSortDynamicPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move comparers)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, T, C, Trig> ClosePipe
+    for ListSortWithResortPipe<P, RP, T, C, Trig>
+{
+    fn close_pipe(move s: ListSortWithResortPipe<P, RP, T, C, Trig>) {
+        let (upstream, resort_pipe) = ListSortWithResortPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move resort_pipe)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, CP: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, T, C, Trig> ClosePipe
+    for ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>
+{
+    fn close_pipe(move s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>) {
+        let (upstream, comparers, resort_pipe) = ListSortDynamicWithResortPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move comparers)
+        ClosePipe.close_pipe(move resort_pipe)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, CP: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheSortDynamicPipe<P, CP, K, T, C> {
+    fn close_pipe(move s: CacheSortDynamicPipe<P, CP, K, T, C>) {
+        let (upstream, comparers) = CacheSortDynamicPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move comparers)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, K, T, C, Trig> ClosePipe
+    for CacheSortWithResortPipe<P, RP, K, T, C, Trig>
+{
+    fn close_pipe(move s: CacheSortWithResortPipe<P, RP, K, T, C, Trig>) {
+        let (upstream, resort_pipe) = CacheSortWithResortPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move resort_pipe)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, CP: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheKeyedSortDynamicPipe<P, CP, K, T, C> {
+    fn close_pipe(move s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>) {
+        let (upstream, comparers) = CacheKeyedSortDynamicPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move comparers)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, K, T, C, Trig> ClosePipe
+    for CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>
+{
+    fn close_pipe(move s: CacheKeyedSortWithResortPipe<P, RP, K, T, C, Trig>) {
+        let (upstream, resort_pipe) = CacheKeyedSortWithResortPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move resort_pipe)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, CP: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, K, T, C, Trig> ClosePipe
+    for CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>
+{
+    fn close_pipe(move s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>) {
+        let (upstream, comparers, resort_pipe) = CacheKeyedSortDynamicWithResortPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move comparers)
+        ClosePipe.close_pipe(move resort_pipe)
     }
 }
 
@@ -113,6 +563,52 @@ impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheVirtualKeyedPipe<P, K, T>
     }
 }
 
+impl<P: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheSortedPagePipe<P, K, T, C> {
+    fn close_pipe(move s: CacheSortedPagePipe<P, K, T, C>) {
+        let upstream: P = CacheSortedPagePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, C> ClosePipe for CacheSortedVirtualizePipe<P, K, T, C> {
+    fn close_pipe(move s: CacheSortedVirtualizePipe<P, K, T, C>) {
+        let upstream: P = CacheSortedVirtualizePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, T> ClosePipe for ListDynamicPagePipe<P, RP, T> {
+    fn close_pipe(move s: ListDynamicPagePipe<P, RP, T>) {
+        let (upstream, requests) = ListDynamicPagePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move requests)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, K, T> ClosePipe for CacheDynamicPagePipe<P, RP, K, T> {
+    fn close_pipe(move s: CacheDynamicPagePipe<P, RP, K, T>) {
+        let (upstream, requests) = CacheDynamicPagePipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move requests)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, T> ClosePipe for ListDynamicVirtualPipe<P, RP, T> {
+    fn close_pipe(move s: ListDynamicVirtualPipe<P, RP, T>) {
+        let (upstream, requests) = ListDynamicVirtualPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move requests)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, K, T> ClosePipe for CacheDynamicVirtualPipe<P, RP, K, T> {
+    fn close_pipe(move s: CacheDynamicVirtualPipe<P, RP, K, T>) {
+        let (upstream, requests) = CacheDynamicVirtualPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move requests)
+    }
+}
+
 impl<P: ?Discard + ClosePipe, T> ClosePipe for ListLimitPipe<P, T> {
     fn close_pipe(move s: ListLimitPipe<P, T>) {
         let upstream: P = ListLimitPipe.into_upstream(move s)
@@ -124,6 +620,18 @@ impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheLimitPipe<P, K, T> {
     fn close_pipe(move s: CacheLimitPipe<P, K, T>) {
         let upstream: P = CacheLimitPipe.into_upstream(move s)
         ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for SourceListLimiter<T> {
+    fn close_pipe(move s: SourceListLimiter<T>) {
+        SourceListLimiter.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for SourceCacheLimiter<K, T> {
+    fn close_pipe(move s: SourceCacheLimiter<K, T>) {
+        SourceCacheLimiter.close(move s)
     }
 }
 
@@ -141,6 +649,10 @@ impl<P: ?Discard + ClosePipe, K, T, V, S> ClosePipe for CacheDistinctPipe<P, K, 
     }
 }
 
+// ============================================================================
+// ClosePipe implementations: ops_group
+// ============================================================================
+
 impl<T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for ListGroupPipe<T, GK, P, KS> {
     fn close_pipe(move s: ListGroupPipe<T, GK, P, KS>) {
         let upstream: P = ListGroupPipe.into_inner(move s)
@@ -151,6 +663,834 @@ impl<T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for ListGroupPipe<T, GK, P, K
 impl<K, T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for CacheGroupPipe<K, T, GK, P, KS> {
     fn close_pipe(move s: CacheGroupPipe<K, T, GK, P, KS>) {
         let upstream: P = CacheGroupPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for ListImmutableGroupPipe<T, GK, P, KS> {
+    fn close_pipe(move s: ListImmutableGroupPipe<T, GK, P, KS>) {
+        let upstream: P = ListImmutableGroupPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for CacheImmutableGroupPipe<K, T, GK, P, KS> {
+    fn close_pipe(move s: CacheImmutableGroupPipe<K, T, GK, P, KS>) {
+        let upstream: P = CacheImmutableGroupPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for ListGroupByPipe<T, GK, P, KS> {
+    fn close_pipe(move s: ListGroupByPipe<T, GK, P, KS>) {
+        let upstream: P = ListGroupByPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for CacheGroupByPipe<K, T, GK, P, KS> {
+    fn close_pipe(move s: CacheGroupByPipe<K, T, GK, P, KS>) {
+        let upstream: P = CacheGroupByPipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for CacheGroupWithKeyPipe<K, T, GK, P, KS> {
+    fn close_pipe(move s: CacheGroupWithKeyPipe<K, T, GK, P, KS>) {
+        let upstream: P = CacheGroupWithKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, KS> ClosePipe for CacheImmutableGroupWithKeyPipe<K, T, GK, P, KS> {
+    fn close_pipe(move s: CacheImmutableGroupWithKeyPipe<K, T, GK, P, KS>) {
+        let upstream: P = CacheImmutableGroupWithKeyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, KS, Trig> ClosePipe
+    for CacheGroupRegrouperPipe<K, T, GK, P, RP, KS, Trig>
+{
+    fn close_pipe(move s: CacheGroupRegrouperPipe<K, T, GK, P, RP, KS, Trig>) {
+        let (upstream, regrouper) = CacheGroupRegrouperPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move regrouper)
+    }
+}
+
+impl<T, GK, P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, KS, Trig> ClosePipe
+    for ListGroupRegrouperPipe<T, GK, P, RP, KS, Trig>
+{
+    fn close_pipe(move s: ListGroupRegrouperPipe<T, GK, P, RP, KS, Trig>) {
+        let (upstream, regrouper) = ListGroupRegrouperPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move regrouper)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, KS, Trig> ClosePipe
+    for ImmutableCacheGroupRegrouperPipe<K, T, GK, P, RP, KS, Trig>
+{
+    fn close_pipe(move s: ImmutableCacheGroupRegrouperPipe<K, T, GK, P, RP, KS, Trig>) {
+        let (upstream, regrouper) = ImmutableCacheGroupRegrouperPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move regrouper)
+    }
+}
+
+impl<T, GK, P: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, KS, Trig> ClosePipe
+    for ImmutableListGroupRegrouperPipe<T, GK, P, RP, KS, Trig>
+{
+    fn close_pipe(move s: ImmutableListGroupRegrouperPipe<T, GK, P, RP, KS, Trig>) {
+        let (upstream, regrouper) = ImmutableListGroupRegrouperPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move regrouper)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, SP: ?Discard + ClosePipe, S> ClosePipe
+    for CacheDynamicGroupPipe<K, T, GK, P, SP, S>
+{
+    fn close_pipe(move s: CacheDynamicGroupPipe<K, T, GK, P, SP, S>) {
+        let (upstream, selectors) = CacheDynamicGroupPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move selectors)
+    }
+}
+
+impl<K, T, GK, P: ?Discard + ClosePipe, SP: ?Discard + ClosePipe, RP: ?Discard + ClosePipe, S, Trig> ClosePipe
+    for CacheDynamicGroupWithRegrouperPipe<K, T, GK, P, SP, RP, S, Trig>
+{
+    fn close_pipe(move s: CacheDynamicGroupWithRegrouperPipe<K, T, GK, P, SP, RP, S, Trig>) {
+        let (upstream, selectors, regrouper) = CacheDynamicGroupWithRegrouperPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move selectors)
+        ClosePipe.close_pipe(move regrouper)
+    }
+}
+
+// ============================================================================
+// ClosePipe implementations: ops_stream_control, ops_side_effect, ops_ref_count, ops_populate, ops_option
+// ============================================================================
+
+impl<P: ?Discard + ClosePipe, C> ClosePipe for StartWithEmptyPipe<P, C> {
+    fn close_pipe(move s: StartWithEmptyPipe<P, C>) {
+        let upstream: P = StartWithEmptyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, C> ClosePipe for NotEmptyPipe<P, C> {
+    fn close_pipe(move s: NotEmptyPipe<P, C>) {
+        let upstream: P = NotEmptyPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, C> ClosePipe for MonitorStatusPipe<P, C> {
+    fn close_pipe(move s: MonitorStatusPipe<P, C>) {
+        let upstream: P = MonitorStatusPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, C> ClosePipe for DeferUntilLoadedPipe<P, C> {
+    fn close_pipe(move s: DeferUntilLoadedPipe<P, C>) {
+        let upstream: P = DeferUntilLoadedPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, C> ClosePipe for SkipInitialPipe<P, C> {
+    fn close_pipe(move s: SkipInitialPipe<P, C>) {
+        let upstream: P = SkipInitialPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, C> ClosePipe for BatchCountPipe<P, C> {
+    fn close_pipe(move s: BatchCountPipe<P, C>) {
+        let upstream: P = BatchCountPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, A> ClosePipe for OnChangesPipe<P, A> {
+    fn close_pipe(move s: OnChangesPipe<P, A>) {
+        let upstream: P = OnChangesPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, A> ClosePipe for ForEachChangePipe<P, A> {
+    fn close_pipe(move s: ForEachChangePipe<P, A>) {
+        let upstream: P = ForEachChangePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe, A> ClosePipe for ForEachItemChangePipe<T, P, A> {
+    fn close_pipe(move s: ForEachItemChangePipe<T, P, A>) {
+        let upstream: P = ForEachItemChangePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ListFlattenItemChangesPipe<T, P> {
+    fn close_pipe(move s: ListFlattenItemChangesPipe<T, P>) {
+        let upstream: P = ListFlattenItemChangesPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe> ClosePipe for CacheFlattenChangesPipe<P> {
+    fn close_pipe(move s: CacheFlattenChangesPipe<P>) {
+        let upstream: P = CacheFlattenChangesPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T: std.Portable, P: ?Discard + ClosePipe> ClosePipe for ListCloneIntoVecPipe<T, P> {
+    fn close_pipe(move s: ListCloneIntoVecPipe<T, P>) {
+        let upstream: P = ListCloneIntoVecPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T: std.Portable, P: ?Discard + ClosePipe> ClosePipe for CacheCloneIntoVecPipe<K, T, P> {
+    fn close_pipe(move s: CacheCloneIntoVecPipe<K, T, P>) {
+        let upstream: P = CacheCloneIntoVecPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ListFlattenBufferResultPipe<T, P> {
+    fn close_pipe(move s: ListFlattenBufferResultPipe<T, P>) {
+        let upstream: P = ListFlattenBufferResultPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheFlattenBufferResultPipe<K, T, P> {
+    fn close_pipe(move s: CacheFlattenBufferResultPipe<K, T, P>) {
+        let upstream: P = CacheFlattenBufferResultPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T: std.Portable, P: ?Discard + ClosePipe> ClosePipe for ListRefCountPipe<T, P> {
+    fn close_pipe(move s: ListRefCountPipe<T, P>) {
+        let upstream: P = ListRefCountPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K: std.Portable, T: std.Portable, P: ?Discard + ClosePipe> ClosePipe for CacheRefCountPipe<K, T, P> {
+    fn close_pipe(move s: CacheRefCountPipe<K, T, P>) {
+        let upstream: P = CacheRefCountPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for ListRefCountSub<T> {
+    fn close_pipe(move s: ListRefCountSub<T>) {
+        let _last: bool = ListRefCountSub.close(move s)
+    }
+}
+
+impl<K: std.Portable, T: std.Portable> ClosePipe for CacheRefCountSub<K, T> {
+    fn close_pipe(move s: CacheRefCountSub<K, T>) {
+        let _last: bool = CacheRefCountSub.close(move s)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ValueToListChangeSetPipe<P, T> {
+    fn close_pipe(move s: ValueToListChangeSetPipe<P, T>) {
+        let upstream: P = ValueToListChangeSetPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ValueBatchToListChangeSetPipe<P, T> {
+    fn close_pipe(move s: ValueBatchToListChangeSetPipe<P, T>) {
+        let upstream: P = ValueBatchToListChangeSetPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS> ClosePipe for ValueToCacheChangeSetPipe<P, K, T, KS> {
+    fn close_pipe(move s: ValueToCacheChangeSetPipe<P, K, T, KS>) {
+        let upstream: P = ValueToCacheChangeSetPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS> ClosePipe for ValueBatchToCacheChangeSetPipe<P, K, T, KS> {
+    fn close_pipe(move s: ValueBatchToCacheChangeSetPipe<P, K, T, KS>) {
+        let upstream: P = ValueBatchToCacheChangeSetPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T: std.Portable, P: ?Discard + ClosePipe> ClosePipe for ListPopulator<T, P> {
+    fn close_pipe(move s: ListPopulator<T, P>) {
+        ListPopulator.close(move s) { move p => ClosePipe.close_pipe(move p) }
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard + ClosePipe> ClosePipe
+    for CachePopulator<K, T, P>
+{
+    fn close_pipe(move s: CachePopulator<K, T, P>) {
+        CachePopulator.close(move s) { move p => ClosePipe.close_pipe(move p) }
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for FilterSomePipe<P, T> {
+    fn close_pipe(move s: FilterSomePipe<P, T>) {
+        let upstream: P = FilterSomePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for MapSomePipe<P, T, U, M> {
+    fn close_pipe(move s: MapSomePipe<P, T, U, M>) {
+        let upstream: P = MapSomePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for MapSomeOptionalPipe<P, T, U, M> {
+    fn close_pipe(move s: MapSomeOptionalPipe<P, T, U, M>) {
+        let upstream: P = MapSomeOptionalPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for UnwrapOrPipe<P, T> {
+    fn close_pipe(move s: UnwrapOrPipe<P, T>) {
+        let upstream: P = UnwrapOrPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, F> ClosePipe for UnwrapOrElsePipe<P, T, F> {
+    fn close_pipe(move s: UnwrapOrElsePipe<P, T, F>) {
+        let upstream: P = UnwrapOrElsePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for UnwrapOrDefaultPipe<P, T> {
+    fn close_pipe(move s: UnwrapOrDefaultPipe<P, T>) {
+        let upstream: P = UnwrapOrDefaultPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, E> ClosePipe for ValueOrResultPipe<P, T, E> {
+    fn close_pipe(move s: ValueOrResultPipe<P, T, E>) {
+        let upstream: P = ValueOrResultPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, E, F> ClosePipe for ValueOrElseResultPipe<P, T, E, F> {
+    fn close_pipe(move s: ValueOrElseResultPipe<P, T, E, F>) {
+        let upstream: P = ValueOrElseResultPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M, F> ClosePipe for ConvertOrPipe<P, T, U, M, F> {
+    fn close_pipe(move s: ConvertOrPipe<P, T, U, M, F>) {
+        let upstream: P = ConvertOrPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, F> ClosePipe for OrElseOptionPipe<P, T, F> {
+    fn close_pipe(move s: OrElseOptionPipe<P, T, F>) {
+        let upstream: P = OrElseOptionPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, A, NA> ClosePipe for OnSomePipe<P, T, A, NA> {
+    fn close_pipe(move s: OnSomePipe<P, T, A, NA>) {
+        let upstream: P = OnSomePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, A, SA> ClosePipe for OnNonePipe<P, T, A, SA> {
+    fn close_pipe(move s: OnNonePipe<P, T, A, SA>) {
+        let upstream: P = OnNonePipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+// ============================================================================
+// ClosePipe implementations: ops_aggregate, ops_switch_merge, ops_combine, ops_join, ops_tree, ops_true_for
+// ============================================================================
+
+impl<P: ?Discard + ClosePipe> ClosePipe for ListCountPipe<P> {
+    fn close_pipe(move s: ListCountPipe<P>) {
+        let upstream: P = ListCountPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe> ClosePipe for CacheCountPipe<P> {
+    fn close_pipe(move s: CacheCountPipe<P>) {
+        let upstream: P = CacheCountPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe> ClosePipe for ListIsEmptyPipe<P> {
+    fn close_pipe(move s: ListIsEmptyPipe<P>) {
+        let upstream: P = ListIsEmptyPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe> ClosePipe for CacheIsEmptyPipe<P> {
+    fn close_pipe(move s: CacheIsEmptyPipe<P>) {
+        let upstream: P = CacheIsEmptyPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<N, P: ?Discard + ClosePipe, M> ClosePipe for ListSumPipe<N, P, M> {
+    fn close_pipe(move s: ListSumPipe<N, P, M>) {
+        let upstream: P = ListSumPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, N, P: ?Discard + ClosePipe> ClosePipe for ListSumFnPipe<T, N, P> {
+    fn close_pipe(move s: ListSumFnPipe<T, N, P>) {
+        let upstream: P = ListSumFnPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, N, P: ?Discard + ClosePipe, M> ClosePipe for CacheSumPipe<K, N, P, M> {
+    fn close_pipe(move s: CacheSumPipe<K, N, P, M>) {
+        let upstream: P = CacheSumPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, N, P: ?Discard + ClosePipe> ClosePipe for CacheSumFnPipe<K, T, N, P> {
+    fn close_pipe(move s: CacheSumFnPipe<K, T, N, P>) {
+        let upstream: P = CacheSumFnPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, M> ClosePipe for ListAvgPipe<P, M> {
+    fn close_pipe(move s: ListAvgPipe<P, M>) {
+        let upstream: P = ListAvgPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, P: ?Discard + ClosePipe, M> ClosePipe for CacheAvgPipe<K, P, M> {
+    fn close_pipe(move s: CacheAvgPipe<K, P, M>) {
+        let upstream: P = CacheAvgPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, M> ClosePipe for ListStdDevPipe<P, M> {
+    fn close_pipe(move s: ListStdDevPipe<P, M>) {
+        let upstream: P = ListStdDevPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, P: ?Discard + ClosePipe, M> ClosePipe for CacheStdDevPipe<K, P, M> {
+    fn close_pipe(move s: CacheStdDevPipe<K, P, M>) {
+        let upstream: P = CacheStdDevPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<S, P: ?Discard + ClosePipe, M> ClosePipe for ListExtremePipe<S, P, M> {
+    fn close_pipe(move s: ListExtremePipe<S, P, M>) {
+        let upstream: P = ListExtremePipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, S, P: ?Discard + ClosePipe> ClosePipe for ListExtremeFnPipe<T, S, P> {
+    fn close_pipe(move s: ListExtremeFnPipe<T, S, P>) {
+        let upstream: P = ListExtremeFnPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, S, P: ?Discard + ClosePipe, M> ClosePipe for CacheExtremePipe<K, S, P, M> {
+    fn close_pipe(move s: CacheExtremePipe<K, S, P, M>) {
+        let upstream: P = CacheExtremePipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, S, P: ?Discard + ClosePipe> ClosePipe for CacheExtremeFnPipe<K, T, S, P> {
+    fn close_pipe(move s: CacheExtremeFnPipe<K, T, S, P>) {
+        let upstream: P = CacheExtremeFnPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ListQueryPipe<T, P> {
+    fn close_pipe(move s: ListQueryPipe<T, P>) {
+        let upstream: P = ListQueryPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheQueryPipe<K, T, P> {
+    fn close_pipe(move s: CacheQueryPipe<K, T, P>) {
+        let upstream: P = CacheQueryPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, U, P: ?Discard + ClosePipe, M> ClosePipe for ListQueryWithPipe<T, U, P, M> {
+    fn close_pipe(move s: ListQueryWithPipe<T, U, P, M>) {
+        let upstream: P = ListQueryWithPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, U, P: ?Discard + ClosePipe, M> ClosePipe for CacheQueryWithPipe<K, T, U, P, M> {
+    fn close_pipe(move s: CacheQueryWithPipe<K, T, U, P, M>) {
+        let upstream: P = CacheQueryWithPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheToCollectionPipe<K, T, P> {
+    fn close_pipe(move s: CacheToCollectionPipe<K, T, P>) {
+        let upstream: P = CacheToCollectionPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe, C> ClosePipe for ListSortedCollectionPipe<T, P, C> {
+    fn close_pipe(move s: ListSortedCollectionPipe<T, P, C>) {
+        let upstream: P = ListSortedCollectionPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, S, P: ?Discard + ClosePipe, KS> ClosePipe for ListSortedCollectionByPipe<T, S, P, KS> {
+    fn close_pipe(move s: ListSortedCollectionByPipe<T, S, P, KS>) {
+        let upstream: P = ListSortedCollectionByPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe, C> ClosePipe for CacheSortedCollectionPipe<K, T, P, C> {
+    fn close_pipe(move s: CacheSortedCollectionPipe<K, T, P, C>) {
+        let upstream: P = CacheSortedCollectionPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, S, P: ?Discard + ClosePipe, KS> ClosePipe for CacheSortedCollectionByPipe<K, T, S, P, KS> {
+    fn close_pipe(move s: CacheSortedCollectionByPipe<K, T, S, P, KS>) {
+        let upstream: P = CacheSortedCollectionByPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe> ClosePipe for CacheQueryWhenChangedOnPipe<K, T, P, TP> {
+    fn close_pipe(move s: CacheQueryWhenChangedOnPipe<K, T, P, TP>) {
+        let (upstream, triggers) = CacheQueryWhenChangedOnPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move triggers)
+    }
+}
+
+impl<K, T, U, P: ?Discard + ClosePipe, TP: ?Discard + ClosePipe, M> ClosePipe
+    for CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>
+{
+    fn close_pipe(move s: CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>) {
+        let (upstream, triggers) = CacheQueryWhenChangedOnWithPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move triggers)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for ListSourceSwitch<T> {
+    fn close_pipe(move s: ListSourceSwitch<T>) {
+        ListSourceSwitch.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for CacheSourceSwitch<K, T> {
+    fn close_pipe(move s: CacheSourceSwitch<K, T>) {
+        CacheSourceSwitch.close(move s)
+    }
+}
+
+impl<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, T: std.Portable> ClosePipe for ListMergePipe<P1, P2, T> {
+    fn close_pipe(move s: ListMergePipe<P1, P2, T>) {
+        ListMergePipe.close(move s)
+    }
+}
+
+impl<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, K: std.Portable, T: std.Portable> ClosePipe
+    for CacheMergePipe<P1, P2, K, T>
+{
+    fn close_pipe(move s: CacheMergePipe<P1, P2, K, T>) {
+        CacheMergePipe.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for ListMergeManyPipe<T> {
+    fn close_pipe(move s: ListMergeManyPipe<T>) {
+        ListMergeManyPipe.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for CacheMergeManyPipe<K, T> {
+    fn close_pipe(move s: CacheMergeManyPipe<K, T>) {
+        CacheMergeManyPipe.close(move s)
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable, C> ClosePipe for CacheMergeManyByPipe<K, T, C> {
+    fn close_pipe(move s: CacheMergeManyByPipe<K, T, C>) {
+        CacheMergeManyByPipe.close(move s)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T: std.Portable> ClosePipe for ListMergeChangePipes<P, T> {
+    fn close_pipe(move s: ListMergeChangePipes<P, T>) {
+        ListMergeChangePipes.close(move s)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K: std.Portable, T: std.Portable> ClosePipe for CacheMergeChangePipes<P, K, T> {
+    fn close_pipe(move s: CacheMergeChangePipes<P, K, T>) {
+        CacheMergeChangePipes.close(move s)
+    }
+}
+
+impl<SP: ?Discard + ClosePipe, T: std.Portable> ClosePipe for ListSwitchStreamPipe<SP, T> {
+    fn close_pipe(move s: ListSwitchStreamPipe<SP, T>) {
+        let outer: SP = ListSwitchStreamPipe.into_outer(move s)
+        ClosePipe.close_pipe(move outer)
+    }
+}
+
+impl<SP: ?Discard + ClosePipe, K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe
+    for CacheSwitchStreamPipe<SP, K, T>
+{
+    fn close_pipe(move s: CacheSwitchStreamPipe<SP, K, T>) {
+        let outer: SP = CacheSwitchStreamPipe.into_outer(move s)
+        ClosePipe.close_pipe(move outer)
+    }
+}
+
+impl<SP: ?Discard + ClosePipe, T: std.Portable> ClosePipe for ListSwitchByIndexPipe<SP, T> {
+    fn close_pipe(move s: ListSwitchByIndexPipe<SP, T>) {
+        let selector: SP = ListSwitchByIndexPipe.into_selector(move s)
+        ClosePipe.close_pipe(move selector)
+    }
+}
+
+impl<SP: ?Discard + ClosePipe, K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe
+    for CacheSwitchByIndexPipe<SP, K, T>
+{
+    fn close_pipe(move s: CacheSwitchByIndexPipe<SP, K, T>) {
+        let selector: SP = CacheSwitchByIndexPipe.into_selector(move s)
+        ClosePipe.close_pipe(move selector)
+    }
+}
+
+impl<K, T, PA: ?Discard + ClosePipe, PB: ?Discard + ClosePipe> ClosePipe for CacheCombine2Pipe<K, T, PA, PB> {
+    fn close_pipe(move s: CacheCombine2Pipe<K, T, PA, PB>) {
+        let (a, b) = CacheCombine2Pipe.into_parts(move s)
+        ClosePipe.close_pipe(move a)
+        ClosePipe.close_pipe(move b)
+    }
+}
+
+impl<K, T, P: ClosePipe> ClosePipe for CacheCombineManyPipe<K, T, P> {
+    fn close_pipe(move s: CacheCombineManyPipe<K, T, P>) {
+        let pipes: Vec<P> = CacheCombineManyPipe.into_pipes(move s)
+        for p in move pipes {
+            ClosePipe.close_pipe(move p)
+        }
+    }
+}
+
+impl<T, PA: ?Discard + ClosePipe, PB: ?Discard + ClosePipe> ClosePipe for ListCombine2Pipe<T, PA, PB> {
+    fn close_pipe(move s: ListCombine2Pipe<T, PA, PB>) {
+        let (a, b) = ListCombine2Pipe.into_parts(move s)
+        ClosePipe.close_pipe(move a)
+        ClosePipe.close_pipe(move b)
+    }
+}
+
+impl<T, P: ClosePipe> ClosePipe for ListCombineManyPipe<T, P> {
+    fn close_pipe(move s: ListCombineManyPipe<T, P>) {
+        let pipes: Vec<P> = ListCombineManyPipe.into_pipes(move s)
+        for p in move pipes {
+            ClosePipe.close_pipe(move p)
+        }
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for DynamicCacheCombinePipe<K, T, P> {
+    fn close_pipe(move s: DynamicCacheCombinePipe<K, T, P>) {
+        let pipes: Vec<P> = DynamicCacheCombinePipe.into_pipes(move s)
+        std.Vec.drain_with(move pipes) { move p => ClosePipe.close_pipe(move p) }
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe> ClosePipe for DynamicListCombinePipe<T, P> {
+    fn close_pipe(move s: DynamicListCombinePipe<T, P>) {
+        let pipes: Vec<P> = DynamicListCombinePipe.into_pipes(move s)
+        std.Vec.drain_with(move pipes) { move p => ClosePipe.close_pipe(move p) }
+    }
+}
+
+impl<K, L, R, U, PL: ?Discard + ClosePipe, PR: ?Discard + ClosePipe, JM> ClosePipe
+    for CacheJoinPipe<K, L, R, U, PL, PR, JM>
+{
+    fn close_pipe(move s: CacheJoinPipe<K, L, R, U, PL, PR, JM>) {
+        let (left, right) = CacheJoinPipe.into_parts(move s)
+        ClosePipe.close_pipe(move left)
+        ClosePipe.close_pipe(move right)
+    }
+}
+
+impl<K, L, RK, R, U, PL: ?Discard + ClosePipe, PR: ?Discard + ClosePipe, RKS, JM> ClosePipe
+    for CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>
+{
+    fn close_pipe(move s: CacheJoinManyPipe<K, L, RK, R, U, PL, PR, RKS, JM>) {
+        let (left, right) = CacheJoinManyPipe.into_parts(move s)
+        ClosePipe.close_pipe(move left)
+        ClosePipe.close_pipe(move right)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe, KS> ClosePipe for TreePipe<K, T, P, KS> {
+    fn close_pipe(move s: TreePipe<K, T, P, KS>) {
+        let upstream: P = TreePipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe, KS, Pred> ClosePipe for FilteredTreePipe<K, T, P, KS, Pred> {
+    fn close_pipe(move s: FilteredTreePipe<K, T, P, KS, Pred>) {
+        let upstream: P = FilteredTreePipe.into_inner(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, PP: ?Discard + ClosePipe, K, T, KS, Pred> ClosePipe
+    for FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>
+{
+    fn close_pipe(move s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>) {
+        let (upstream, predicates) = FilteredTreeStreamPipe.into_parts(move s)
+        ClosePipe.close_pipe(move upstream)
+        ClosePipe.close_pipe(move predicates)
+    }
+}
+
+impl<K, T, P: ?Discard + ClosePipe, Pred> ClosePipe for CacheTrueForItemPipe<K, T, P, Pred> {
+    fn close_pipe(move s: CacheTrueForItemPipe<K, T, P, Pred>) {
+        let upstream: P = CacheTrueForItemPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<T, P: ?Discard + ClosePipe, Pred> ClosePipe for ListTrueForItemPipe<T, P, Pred> {
+    fn close_pipe(move s: ListTrueForItemPipe<T, P, Pred>) {
+        let upstream: P = ListTrueForItemPipe.into_pipe(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<K, T, U, P: ?Discard + ClosePipe, Sub: ?Discard + ClosePipe, Sel, Cond> ClosePipe
+    for CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond>
+{
+    fn close_pipe(move s: CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond>) {
+        let upstream: P = CacheTrueForPipe.close(
+            move s,
+            { move child => ClosePipe.close_pipe(move child) },
+            { move _f => {} },
+        )
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+// ============================================================================
+// ClosePipe implementations: diff & diagnostics
+// ============================================================================
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListEditDiffPipe<P, T> {
+    fn close_pipe(move s: ListEditDiffPipe<P, T>) {
+        let upstream: P = ListEditDiffPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, Eq> ClosePipe for ListEditDiffByPipe<P, T, Eq> {
+    fn close_pipe(move s: ListEditDiffByPipe<P, T, Eq>) {
+        let upstream: P = ListEditDiffByPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS> ClosePipe for CacheEditDiffPipe<P, K, T, KS> {
+    fn close_pipe(move s: CacheEditDiffPipe<P, K, T, KS>) {
+        let upstream: P = CacheEditDiffPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS, Eq> ClosePipe for CacheEditDiffByPipe<P, K, T, KS, Eq> {
+    fn close_pipe(move s: CacheEditDiffByPipe<P, K, T, KS, Eq>) {
+        let upstream: P = CacheEditDiffByPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS> ClosePipe for OptionalCacheEditDiffPipe<P, K, T, KS> {
+    fn close_pipe(move s: OptionalCacheEditDiffPipe<P, K, T, KS>) {
+        let upstream: P = OptionalCacheEditDiffPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T, KS, Eq> ClosePipe for OptionalCacheEditDiffByPipe<P, K, T, KS, Eq> {
+    fn close_pipe(move s: OptionalCacheEditDiffByPipe<P, K, T, KS, Eq>) {
+        let upstream: P = OptionalCacheEditDiffByPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for ListDiagnosticsPipe<P, T> {
+    fn close_pipe(move s: ListDiagnosticsPipe<P, T>) {
+        let upstream: P = ListDiagnosticsPipe.into_upstream(move s)
+        ClosePipe.close_pipe(move upstream)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, K, T> ClosePipe for CacheDiagnosticsPipe<P, K, T> {
+    fn close_pipe(move s: CacheDiagnosticsPipe<P, K, T>) {
+        let upstream: P = CacheDiagnosticsPipe.into_upstream(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
@@ -186,6 +1526,16 @@ pub fn ListStream.into_inner<T, P: ?Discard>(move s: ListStream<T, P>) -> P {
     move pipe
 }
 
+pub fn ListStream.has_pending<T, P: ?Discard + ChangePipe<ListChange<T>>>(s: ListStream<T, P>) -> bool {
+    ChangePipe.has_pending(s.pipe)
+}
+
+pub fn ListStream.poll_changes<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut s: ListStream<T, P>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    ChangePipe.poll_changes(mut s.pipe)?
+}
+
 pub fn ListStream.close<T, P: ?Discard + ClosePipe>(move s: ListStream<T, P>) {
     let ListStream { pipe, _marker: _m } = s
     ClosePipe.close_pipe(move pipe)
@@ -194,6 +1544,16 @@ pub fn ListStream.close<T, P: ?Discard + ClosePipe>(move s: ListStream<T, P>) {
 impl<T, P: ?Discard + ClosePipe> ClosePipe for ListStream<T, P> {
     fn close_pipe(move s: ListStream<T, P>) {
         ListStream.close(move s)
+    }
+}
+
+impl<T, P: ?Discard + ChangePipe<ListChange<T>>> ChangePipe<ListChange<T>> for ListStream<T, P> {
+    fn has_pending(s: ListStream<T, P>) -> bool {
+        ChangePipe.has_pending(s.pipe)
+    }
+
+    fn poll_changes(mut s: ListStream<T, P>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ChangePipe.poll_changes(mut s.pipe)?
     }
 }
 
@@ -220,6 +1580,60 @@ pub fn ListStream.filter_fn<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     ListStream { pipe: ListFilterPipe.from_fn(move up, func), _marker: .None }
 }
 
+pub fn ListStream.filter_map<T, U, P: ?Discard + ChangePipe<ListChange<T>>, M: OwnedMapper<T, Option<U>>>(
+    move s: ListStream<T, P>,
+    move mapper: M,
+) -> ListStream<U, ListFilterMapPipe<P, T, U, M>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListFilterMapPipe.new(move up, move mapper), _marker: .None }
+}
+
+pub fn ListStream.filter_with_state<
+    T,
+    S,
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    SP: ?Discard + ValuePipe<S>,
+    F: StatePredicate<S, T>,
+>(
+    move s: ListStream<T, P>,
+    move state_stream: ValueStream<S, SP>,
+    move predicate: F,
+) -> ListStream<T, ListFilterWithStatePipe<P, SP, S, T, F>> {
+    let up: P = ListStream.into_inner(move s)
+    let sp: SP = ValueStream.into_inner(move state_stream)
+    ListStream { pipe: ListFilterWithStatePipe.new(move up, move sp, move predicate), _marker: .None }
+}
+
+pub fn ListStream.where_reasons_are<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    move reasons: Vec<ListChangeReason>,
+) -> ListStream<T, ListWhereReasonsPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: list_where_reasons_are(move up, move reasons), _marker: .None }
+}
+
+pub fn ListStream.where_reasons_are_not<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    move reasons: Vec<ListChangeReason>,
+) -> ListStream<T, ListWhereReasonsPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: list_where_reasons_are_not(move up, move reasons), _marker: .None }
+}
+
+pub fn ListStream.suppress_refresh<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, ListWhereReasonsPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: suppress_list_refresh(move up), _marker: .None }
+}
+
+pub fn ListStream.treat_moves_as_remove_add<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, ListTreatMovesAsRemoveAddPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: treat_list_moves_as_remove_add(move up), _marker: .None }
+}
+
 pub fn ListStream.transform<T, U, P: ?Discard + ChangePipe<ListChange<T>>, M: OwnedMapper<T, U>>(
     move s: ListStream<T, P>,
     move mapper: M,
@@ -234,6 +1648,29 @@ pub fn ListStream.transform_u64_fn<T, P: ?Discard + ChangePipe<ListChange<T>>>(
 ) -> ListStream<u64, ListTransformPipe<P, T, u64, FnOwnedMapper<T, u64>>> {
     let up: P = ListStream.into_inner(move s)
     ListStream { pipe: ListTransformPipe.from_u64_fn(move up, func), _marker: .None }
+}
+
+pub fn ListStream.add_key<K, T, P: ?Discard + ChangePipe<ListChange<T>>, KS: KeySelector<T, K>>(
+    move s: ListStream<T, P>,
+    move selector: KS,
+) -> CacheStream<K, T, ListAddKeyPipe<P, K, T, KS>> {
+    let up: P = ListStream.into_inner(move s)
+    CacheStream { pipe: breactive.add_key(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn ListStream.add_key_fn<K, T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    func: fn(T) -> K,
+) -> CacheStream<K, T, ListAddKeyPipe<P, K, T, FnKeySelector<T, K>>> {
+    let up: P = ListStream.into_inner(move s)
+    CacheStream { pipe: breactive.add_key_fn(move up, func), _k: .None, _t: .None }
+}
+
+pub fn ListStream.reverse<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, ListReversePipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: reverse_list(move up), _marker: .None }
 }
 
 pub fn ListStream.sort<T, P: ?Discard + ChangePipe<ListChange<T>>, C: Comparer<T>>(
@@ -252,6 +1689,27 @@ pub fn ListStream.sort_fn<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     ListStream { pipe: ListSortPipe.new(move up, FnComparer.new(func)), _marker: .None }
 }
 
+pub fn ListStream.sort_by_key<T, K: std.Ord, P: ?Discard + ChangePipe<ListChange<T>>, S: KeySelector<T, K>>(
+    move s: ListStream<T, P>,
+    move selector: S,
+) -> ListStream<T, ListSortByKeyPipe<P, T, K, S>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListSortByKeyPipe.new(move up, move selector), _marker: .None }
+}
+
+pub fn ListStream.sort_by_key_descending<
+    T,
+    K: std.Ord,
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    S: KeySelector<T, K>,
+>(
+    move s: ListStream<T, P>,
+    move selector: S,
+) -> ListStream<T, ListSortByKeyPipe<P, T, K, S>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ListSortByKeyPipe.new_descending(move up, move selector), _marker: .None }
+}
+
 pub fn ListStream.page<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     move s: ListStream<T, P>,
     req: PageRequest,
@@ -268,6 +1726,14 @@ pub fn ListStream.virtualize<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     ListStream { pipe: virtualize_list(move up, req), _marker: .None }
 }
 
+pub fn ListStream.top<T, P: ?Discard + ChangePipe<ListChange<T>> + ClosePipe>(
+    move s: ListStream<T, P>,
+    count: u64,
+) -> ListStream<T, ListVirtualPipe<P, T>> fails { CollectionError } {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: top_list(move up, count)?, _marker: .None }
+}
+
 pub fn ListStream.limit_size_to<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     move s: ListStream<T, P>,
     max_size: u64,
@@ -282,6 +1748,132 @@ pub fn ListStream.distinct<T, V, P: ?Discard + ChangePipe<ListChange<T>>, S: Own
 ) -> ListStream<V, ListDistinctPipe<P, T, V, S>> {
     let up: P = ListStream.into_inner(move s)
     ListStream { pipe: ListDistinctPipe.new(move up, move selector), _marker: .None }
+}
+
+pub fn ListStream.group<T, GK, P: ?Discard + ChangePipe<ListChange<T>>, KS: KeySelector<T, GK>>(
+    move s: ListStream<T, P>,
+    move selector: KS,
+) -> ListStream<LiveListGroup<T, GK>, ListGroupPipe<T, GK, P, KS>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: list_group(move up, move selector), _marker: .None }
+}
+
+pub fn ListStream.group_immutable<T, GK, P: ?Discard + ChangePipe<ListChange<T>>, KS: KeySelector<T, GK>>(
+    move s: ListStream<T, P>,
+    move selector: KS,
+) -> ListStream<ImmutableListGroup<T, GK>, ListImmutableGroupPipe<T, GK, P, KS>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: list_group_immutable(move up, move selector), _marker: .None }
+}
+
+pub fn ListStream.group_by<T, GK, P: ?Discard + ChangePipe<ListChange<T>>, KS: KeySelector<T, GK>>(
+    move s: ListStream<T, P>,
+    move selector: KS,
+) -> ListStream<RayGroup<GK, T>, ListGroupByPipe<T, GK, P, KS>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: list_group_by(move up, move selector), _marker: .None }
+}
+
+pub fn ListStream.start_with_empty<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, StartWithEmptyPipe<P, ListChange<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: breactive.start_with_empty(move up), _marker: .None }
+}
+
+pub fn ListStream.not_empty<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, NotEmptyPipe<P, ListChange<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: breactive.not_empty(move up), _marker: .None }
+}
+
+pub fn ListStream.skip_initial<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, SkipInitialPipe<P, ListChange<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: breactive.skip_initial(move up), _marker: .None }
+}
+
+pub fn ListStream.defer_until_loaded<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, DeferUntilLoadedPipe<P, ListChange<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: breactive.defer_until_loaded(move up), _marker: .None }
+}
+
+pub fn ListStream.batch_count<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    threshold: u64,
+) -> ListStream<T, BatchCountPipe<P, ListChange<T>>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: breactive.batch_count(move up, threshold), _marker: .None }
+}
+
+pub fn ListStream.on_changes<T, P: ?Discard + ChangePipe<ListChange<T>>, A: BatchAction<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    move action: A,
+) -> ListStream<T, OnChangesPipe<P, A>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: OnChangesPipe.new(move up, move action), _marker: .None }
+}
+
+pub fn ListStream.for_each_change<T, P: ?Discard + ChangePipe<ListChange<T>>, A: ChangeAction<ListChange<T>>>(
+    move s: ListStream<T, P>,
+    move action: A,
+) -> ListStream<T, ForEachChangePipe<P, A>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ForEachChangePipe.new(move up, move action), _marker: .None }
+}
+
+pub fn ListStream.for_each_item_change<T, P: ?Discard + ChangePipe<ListChange<T>>, A: ItemChangeAction<T>>(
+    move s: ListStream<T, P>,
+    move action: A,
+) -> ListStream<T, ForEachItemChangePipe<T, P, A>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ForEachItemChangePipe.new(move up, move action), _marker: .None }
+}
+
+pub fn ListStream.ref_count<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ListStream<T, ListRefCountPipe<T, P>> {
+    let up: P = ListStream.into_inner(move s)
+    ListStream { pipe: ref_count_list(move up), _marker: .None }
+}
+
+pub fn ListStream.collect_update_stats<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ValueStream<ChangeSummary, ListDiagnosticsPipe<P, T>> {
+    let up: P = ListStream.into_inner(move s)
+    ValueStream { pipe: collect_list_update_stats(move up), _marker: .None }
+}
+
+pub fn ListStream.count<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ValueStream<u64, ListCountPipe<P>> {
+    let up: P = ListStream.into_inner(move s)
+    ValueStream { pipe: ListCountPipe.new<T, P>(move up), _marker: .None }
+}
+
+pub fn ListStream.is_empty<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ValueStream<bool, ListIsEmptyPipe<P>> {
+    let up: P = ListStream.into_inner(move s)
+    ValueStream { pipe: list_is_empty<T, P>(move up), _marker: .None }
+}
+
+pub fn ListStream.is_not_empty<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ValueStream<bool, ListIsEmptyPipe<P>> {
+    let up: P = ListStream.into_inner(move s)
+    ValueStream { pipe: list_is_not_empty<T, P>(move up), _marker: .None }
+}
+
+pub fn ListStream.to_collection<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move s: ListStream<T, P>,
+) -> ValueStream<Vec<T>, ListQueryPipe<T, P>> {
+    let up: P = ListStream.into_inner(move s)
+    ValueStream { pipe: ListQueryPipe.new(move up), _marker: .None }
 }
 
 pub fn ListStream.as_observable_list<T, P: ?Discard + ChangePipe<ListChange<T>>>(
@@ -311,6 +1903,16 @@ pub fn CacheStream.into_inner<K, T, P: ?Discard>(move s: CacheStream<K, T, P>) -
     move pipe
 }
 
+pub fn CacheStream.has_pending<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(s: CacheStream<K, T, P>) -> bool {
+    ChangePipe.has_pending(s.pipe)
+}
+
+pub fn CacheStream.poll_changes<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut s: CacheStream<K, T, P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    ChangePipe.poll_changes(mut s.pipe)?
+}
+
 pub fn CacheStream.close<K, T, P: ?Discard + ClosePipe>(move s: CacheStream<K, T, P>) {
     let CacheStream { pipe, _k: _k, _t: _t } = s
     ClosePipe.close_pipe(move pipe)
@@ -322,11 +1924,79 @@ impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheStream<K, T, P> {
     }
 }
 
+impl<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>> ChangePipe<CacheChange<K, T>> for CacheStream<K, T, P> {
+    fn has_pending(s: CacheStream<K, T, P>) -> bool {
+        ChangePipe.has_pending(s.pipe)
+    }
+
+    fn poll_changes(mut s: CacheStream<K, T, P>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        ChangePipe.poll_changes(mut s.pipe)?
+    }
+}
+
 /// Connects to SourceCache and returns a fluent CacheStream ready for dot-chaining.
-pub fn SourceCache.stream<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+pub fn SourceCache.stream<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
     s: SourceCache<K, T>,
 ) -> CacheStream<K, T, CacheConnection<K, T>> fails { CollectionError } {
     CacheStream.from(s.connect()?)
+}
+
+pub fn CacheStream.remove_key<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ListStream<T, CacheRemoveKeyPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    ListStream { pipe: breactive.remove_key(move up), _marker: .None }
+}
+
+pub fn CacheStream.as_observable_list<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+>(
+    move s: CacheStream<K, T, P>,
+) -> ObservableListView<T, CacheRemoveKeyPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    ObservableListView.new(remove_key(move up))
+}
+
+pub fn CacheStream.change_key<
+    K,
+    DK: std.Clone + std.Storable,
+    T,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    KS: KeySelector<T, DK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: KS,
+) -> CacheStream<DK, T, ChangeKeyPipe<P, K, DK, T, ItemKeyToSourceKey<K, T, DK, KS>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.change_key(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.change_key_with_source_key<
+    K,
+    DK,
+    T,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    S: SourceKeyMapper<K, T, DK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: S,
+) -> CacheStream<DK, T, ChangeKeyPipe<P, K, DK, T, S>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.change_key_with_source_key(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.start_with_item<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move key: K,
+    move item: T,
+) -> CacheStream<K, T, CacheStartWithItemPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.start_with_item(move up, move key, move item), _k: .None, _t: .None }
 }
 
 pub fn CacheStream.filter<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>, F: Predicate<T>>(
@@ -343,6 +2013,75 @@ pub fn CacheStream.filter_fn<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
 ) -> CacheStream<K, T, CacheFilterPipe<P, K, T, FnPredicate<T>>> {
     let up: P = CacheStream.into_inner(move s)
     CacheStream { pipe: CacheFilterPipe.from_fn(move up, func), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.filter_map<K, T, U, P: ?Discard + ChangePipe<CacheChange<K, T>>, M: OwnedMapper<T, Option<U>>>(
+    move s: CacheStream<K, T, P>,
+    move mapper: M,
+) -> CacheStream<K, U, CacheFilterMapPipe<P, K, T, U, M>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheFilterMapPipe.new(move up, move mapper), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.filter_with_state<
+    K,
+    T,
+    S,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    SP: ?Discard + ValuePipe<S>,
+    F: StatePredicate<S, T>,
+>(
+    move s: CacheStream<K, T, P>,
+    move state_stream: ValueStream<S, SP>,
+    move predicate: F,
+) -> CacheStream<K, T, CacheFilterWithStatePipe<P, SP, K, S, T, F>> {
+    let up: P = CacheStream.into_inner(move s)
+    let sp: SP = ValueStream.into_inner(move state_stream)
+    CacheStream { pipe: CacheFilterWithStatePipe.new(move up, move sp, move predicate), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.where_reasons_are<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move reasons: Vec<CacheChangeReason>,
+) -> CacheStream<K, T, CacheWhereReasonsPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: cache_where_reasons_are(move up, move reasons), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.where_reasons_are_not<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move reasons: Vec<CacheChangeReason>,
+) -> CacheStream<K, T, CacheWhereReasonsPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: cache_where_reasons_are_not(move up, move reasons), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.suppress_refresh<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, CacheWhereReasonsPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: suppress_cache_refresh(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.treat_moves_as_remove_add<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, CacheTreatMovesAsRemoveAddPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: treat_cache_moves_as_remove_add(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.ensure_unique_keys<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, CacheEnsureUniqueKeysPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.ensure_unique_keys(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.ignore_same_value_update<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, CacheIgnoreSameValueUpdatePipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.ignore_same_value_update(move up), _k: .None, _t: .None }
 }
 
 pub fn CacheStream.transform<K, T, U, P: ?Discard + ChangePipe<CacheChange<K, T>>, M: OwnedMapper<T, U>>(
@@ -377,6 +2116,70 @@ pub fn CacheStream.sort_keyed_fn<K, T, P: ?Discard + ChangePipe<CacheChange<K, T
     CacheStream { pipe: CacheKeyedSortPipe.new(move up, FnComparer.new(func)), _k: .None, _t: .None }
 }
 
+pub fn CacheStream.sort_to_list<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>, C: Comparer<T>>(
+    move s: CacheStream<K, T, P>,
+    move comparer: C,
+) -> ListStream<T, CacheSortToListPipe<P, K, T, C>> {
+    let up: P = CacheStream.into_inner(move s)
+    ListStream { pipe: CacheSortToListPipe.new(move up, move comparer), _marker: .None }
+}
+
+pub fn CacheStream.sort_by_key<
+    K,
+    T,
+    SK: std.Ord,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    S: KeySelector<T, SK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: S,
+) -> ListStream<T, CacheSortByKeyToListPipe<P, K, T, SK, S>> {
+    let up: P = CacheStream.into_inner(move s)
+    ListStream { pipe: CacheSortByKeyToListPipe.new(move up, move selector), _marker: .None }
+}
+
+pub fn CacheStream.sort_by_key_descending<
+    K,
+    T,
+    SK: std.Ord,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    S: KeySelector<T, SK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: S,
+) -> ListStream<T, CacheSortByKeyToListPipe<P, K, T, SK, S>> {
+    let up: P = CacheStream.into_inner(move s)
+    ListStream { pipe: CacheSortByKeyToListPipe.new_descending(move up, move selector), _marker: .None }
+}
+
+pub fn CacheStream.sort_keyed_by_key<
+    K,
+    T,
+    SK: std.Ord,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    S: KeySelector<T, SK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: S,
+) -> CacheStream<K, T, CacheKeyedSortByKeyPipe<P, K, T, SK, S>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheKeyedSortByKeyPipe.new(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.sort_keyed_by_key_descending<
+    K,
+    T,
+    SK: std.Ord,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    S: KeySelector<T, SK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: S,
+) -> CacheStream<K, T, CacheKeyedSortByKeyPipe<P, K, T, SK, S>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: CacheKeyedSortByKeyPipe.new_descending(move up, move selector), _k: .None, _t: .None }
+}
+
 pub fn CacheStream.page<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
     move s: CacheStream<K, T, P>,
     req: PageRequest,
@@ -391,6 +2194,14 @@ pub fn CacheStream.virtualize<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>
 ) -> CacheStream<K, T, CacheVirtualKeyedPipe<P, K, T>> {
     let up: P = CacheStream.into_inner(move s)
     CacheStream { pipe: virtualize_keyed(move up, req), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.top<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>> + ClosePipe>(
+    move s: CacheStream<K, T, P>,
+    count: u64,
+) -> CacheStream<K, T, CacheVirtualKeyedPipe<P, K, T>> fails { CollectionError } {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: top_keyed(move up, count)?, _k: .None, _t: .None }
 }
 
 pub fn CacheStream.limit_size_to<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
@@ -409,11 +2220,512 @@ pub fn CacheStream.distinct<K, T, V, P: ?Discard + ChangePipe<CacheChange<K, T>>
     ListStream { pipe: CacheDistinctPipe.new(move up, move selector), _marker: .None }
 }
 
+pub fn CacheStream.group<K, T, GK, P: ?Discard + ChangePipe<CacheChange<K, T>>, KS: KeySelector<T, GK>>(
+    move s: CacheStream<K, T, P>,
+    move selector: KS,
+) -> CacheStream<GK, LiveCacheGroup<K, T, GK>, CacheGroupPipe<K, T, GK, P, KS>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: cache_group(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.group_immutable<K, T, GK, P: ?Discard + ChangePipe<CacheChange<K, T>>, KS: KeySelector<T, GK>>(
+    move s: CacheStream<K, T, P>,
+    move selector: KS,
+) -> CacheStream<GK, ImmutableCacheGroup<K, T, GK>, CacheImmutableGroupPipe<K, T, GK, P, KS>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: cache_group_immutable(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.group_by<K, T, GK, P: ?Discard + ChangePipe<CacheChange<K, T>>, KS: KeySelector<T, GK>>(
+    move s: CacheStream<K, T, P>,
+    move selector: KS,
+) -> ListStream<RayGroup<GK, T>, CacheGroupByPipe<K, T, GK, P, KS>> {
+    let up: P = CacheStream.into_inner(move s)
+    ListStream { pipe: cache_group_by(move up, move selector), _marker: .None }
+}
+
+pub fn CacheStream.group_with_key<
+    K,
+    T,
+    GK,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    KS: CacheKeyedGroupSelector<K, T, GK>,
+>(
+    move s: CacheStream<K, T, P>,
+    move selector: KS,
+) -> CacheStream<GK, LiveCacheGroup<K, T, GK>, CacheGroupWithKeyPipe<K, T, GK, P, KS>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.group_with_key(move up, move selector), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.watch<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move watch_key: K,
+) -> CacheStream<K, T, CacheStreamWatchPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: stream_watch(move up, move watch_key), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.watch_value<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move watch_key: K,
+) -> ValueStream<T, CacheStreamWatchValuePipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: stream_watch_value(move up, move watch_key), _marker: .None }
+}
+
+pub fn CacheStream.watch_optional<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move watch_key: K,
+) -> ValueStream<Option<T>, CacheStreamWatchOptionalPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: stream_watch_optional(move up, move watch_key), _marker: .None }
+}
+
+pub fn CacheStream.update_index<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, CacheUpdateIndexPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.update_index(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.start_with_empty<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, StartWithEmptyPipe<P, CacheChange<K, T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.start_with_empty(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.not_empty<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, NotEmptyPipe<P, CacheChange<K, T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.not_empty(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.skip_initial<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, SkipInitialPipe<P, CacheChange<K, T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.skip_initial(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.defer_until_loaded<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, DeferUntilLoadedPipe<P, CacheChange<K, T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.defer_until_loaded(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.batch_count<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    threshold: u64,
+) -> CacheStream<K, T, BatchCountPipe<P, CacheChange<K, T>>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: breactive.batch_count(move up, threshold), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.on_changes<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>, A: BatchAction<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move action: A,
+) -> CacheStream<K, T, OnChangesPipe<P, A>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: OnChangesPipe.new(move up, move action), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.for_each_change<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>, A: ChangeAction<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+    move action: A,
+) -> CacheStream<K, T, ForEachChangePipe<P, A>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: ForEachChangePipe.new(move up, move action), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.ref_count<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+>(
+    move s: CacheStream<K, T, P>,
+) -> CacheStream<K, T, CacheRefCountPipe<K, T, P>> {
+    let up: P = CacheStream.into_inner(move s)
+    CacheStream { pipe: ref_count_cache(move up), _k: .None, _t: .None }
+}
+
+pub fn CacheStream.collect_update_stats<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ValueStream<ChangeSummary, CacheDiagnosticsPipe<P, K, T>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: collect_cache_update_stats(move up), _marker: .None }
+}
+
+pub fn CacheStream.count<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ValueStream<u64, CacheCountPipe<P>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: CacheCountPipe.new<K, T, P>(move up), _marker: .None }
+}
+
+pub fn CacheStream.is_empty<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ValueStream<bool, CacheIsEmptyPipe<P>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: cache_is_empty<K, T, P>(move up), _marker: .None }
+}
+
+pub fn CacheStream.is_not_empty<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ValueStream<bool, CacheIsEmptyPipe<P>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: cache_is_not_empty<K, T, P>(move up), _marker: .None }
+}
+
+pub fn CacheStream.to_collection<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ValueStream<Vec<T>, CacheToCollectionPipe<K, T, P>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: cache_to_collection(move up), _marker: .None }
+}
+
+pub fn CacheStream.query_when_changed<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move s: CacheStream<K, T, P>,
+) -> ValueStream<CacheQuery<K, T>, CacheQueryPipe<K, T, P>> {
+    let up: P = CacheStream.into_inner(move s)
+    ValueStream { pipe: CacheQueryPipe.new(move up), _marker: .None }
+}
+
 pub fn CacheStream.as_observable_cache<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
     move s: CacheStream<K, T, P>,
 ) -> ObservableCacheView<K, T, P> {
     let up: P = CacheStream.into_inner(move s)
     ObservableCacheView.new(move up)
+}
+
+// ============================================================================
+// Fluent ValueStream<T, P> wrapper
+// ============================================================================
+
+/// Zero-cost fluent builder wrapping any scalar ValuePipe<T> for dot-chaining.
+pub linear struct ValueStream<T, P> {
+    priv pipe: P
+    priv _marker: Option<T>
+}
+
+pub fn ValueStream.from<T, P: ?Discard + ValuePipe<T>>(move pipe: P) -> ValueStream<T, P> {
+    ValueStream { pipe: move pipe, _marker: .None }
+}
+
+pub fn ValueStream.into_inner<T, P: ?Discard>(move s: ValueStream<T, P>) -> P {
+    let ValueStream { pipe, _marker: _m } = s
+    move pipe
+}
+
+pub fn ValueStream.has_pending<T, P: ?Discard + ValuePipe<T>>(s: ValueStream<T, P>) -> bool {
+    ValuePipe.has_pending(s.pipe)
+}
+
+pub fn ValueStream.poll_values<T, P: ?Discard + ValuePipe<T>>(
+    mut s: ValueStream<T, P>,
+) -> Vec<T> fails { ReactiveError } {
+    ValuePipe.poll_values(mut s.pipe)?
+}
+
+pub fn ValueStream.close<T, P: ?Discard + ClosePipe>(move s: ValueStream<T, P>) {
+    let ValueStream { pipe, _marker: _m } = s
+    ClosePipe.close_pipe(move pipe)
+}
+
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ValueStream<T, P> {
+    fn close_pipe(move s: ValueStream<T, P>) {
+        ValueStream.close(move s)
+    }
+}
+
+impl<T, P: ?Discard + ValuePipe<T>> ValuePipe<T> for ValueStream<T, P> {
+    fn has_pending(s: ValueStream<T, P>) -> bool {
+        ValuePipe.has_pending(s.pipe)
+    }
+
+    fn poll_values(mut s: ValueStream<T, P>) -> Vec<T> fails { ReactiveError } {
+        ValuePipe.poll_values(mut s.pipe)?
+    }
+}
+
+/// Subscribes to a Signal's values and returns a fluent ValueStream ready for dot-chaining.
+pub fn Signal.value_stream<T: std.Clone + std.Portable + std.Storable>(
+    s: Signal<T>,
+) -> ValueStream<T, SignalValueStream<T>> {
+    ValueStream.from(s.values())
+}
+
+/// Subscribes to a ReadSignal's values and returns a fluent ValueStream ready for dot-chaining.
+pub fn ReadSignal.value_stream<T: std.Clone + std.Portable + std.Storable>(
+    s: ReadSignal<T>,
+) -> ValueStream<T, SignalValueStream<T>> {
+    ValueStream.from(s.values())
+}
+
+/// Subscribes to an EventStream and returns a fluent ValueStream ready for dot-chaining.
+pub fn EventStream.value_stream<T: std.Portable>(
+    s: EventStream<T>,
+) -> ValueStream<T, EventMailbox<T>> {
+    ValueStream.from(s.subscribe())
+}
+
+pub fn ValueStream.filter<T, P: ?Discard + ValuePipe<T>, F: Predicate<T>>(
+    move s: ValueStream<T, P>,
+    move predicate: F,
+) -> ValueStream<T, FilterPipe<P, T, F>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: FilterPipe.new(move up, move predicate), _marker: .None }
+}
+
+pub fn ValueStream.filter_fn<T, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+    func: fn(T) -> bool,
+) -> ValueStream<T, FilterPipe<P, T, FnPredicate<T>>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: FilterPipe.from_fn(move up, func), _marker: .None }
+}
+
+pub fn ValueStream.filter_map<T, U, P: ?Discard + ValuePipe<T>, M: OwnedMapper<T, Option<U>>>(
+    move s: ValueStream<T, P>,
+    move mapper: M,
+) -> ValueStream<U, FilterMapPipe<P, T, U, M>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: FilterMapPipe.new(move up, move mapper), _marker: .None }
+}
+
+pub fn ValueStream.map<T, U, P: ?Discard + ValuePipe<T>, M: OwnedMapper<T, U>>(
+    move s: ValueStream<T, P>,
+    move mapper: M,
+) -> ValueStream<U, MapPipe<P, T, U, M>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: MapPipe.new(move up, move mapper), _marker: .None }
+}
+
+pub fn ValueStream.distinct_until_changed<T: std.Clone + std.Eq, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+) -> ValueStream<T, DistinctPipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: DistinctPipe.new(move up), _marker: .None }
+}
+
+pub fn ValueStream.distinct_until_changed_by<T: std.Clone, P: ?Discard + ValuePipe<T>, E: ValueEquality<T>>(
+    move s: ValueStream<T, P>,
+    move equal: E,
+) -> ValueStream<T, DistinctByPipe<P, T, E>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: DistinctByPipe.new(move up, move equal), _marker: .None }
+}
+
+pub fn ValueStream.skip<T, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+    count: u64,
+) -> ValueStream<T, SkipPipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: SkipPipe.new(move up, count), _marker: .None }
+}
+
+pub fn ValueStream.take<T, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+    count: u64,
+) -> ValueStream<T, TakePipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: TakePipe.new(move up, count), _marker: .None }
+}
+
+pub fn ValueStream.first<T, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+) -> ValueStream<T, TakePipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: TakePipe.first(move up), _marker: .None }
+}
+
+pub fn ValueStream.take_until<T, U, P: ?Discard + ValuePipe<T>, N: ?Discard + ValuePipe<U>>(
+    move s: ValueStream<T, P>,
+    move notifier: ValueStream<U, N>,
+) -> ValueStream<T, TakeUntilPipe<P, N, T, U>> {
+    let up: P = ValueStream.into_inner(move s)
+    let n: N = ValueStream.into_inner(move notifier)
+    ValueStream { pipe: TakeUntilPipe.new(move up, move n), _marker: .None }
+}
+
+pub fn ValueStream.scan<T, A: std.Clone, P: ?Discard + ValuePipe<T>, F: ValueAccumulator<A, T>>(
+    move s: ValueStream<T, P>,
+    move seed: A,
+    move accum: F,
+) -> ValueStream<A, ScanPipe<P, T, A, F>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: ScanPipe.new(move up, move seed, move accum), _marker: .None }
+}
+
+pub fn ValueStream.pairwise<T: std.Clone, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+) -> ValueStream<(T, T), PairwisePipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: PairwisePipe.new(move up), _marker: .None }
+}
+
+pub fn ValueStream.start_with<T, P: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P>,
+    move initial: T,
+) -> ValueStream<T, StartWithPipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: StartWithPipe.new(move up, move initial), _marker: .None }
+}
+
+pub fn ValueStream.merge<T, P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<T>>(
+    move s: ValueStream<T, P1>,
+    move other: ValueStream<T, P2>,
+) -> ValueStream<T, MergePipe<P1, P2, T>> {
+    let up: P1 = ValueStream.into_inner(move s)
+    let o: P2 = ValueStream.into_inner(move other)
+    ValueStream { pipe: MergePipe.new(move up, move o), _marker: .None }
+}
+
+pub fn ValueStream.combine_latest<
+    T: std.Clone,
+    U: std.Clone,
+    R,
+    P1: ?Discard + ValuePipe<T>,
+    P2: ?Discard + ValuePipe<U>,
+    C: ValueCombiner<T, U, R>,
+>(
+    move s: ValueStream<T, P1>,
+    move other: ValueStream<U, P2>,
+    move combiner: C,
+) -> ValueStream<R, CombineLatestPipe<P1, P2, T, U, R, C>> {
+    let up: P1 = ValueStream.into_inner(move s)
+    let o: P2 = ValueStream.into_inner(move other)
+    ValueStream { pipe: CombineLatestPipe.new(move up, move o, move combiner), _marker: .None }
+}
+
+pub fn ValueStream.with_latest_from<
+    T,
+    U: std.Clone,
+    R,
+    P1: ?Discard + ValuePipe<T>,
+    P2: ?Discard + ValuePipe<U>,
+    C: ValueCombiner<T, U, R>,
+>(
+    move s: ValueStream<T, P1>,
+    move other: ValueStream<U, P2>,
+    move combiner: C,
+) -> ValueStream<R, WithLatestFromPipe<P1, P2, T, U, R, C>> {
+    let up: P1 = ValueStream.into_inner(move s)
+    let o: P2 = ValueStream.into_inner(move other)
+    ValueStream { pipe: WithLatestFromPipe.new(move up, move o, move combiner), _marker: .None }
+}
+
+// Option ValueStream combinators
+pub fn ValueStream.filter_some<T, P: ?Discard + ValuePipe<Option<T>>>(
+    move s: ValueStream<Option<T>, P>,
+) -> ValueStream<T, FilterSomePipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: FilterSomePipe.new(move up), _marker: .None }
+}
+
+pub fn ValueStream.map_some<T, U, P: ?Discard + ValuePipe<Option<T>>, M: OwnedMapper<T, U>>(
+    move s: ValueStream<Option<T>, P>,
+    move mapper: M,
+) -> ValueStream<Option<U>, MapSomePipe<P, T, U, M>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: MapSomePipe.new(move up, move mapper), _marker: .None }
+}
+
+pub fn ValueStream.unwrap_or<T, P: ?Discard + ValuePipe<Option<T>>>(
+    move s: ValueStream<Option<T>, P>,
+    move fallback: T,
+) -> ValueStream<T, UnwrapOrPipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: UnwrapOrPipe.new(move up, move fallback), _marker: .None }
+}
+
+pub fn ValueStream.unwrap_or_default<T, P: ?Discard + ValuePipe<Option<T>>>(
+    move s: ValueStream<Option<T>, P>,
+) -> ValueStream<T, UnwrapOrDefaultPipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: UnwrapOrDefaultPipe.new(move up), _marker: .None }
+}
+
+pub fn ValueStream.convert_or<
+    T,
+    U,
+    P: ?Discard + ValuePipe<Option<T>>,
+    M: OwnedMapper<T, U>,
+    F: ValueSupplier<U>,
+>(
+    move s: ValueStream<Option<T>, P>,
+    move mapper: M,
+    move fallback: F,
+) -> ValueStream<U, ConvertOrPipe<P, T, U, M, F>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: breactive.convert_or(move up, move mapper, move fallback), _marker: .None }
+}
+
+pub fn ValueStream.or_else_option<
+    T,
+    P: ?Discard + ValuePipe<Option<T>>,
+    F: ValueSupplier<Option<T>>,
+>(
+    move s: ValueStream<Option<T>, P>,
+    move fallback: F,
+) -> ValueStream<Option<T>, OrElseOptionPipe<P, T, F>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: breactive.or_else_option(move up, move fallback), _marker: .None }
+}
+
+pub fn ValueStream.on_some<
+    T,
+    P: ?Discard + ValuePipe<Option<T>>,
+    A: ValueAction<T>,
+    NA: EmptyAction,
+>(
+    move s: ValueStream<Option<T>, P>,
+    move action: A,
+    move none_action: NA,
+) -> ValueStream<Option<T>, OnSomePipe<P, T, A, NA>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: breactive.on_some(move up, move action, move none_action), _marker: .None }
+}
+
+pub fn ValueStream.on_none<
+    T,
+    P: ?Discard + ValuePipe<Option<T>>,
+    A: EmptyAction,
+    SA: ValueAction<T>,
+>(
+    move s: ValueStream<Option<T>, P>,
+    move action: A,
+    move some_action: SA,
+) -> ValueStream<Option<T>, OnNonePipe<P, T, A, SA>> {
+    let up: P = ValueStream.into_inner(move s)
+    ValueStream { pipe: breactive.on_none(move up, move action, move some_action), _marker: .None }
+}
+
+// Diff bridges from ValueStream -> ListStream / CacheStream
+pub fn ValueStream.edit_diff_list<T, P: ?Discard + ValuePipe<Vec<T>>>(
+    move s: ValueStream<Vec<T>, P>,
+) -> ListStream<T, ListEditDiffPipe<P, T>> {
+    let up: P = ValueStream.into_inner(move s)
+    ListStream { pipe: breactive.edit_diff_list(move up), _marker: .None }
+}
+
+pub fn ValueStream.edit_diff<K, T, P: ?Discard + ValuePipe<Vec<T>>, KS: KeySelector<T, K>>(
+    move s: ValueStream<Vec<T>, P>,
+    move key_selector: KS,
+) -> CacheStream<K, T, CacheEditDiffPipe<P, K, T, KS>> {
+    let up: P = ValueStream.into_inner(move s)
+    CacheStream { pipe: breactive.edit_diff(move up, move key_selector), _k: .None, _t: .None }
+}
+
+pub fn ValueStream.edit_diff_optional<K, T, P: ?Discard + ValuePipe<Option<T>>, KS: KeySelector<T, K>>(
+    move s: ValueStream<Option<T>, P>,
+    move key_selector: KS,
+) -> CacheStream<K, T, OptionalCacheEditDiffPipe<P, K, T, KS>> {
+    let up: P = ValueStream.into_inner(move s)
+    CacheStream { pipe: breactive.edit_diff_optional(move up, move key_selector), _k: .None, _t: .None }
 }
 
 // ============================================================================

@@ -1,0 +1,750 @@
+namespace breactive
+
+@derive(Copy, Eq, Show)
+priv struct RegItem {
+    id: u64
+    tag: u64
+}
+
+priv fn reg_item_id(r: RegItem) -> u64 { r.id }
+priv fn reg_item_same_id(a: RegItem, b: RegItem) -> bool { a.id == b.id }
+
+@derive(Copy)
+priv struct RegKeySel {
+    _unused: u8
+}
+
+impl KeySelector<RegItem, u64> for RegKeySel {
+    fn key(_s: RegKeySel, item: RegItem) -> u64 {
+        item.id
+    }
+}
+
+@derive(Copy)
+priv struct RegIdEq {
+    _unused: u8
+}
+
+impl ValueEquality<RegItem> for RegIdEq {
+    fn same(_s: RegIdEq, a: RegItem, b: RegItem) -> bool {
+        a.id == b.id
+    }
+}
+
+// ============================================================================
+// Task 1: SourceLock LockPolicy, on_next_release_notify & Bug #19 deferred resumes
+// ============================================================================
+
+test "reg_source_lock_policy_and_release_waiters" {
+    let lock: SourceLock<u64> = SourceLock.new_with_policy(10u64, .NonBlocking)
+    defer lock.close()
+    assert lock.policy() == .NonBlocking
+    assert !lock.has_release_request()
+    assert lock.release_waiter_count() == 0
+
+    // on_next_release_notify runs immediately when lock is free
+    let ran_now: bool = false
+    let immediate: bool = lock.on_next_release_notify { => ran_now = true }
+    assert immediate
+    assert ran_now
+    assert !lock.has_release_request()
+
+    // While held, on_next_release_notify defers and arms release_waiters
+    let deferred_flag: bool = false
+    let val: u64 = lock.with_lock { mut st =>
+        let nested: Result<u64, CollectionError> = try { lock.with_lock({ mut inner => inner })? }
+        assert nested == .Err(.NestedUpdate)
+        let ran_inside: bool = lock.on_next_release_notify { => deferred_flag = true }
+        assert !ran_inside
+        assert lock.has_release_request()
+        assert lock.release_waiter_count() == 1
+        st += 5
+        st
+    }?
+    assert val == 15
+    assert !deferred_flag
+    assert lock.has_release_request()
+    assert lock.take_release_request()
+    assert !lock.has_release_request()
+    assert lock.release_waiter_count() == 0
+
+    // SourceList & SourceCache lock policy wiring
+    let list: SourceList<u64> = SourceList.with_lock_policy([1u64, 2u64], .NonBlocking)
+    defer list.close()
+    assert list.lock_policy() == .NonBlocking
+    assert list.items()? == [1, 2]
+
+    let list2: SourceList<u64> = SourceList.new_with_policy([3u64], .Blocking)
+    defer list2.close()
+    assert list2.lock_policy() == .Blocking
+
+    let cache: SourceCache<u64, RegItem> = SourceCache.with_lock_policy<u64, RegItem>(.NonBlocking)
+    defer cache.close()
+    assert cache.lock_policy() == .NonBlocking
+
+    let cache2: SourceCache<u64, RegItem> = SourceCache.new_with_policy<u64, RegItem>(.Blocking)
+    defer cache2.close()
+    assert cache2.lock_policy() == .Blocking
+}
+
+test "reg_bug19_source_list_deferred_resume_flushed_on_read_and_lock_exits" {
+    // Case 1: suspension guard resumed inside SourceList.read() flushes immediately when read exits
+    let list: SourceList<u64> = SourceList.new([1u64])
+    defer list.close()
+    let live: ListChangesPipe<u64> = list.changes()
+    defer live.close()
+
+    let guard: ListNotificationSuspension<u64> = list.suspend_notifications()?
+    let _p = list.push(2) ?? ChangeSet.empty<ListChange<u64>>(0)
+    assert !ChangePipe.has_pending(live)
+
+    let guard_ch: std.sync.Channel<ListNotificationSuspension<u64>> = std.sync.Channel.new<ListNotificationSuspension<u64>>(1)
+    match guard_ch.try_send(move guard) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+    let seen_len: u64 = list.read { xs =>
+        if guard_ch.try_recv() is .Ok(g) {
+            // Re-entrant resume fails NestedUpdate internally and defers to read's unlock
+            g.close()
+        }
+        xs.len()
+    } ?? 0
+    std.sync.Channel.close_drain(move guard_ch) { move g => g.close() }
+    assert seen_len == 2
+    // Must ALREADY be flushed when read() returned — no extra edit required!
+    assert ChangePipe.has_pending(live)
+    let batches: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut live)?
+    assert batches.len() == 1
+    assert batches[0].changes == [.Add { index: 1, item: 2 }]
+
+    // Case 2: suspension guard resumed during connect_with_hooks after_subscribe + flushed on connect lock exit
+    let guard2: ListNotificationSuspension<u64> = list.suspend_notifications()?
+    let _p2 = list.push(3) ?? ChangeSet.empty<ListChange<u64>>(0)
+    assert !ChangePipe.has_pending(live)
+    let g2_ch: std.sync.Channel<ListNotificationSuspension<u64>> = std.sync.Channel.new<ListNotificationSuspension<u64>>(1)
+    match g2_ch.try_send(move guard2) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+    let conn_res: Result<ListConnection<u64>, CollectionError> = try {
+        list.connect_with_hooks(
+            { =>
+                // Keep suspended while snapshot runs, then queue deferred resume during a read
+                let _n: u64 = list.read { xs =>
+                    if g2_ch.try_recv() is .Ok(g) { g.close() }
+                    xs.len()
+                } ?? 0
+            },
+            { => {} },
+        )?
+    }
+    std.sync.Channel.close_drain(move g2_ch) { move g => g.close() }
+    let conn: ListConnection<u64> = conn_res?
+    defer conn.close()
+    assert ChangePipe.has_pending(live)
+    let b2: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut live)?
+    assert b2.len() == 1
+    assert b2[0].changes == [.Add { index: 2, item: 3 }]
+    let conn_b: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut conn)?
+    assert conn_b.len() == 1
+    assert conn_b[0].changes == [.AddRange { index: 0, items: [1, 2, 3] }]
+}
+
+test "reg_bug19_source_cache_deferred_resume_flushed_on_read_and_lock_exits" {
+    let cache: SourceCache<u64, RegItem> = SourceCache.new<u64, RegItem>()
+    defer cache.close()
+    let live: CacheChangesPipe<u64, RegItem> = cache.changes()
+    defer live.close()
+    let watch1: CacheWatchConnection<u64, RegItem> = cache.watch(1)?
+    defer watch1.close()
+
+    let guard: CacheNotificationSuspension<u64, RegItem> = cache.suspend_notifications()?
+    let _a = cache.add_or_update_key(1, RegItem { id: 1, tag: 10 }) ?? ChangeSet.empty<CacheChange<u64, RegItem>>(0)
+    assert !ChangePipe.has_pending(live)
+    assert !ChangePipe.has_pending(watch1)
+
+    let guard_ch: std.sync.Channel<CacheNotificationSuspension<u64, RegItem>> = std.sync.Channel.new<CacheNotificationSuspension<u64, RegItem>>(1)
+    match guard_ch.try_send(move guard) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+    let seen_count: u64 = cache.read { v =>
+        if guard_ch.try_recv() is .Ok(g) {
+            g.close()
+        }
+        v.count()
+    } ?? 0
+    std.sync.Channel.close_drain(move guard_ch) { move g => g.close() }
+    assert seen_count == 1
+    // Flushed immediately on read() lock exit to BOTH changes() and watch()!
+    assert ChangePipe.has_pending(live)
+    assert ChangePipe.has_pending(watch1)
+    let live_b: Vec<ChangeSet<CacheChange<u64, RegItem>>> = ChangePipe.poll_changes(mut live)?
+    assert live_b.len() == 1
+    let watch_b: Vec<ChangeSet<CacheChange<u64, RegItem>>> = ChangePipe.poll_changes(mut watch1)?
+    assert watch_b.len() == 1
+}
+
+// ============================================================================
+// Task 2: Bug #12 (CacheWatchOptionalPipe dedup), Bug #13 (move_key bounds),
+//         refresh_key_with, and SourceCache convenience methods
+// ============================================================================
+
+test "reg_bug12_watch_optional_dedups_equal_values_across_batches" {
+    let cache: SourceCache<u64, RegItem> = SourceCache.new<u64, RegItem>()
+    defer cache.close()
+    let _ = cache.add_or_update_key(1, RegItem { id: 1, tag: 10 })?
+    let _ = cache.add_or_update_key(2, RegItem { id: 2, tag: 20 })?
+
+    let wopt: CacheWatchOptionalPipe<u64, RegItem> = cache.watch_optional(1, true)?
+    defer wopt.close()
+    assert wopt.poll_options() == [.Some(RegItem { id: 1, tag: 10 })]
+
+    // Refresh with same value -> suppressed
+    let _ = cache.refresh_key(1)?
+    assert wopt.poll_options().is_empty()
+
+    // Move key -> suppressed
+    let _ = cache.move_key(1, 1)?
+    assert wopt.poll_options().is_empty()
+
+    // Unconditional upsert with equal value -> suppressed
+    let _ = cache.add_or_update_key(1, RegItem { id: 1, tag: 10 })?
+    assert wopt.poll_options().is_empty()
+
+    // Upsert with distinct value -> emitted
+    let _ = cache.add_or_update_key(1, RegItem { id: 1, tag: 11 })?
+    assert wopt.poll_options() == [.Some(RegItem { id: 1, tag: 11 })]
+
+    // Remove -> emits None
+    let _ = cache.remove_key(1)?
+    assert wopt.poll_options() == [.None]
+
+    // Add + remove in same batch (final presence None == previous None) -> suppressed
+    let _ = cache.edit { mut u =>
+        u.add_or_update_key(1, RegItem { id: 1, tag: 99 })
+        let _rm: Option<RegItem> = u.remove_key(1)
+    }?
+    assert wopt.poll_options().is_empty()
+
+    // Re-add -> emits Some
+    let _ = cache.add_or_update_key(1, RegItem { id: 1, tag: 42 })?
+    assert wopt.poll_options() == [.Some(RegItem { id: 1, tag: 42 })]
+
+    // Initially missing key with initial_none_when_missing = true
+    let wmissing: CacheWatchOptionalPipe<u64, RegItem> = cache.watch_optional(77, true)?
+    defer wmissing.close()
+    assert wmissing.poll_options() == [.None]
+    let _ = cache.edit { mut u =>
+        u.add_or_update_key(77, RegItem { id: 77, tag: 1 })
+        let _rm: Option<RegItem> = u.remove_key(77)
+    }?
+    assert wmissing.poll_options().is_empty()
+    let _ = cache.add_or_update_key(77, RegItem { id: 77, tag: 2 })?
+    assert wmissing.poll_options() == [.Some(RegItem { id: 77, tag: 2 })]
+}
+
+test "reg_bug13_cache_updater_move_key_out_of_range_returns_false" {
+    let cache: SourceCache<u64, RegItem> = SourceCache.from_items([
+        RegItem { id: 1, tag: 10 },
+        RegItem { id: 2, tag: 20 },
+        RegItem { id: 3, tag: 30 },
+    ], reg_item_id)
+    defer cache.close()
+    assert cache.version()? == 0
+    assert cache.keys()? == [1, 2, 3]
+
+    let moved_oob: bool = true
+    let moved_missing: bool = true
+    let moved_same: bool = false
+    let batch_noop: ChangeSet<CacheChange<u64, RegItem>> = cache.edit { mut u =>
+        moved_oob = u.move_key(1, 3)
+        let moved_far: bool = u.move_key(1, 999)
+        assert !moved_far
+        moved_missing = u.move_key(99, 0)
+        moved_same = u.move_key(2, 1)
+    }?
+    assert !moved_oob
+    assert !moved_missing
+    assert moved_same
+    assert batch_noop.is_empty()
+    assert cache.version()? == 0
+    assert cache.keys()? == [1, 2, 3]
+
+    // Valid move succeeds and emits Move
+    let moved_ok: bool = false
+    let batch_mv: ChangeSet<CacheChange<u64, RegItem>> = cache.edit { mut u =>
+        moved_ok = u.move_key(1, 2)
+    }?
+    assert moved_ok
+    assert batch_mv.len() == 1
+    assert batch_mv.changes[0].reason() == .Move
+    assert cache.keys()? == [2, 3, 1]
+}
+
+test "reg_cache_refresh_key_with_and_convenience_methods" {
+    let cache: SourceCache<u64, RegItem> = SourceCache.from_items([
+        RegItem { id: 1, tag: 10 },
+        RegItem { id: 2, tag: 20 },
+    ], reg_item_id)
+    defer cache.close()
+    assert cache.count()? == 2
+    assert cache.version()? == 0
+
+    // refresh_key_with updates stored item in place and emits Refresh with new value
+    let r_miss: bool = true
+    let r_hit: bool = false
+    let rb: ChangeSet<CacheChange<u64, RegItem>> = cache.edit { mut u =>
+        r_miss = u.refresh_key_with(99, RegItem { id: 99, tag: 0 })
+        r_hit = u.refresh_key_with(1, RegItem { id: 1, tag: 15 })
+    }?
+    assert !r_miss
+    assert r_hit
+    assert rb.len() == 1
+    assert rb.changes[0] == .Refresh { key: 1, current: RegItem { id: 1, tag: 15 }, current_index: .Some(0) }
+    assert cache.lookup(1)? == .Some(RegItem { id: 1, tag: 15 })
+
+    // SourceCache.add_or_update_range_by skips equal-by-id item and adds new item
+    let b_range: ChangeSet<CacheChange<u64, RegItem>> = cache.add_or_update_range_by(
+        [RegItem { id: 1, tag: 999 }, RegItem { id: 3, tag: 30 }],
+        reg_item_id,
+        reg_item_same_id,
+    )?
+    assert b_range.len() == 1
+    assert cache.lookup(1)? == .Some(RegItem { id: 1, tag: 15 })
+    assert cache.lookup(3)? == .Some(RegItem { id: 3, tag: 30 })
+
+    // SourceCache.refresh_item & refresh_items
+    let b_ri: ChangeSet<CacheChange<u64, RegItem>> = cache.refresh_item(RegItem { id: 2, tag: 0 }, reg_item_id)?
+    assert b_ri.len() == 1
+    assert b_ri.changes[0].reason() == .Refresh
+
+    let b_ris: ChangeSet<CacheChange<u64, RegItem>> = cache.refresh_items(
+        [RegItem { id: 1, tag: 0 }, RegItem { id: 3, tag: 0 }, RegItem { id: 99, tag: 0 }],
+        reg_item_id,
+    )?
+    assert b_ris.len() == 2
+
+    // SourceCache.remove_item & remove_items
+    let b_rm1: ChangeSet<CacheChange<u64, RegItem>> = cache.remove_item(RegItem { id: 2, tag: 0 }, reg_item_id)?
+    assert b_rm1.len() == 1
+    assert !cache.contains_key(2)?
+
+    let b_rms: ChangeSet<CacheChange<u64, RegItem>> = cache.remove_items(
+        [RegItem { id: 1, tag: 0 }, RegItem { id: 3, tag: 0 }],
+        reg_item_id,
+    )?
+    assert b_rms.len() == 2
+    assert cache.is_empty()?
+}
+
+// ============================================================================
+// Task 3: Bug #21 KeyedChangeHub O(B) bucketed routing, Clear fan-out, cleanup
+// ============================================================================
+
+test "reg_bug21_keyed_delivery_bucketed_routing_clear_and_cleanup" {
+    let hub: KeyedChangeHub<u64, u64> = KeyedChangeHub.new<u64, u64>()
+    defer hub.close()
+
+    // Register 200 distinct keys plus a duplicate watcher on key 42
+    let mailboxes: Vec<KeyedMailbox<u64, u64>> = Vec.new_linear<KeyedMailbox<u64, u64>>()
+    for k in 0u64..200u64 {
+        mailboxes.push_linear(hub.subscribe(k))
+    }
+    let dup42: KeyedMailbox<u64, u64> = hub.subscribe(42)
+
+    let snap0: KeyedDeliverySnapshot = hub.snapshot()
+    assert snap0.active_subscribers == 201
+    assert snap0.active_buckets == 200
+
+    // Publish a segmented batch touching keys 42 (twice), 199, and unwatched key 999
+    let seg1: VersionSegment<CacheChange<u64, u64>> = VersionSegment.new(5, [
+        .Add { key: 42, current: 100, current_index: .Some(0) },
+        .Add { key: 999, current: 999, current_index: .Some(1) },
+    ])
+    let seg2: VersionSegment<CacheChange<u64, u64>> = VersionSegment.new(6, [
+        .Update { key: 42, current: 200, previous: 100, current_index: .Some(0), previous_index: .Some(0) },
+        .Add { key: 199, current: 300, current_index: .Some(2) },
+    ])
+    let routed: u64 = hub.publish(VersionedChangeSet.segmented([move seg1, move seg2], 6))
+    assert routed == 2
+
+    // Both watchers on key 42 receive segmented batch with versions [5, 6]
+    let m42_b: Option<VersionedChangeSet<CacheChange<u64, u64>>> = mailboxes[42].pop()
+    let dup_b: Option<VersionedChangeSet<CacheChange<u64, u64>>> = dup42.pop()
+    assert m42_b is .Some(_)
+    assert dup_b is .Some(_)
+    if m42_b is .Some(v) {
+        assert v.change_set.changes.len() == 2
+        assert v.change_version_at(0) == 5
+        assert v.change_version_at(1) == 6
+    }
+    if dup_b is .Some(v) {
+        assert v.change_set.changes.len() == 2
+        assert v.change_version_at(0) == 5
+        assert v.change_version_at(1) == 6
+    }
+    assert mailboxes[199].pop() is .Some(_)
+    assert !mailboxes[0].has_pending()
+    assert !mailboxes[100].has_pending()
+
+    // Clear with explicit entries routes only to watched entries present in previous
+    let clr_routed: u64 = hub.publish(VersionedChangeSet.new(ChangeSet.new([
+        .Clear { previous: [CacheEntry.new(7u64, 70u64), CacheEntry.new(500u64, 5000u64)] },
+    ], 7)))
+    assert clr_routed == 1
+    assert mailboxes[7].pop() is .Some(_)
+    assert !mailboxes[8].has_pending()
+
+    // Clear with empty previous fans out to all active buckets
+    let empty_clr_routed: u64 = hub.publish(VersionedChangeSet.new(ChangeSet.new([
+        .Clear { previous: [] },
+    ], 8)))
+    assert empty_clr_routed == 200
+    assert dup42.pop() is .Some(_)
+    assert mailboxes[0].pop() is .Some(_)
+
+    // Unsubscribe dup42 -> bucket 42 still exists (1 subscriber left)
+    dup42.close()
+    let snap1: KeyedDeliverySnapshot = hub.snapshot()
+    assert snap1.active_subscribers == 200
+    assert snap1.active_buckets == 200
+
+    // Close all remaining mailboxes -> buckets and subscribers both return to 0
+    Vec.drain_with(move mailboxes) { move mb => mb.close() }
+    let snap2: KeyedDeliverySnapshot = hub.snapshot()
+    assert snap2.active_subscribers == 0
+    assert snap2.active_buckets == 0
+    assert !hub.has_watchers()
+}
+
+// ============================================================================
+// Task 4: CacheSnapshotDiffer duplicate-key first-position & 6 Layer B edit_diff* pipes
+// ============================================================================
+
+test "reg_cache_snapshot_differ_duplicate_key_keeps_first_position_last_value" {
+    let differ: CacheSnapshotDiffer<u64, RegItem> = CacheSnapshotDiffer.new<u64, RegItem>()
+    let b1: Option<ChangeSet<CacheChange<u64, RegItem>>> = differ.diff([
+        RegItem { id: 1, tag: 10 },
+        RegItem { id: 2, tag: 20 },
+        RegItem { id: 1, tag: 99 },
+    ], reg_item_id)
+    assert b1 is .Some(_)
+    if b1 is .Some(cs) {
+        let items: Map<u64, RegItem> = Map.new<u64, RegItem>()
+        let order: KeyOrder<u64> = KeyOrder.new<u64>()
+        apply_cache_changes(mut items, mut order, cs.changes.view_of())
+        // First occurrence's position (index 0) with last occurrence's value (tag 99)
+        assert order.to_vec() == [1, 2]
+        assert items.get_cloned(1) == .Some(RegItem { id: 1, tag: 99 })
+        assert items.get_cloned(2) == .Some(RegItem { id: 2, tag: 20 })
+    }
+    // Identical canonical snapshot produces no changes
+    assert differ.diff([
+        RegItem { id: 1, tag: 99 },
+        RegItem { id: 2, tag: 20 },
+    ], reg_item_id) is .None
+}
+
+test "reg_layer_b_edit_diff_pipes_all_six" {
+    // 1. ListEditDiffPipe (edit_diff_list)
+    let lp_src: VecValuePipe<Vec<u64>> = VecValuePipe.from_vec([[1u64, 2u64], [1u64, 2u64], [1u64, 3u64]])
+    let lp: ListEditDiffPipe<VecValuePipe<Vec<u64>>, u64> = edit_diff_list(move lp_src)
+    assert ChangePipe.has_pending(lp)
+    let lb: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut lp) ?? []
+    let _lp_back: VecValuePipe<Vec<u64>> = lp.into_upstream()
+    assert lb.len() == 2
+    assert lb[1].changes == [.Replace { index: 1, old: 2, new: 3 }]
+
+    // 2. ListEditDiffByPipe (edit_diff_list_by)
+    let lbp_src: VecValuePipe<Vec<RegItem>> = VecValuePipe.from_vec([
+        [RegItem { id: 1, tag: 1 }],
+        [RegItem { id: 1, tag: 99 }],
+        [RegItem { id: 1, tag: 99 }, RegItem { id: 2, tag: 2 }],
+    ])
+    let lbp: ListEditDiffByPipe<VecValuePipe<Vec<RegItem>>, RegItem, RegIdEq> = edit_diff_list_by(move lbp_src, RegIdEq { _unused: 0 })
+    let lbb: Vec<ChangeSet<ListChange<RegItem>>> = ChangePipe.poll_changes(mut lbp) ?? []
+    let _lbp_back: VecValuePipe<Vec<RegItem>> = lbp.into_upstream()
+    // Second snapshot suppressed because same id
+    assert lbb.len() == 2
+
+    // 3. CacheEditDiffPipe (edit_diff)
+    let cp_src: VecValuePipe<Vec<RegItem>> = VecValuePipe.from_vec([
+        [RegItem { id: 1, tag: 10 }, RegItem { id: 2, tag: 20 }],
+        [RegItem { id: 1, tag: 10 }, RegItem { id: 2, tag: 25 }],
+    ])
+    let cp: CacheEditDiffPipe<VecValuePipe<Vec<RegItem>>, u64, RegItem, RegKeySel> = edit_diff(move cp_src, RegKeySel { _unused: 0 })
+    let cb: Vec<ChangeSet<CacheChange<u64, RegItem>>> = ChangePipe.poll_changes(mut cp) ?? []
+    let _cp_back: VecValuePipe<Vec<RegItem>> = cp.into_upstream()
+    assert cb.len() == 2
+    assert cb[1].changes.len() == 1
+    assert cb[1].changes[0].reason() == .Update
+
+    // 4. CacheEditDiffByPipe (edit_diff_by)
+    let cbp_src: VecValuePipe<Vec<RegItem>> = VecValuePipe.from_vec([
+        [RegItem { id: 1, tag: 10 }],
+        [RegItem { id: 1, tag: 99 }],
+    ])
+    let cbp: CacheEditDiffByPipe<VecValuePipe<Vec<RegItem>>, u64, RegItem, RegKeySel, RegIdEq> = edit_diff_by(
+        move cbp_src,
+        RegKeySel { _unused: 0 },
+        RegIdEq { _unused: 0 },
+    )
+    let cbb: Vec<ChangeSet<CacheChange<u64, RegItem>>> = ChangePipe.poll_changes(mut cbp) ?? []
+    let _cbp_back: VecValuePipe<Vec<RegItem>> = cbp.into_upstream()
+    assert cbb.len() == 1
+
+    // 5. OptionalCacheEditDiffPipe (edit_diff_optional)
+    let op_src: VecValuePipe<Option<RegItem>> = VecValuePipe.from_vec([
+        .None,
+        .Some(RegItem { id: 1, tag: 10 }),
+        .Some(RegItem { id: 1, tag: 10 }),
+        .Some(RegItem { id: 1, tag: 12 }),
+        .None,
+    ])
+    let op: OptionalCacheEditDiffPipe<VecValuePipe<Option<RegItem>>, u64, RegItem, RegKeySel> = edit_diff_optional(
+        move op_src,
+        RegKeySel { _unused: 0 },
+    )
+    let ob: Vec<ChangeSet<CacheChange<u64, RegItem>>> = ChangePipe.poll_changes(mut op) ?? []
+    let _op_back: VecValuePipe<Option<RegItem>> = op.into_upstream()
+    assert ob.len() == 3
+    assert ob[0].changes[0].reason() == .Add
+    assert ob[1].changes[0].reason() == .Update
+    assert ob[2].changes[0].reason() == .Remove
+
+    // 6. OptionalCacheEditDiffByPipe (edit_diff_optional_by)
+    let obp_src: VecValuePipe<Option<RegItem>> = VecValuePipe.from_vec([
+        .Some(RegItem { id: 1, tag: 10 }),
+        .Some(RegItem { id: 1, tag: 999 }),
+        .Some(RegItem { id: 2, tag: 20 }),
+    ])
+    let obp: OptionalCacheEditDiffByPipe<VecValuePipe<Option<RegItem>>, u64, RegItem, RegKeySel, RegIdEq> = edit_diff_optional_by(
+        move obp_src,
+        RegKeySel { _unused: 0 },
+        RegIdEq { _unused: 0 },
+    )
+    let obb: Vec<ChangeSet<CacheChange<u64, RegItem>>> = ChangePipe.poll_changes(mut obp) ?? []
+    let _obp_back: VecValuePipe<Option<RegItem>> = obp.into_upstream()
+    assert obb.len() == 2
+    assert obb[1].changes.len() == 2
+}
+
+// ============================================================================
+// Task 5: ListDiagnosticsPipe & CacheDiagnosticsPipe (collect_*_update_stats)
+// ============================================================================
+
+test "reg_diagnostics_pipes_list_and_cache_rust_semantics" {
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    defer list.close()
+    let lstats: ListDiagnosticsPipe<ListChangesPipe<u64>, u64> = collect_list_update_stats(list.changes())
+    assert lstats.current_summary().index == -1
+    assert lstats.evals() == 0
+
+    let _ = list.edit { mut u =>
+        u.add_range([10, 20, 30])
+        let _old = u.replace(0, 11)
+    } ?? ChangeSet.empty<ListChange<u64>>(0)
+    let _ = list.edit { mut u =>
+        let _mv = u.move_item(0, 2)
+        let _rf = u.refresh(1)
+        let _rm = u.remove_range(0, 2)
+    } ?? ChangeSet.empty<ListChange<u64>>(0)
+    let _ = list.clear() ?? ChangeSet.empty<ListChange<u64>>(0)
+
+    assert ValuePipe.has_pending(lstats)
+    let lsums: Vec<ChangeSummary> = ValuePipe.poll_values(mut lstats) catch {
+        _ => { assert false; [] }
+    }
+    let lstats_evals: u64 = lstats.evals()
+    lstats.into_upstream().close()
+    assert lsums.len() == 3
+    // Batch 0: AddRange(3) + Replace(1) => count=2 records, adds=3, updates=1
+    assert lsums[0].index == 0
+    assert lsums[0].latest.adds == 3
+    assert lsums[0].latest.updates == 1
+    assert lsums[0].latest.count == 2
+    assert lsums[0].overall.count == 2
+    // Batch 1: Move(1) + Refresh(1) + RemoveRange(2) => count=3 records
+    assert lsums[1].index == 1
+    assert lsums[1].latest.moves == 1
+    assert lsums[1].latest.refreshes == 1
+    assert lsums[1].latest.removes == 2
+    assert lsums[1].latest.count == 3
+    assert lsums[1].overall.adds == 3
+    assert lsums[1].overall.removes == 2
+    assert lsums[1].overall.count == 5
+    // Batch 2: Clear(1 remaining item) => count=1 record, removes=1
+    assert lsums[2].index == 2
+    assert lsums[2].latest.removes == 1
+    assert lsums[2].latest.count == 1
+    assert lsums[2].overall.removes == 3
+    assert lsums[2].overall.count == 6
+    assert lstats_evals == 3
+
+    let cache: SourceCache<u64, RegItem> = SourceCache.new<u64, RegItem>()
+    defer cache.close()
+    let cstats: CacheDiagnosticsPipe<CacheChangesPipe<u64, RegItem>, u64, RegItem> = collect_cache_update_stats(cache.changes())
+    assert cstats.current_summary().index == -1
+
+    let _ = cache.edit { mut u =>
+        u.add_or_update_key(1, RegItem { id: 1, tag: 1 })
+        u.add_or_update_key(2, RegItem { id: 2, tag: 2 })
+        u.add_or_update_key(1, RegItem { id: 1, tag: 3 })
+    } ?? ChangeSet.empty<CacheChange<u64, RegItem>>(0)
+    let _ = cache.edit { mut u =>
+        let _mv = u.move_key(1, 1)
+        let _rf = u.refresh_key(2)
+        u.clear()
+    } ?? ChangeSet.empty<CacheChange<u64, RegItem>>(0)
+    let csums: Vec<ChangeSummary> = cstats.poll_summary() ?? []
+    let cstats_evals: u64 = cstats.evals()
+    cstats.into_upstream().close()
+    assert csums.len() == 2
+    assert csums[0].index == 0
+    assert csums[0].latest.adds == 2
+    assert csums[0].latest.updates == 1
+    assert csums[0].latest.count == 3
+    assert csums[1].index == 1
+    assert csums[1].latest.moves == 1
+    assert csums[1].latest.refreshes == 1
+    assert csums[1].latest.removes == 2
+    assert csums[1].latest.count == 3
+    assert csums[1].overall.count == 6
+    assert cstats_evals == 2
+}
+
+// ============================================================================
+// Task 6: ObservableList / ObservableCache from_pipe, errors(), View.read
+// ============================================================================
+
+test "reg_observable_list_and_cache_from_pipe_errors_and_view_read" {
+    // Source-backed ObservableList / ObservableCache have idle empty errors() mailboxes
+    let src_list: SourceList<u64> = SourceList.new([10u64, 20u64])
+    defer src_list.close()
+    let obs_src_l: ObservableList<u64> = src_list.as_observable_list()
+    defer obs_src_l.close()
+    let err_idle_l: DeliveryMailbox<CollectionError> = obs_src_l.errors()
+    assert !err_idle_l.has_pending()
+    err_idle_l.close()
+
+    // ObservableListView.read auto-syncs and reads without cloning
+    let lv: ObservableListView<u64, ListConnection<u64>> = ObservableListView.new(src_list.connect()?)
+    let lv_sum: u64 = lv.read { xs =>
+        let acc: u64 = 0
+        for x in xs { acc += x }
+        acc
+    } ?? 0
+    lv.into_pipe().close()
+    assert lv_sum == 30
+
+    // ObservableList.from_pipe driver backing a full ObservableList with errors + retry convergence
+    let backing_l: SourceList<u64> = SourceList.empty<u64>()
+    defer backing_l.close()
+    let drv_l: ObservableListDriver<u64, ListConnection<u64>> = ObservableList.from_pipe_with_source(
+        backing_l,
+        src_list.connect()?,
+    )
+    let mat_l: ObservableList<u64> = drv_l.as_observable()
+    let mat_l_errs: DeliveryMailbox<CollectionError> = mat_l.errors()
+    let mat_l_conn: ListConnection<u64> = mat_l.connect() catch { e => { mat_l_errs.close(); mat_l.close(); drv_l.into_pipe().close(); fail e } }
+
+    // Hold lock via mat_l.read while drv_l.sync() runs -> NestedUpdate reported & batch retained
+    let _during: u64 = mat_l.read { xs =>
+        let applied: u64 = drv_l.sync()
+        assert applied == 0
+        assert drv_l.pending_count() == 1
+        xs.len()
+    } ?? 0
+    let first_l_err: Option<CollectionError> = mat_l_errs.pop()
+
+    // Next sync after lock release converges cleanly!
+    let sync_l1: u64 = drv_l.sync()
+    let items_l1: Vec<u64> = mat_l.items() ?? []
+    let _ = src_list.push(30) ?? ChangeSet.empty<ListChange<u64>>(0)
+    let sync_l2: u64 = drv_l.sync()
+    let items_l2: Vec<u64> = mat_l.items() ?? []
+    let conn_l_pending: bool = ChangePipe.has_pending(mat_l_conn)
+    mat_l_conn.close()
+    mat_l_errs.close()
+    mat_l.close()
+    drv_l.into_pipe().close()
+    assert first_l_err == .Some(.NestedUpdate)
+    assert sync_l1 == 1
+    assert items_l1 == [10, 20]
+    assert sync_l2 == 1
+    assert items_l2 == [10, 20, 30]
+    assert conn_l_pending
+
+    // ObservableCache.from_pipe + ObservableCacheView.read + Refresh value propagation + error retry
+    let src_cache: SourceCache<u64, RegItem> = SourceCache.from_items([RegItem { id: 1, tag: 10 }], reg_item_id)
+    defer src_cache.close()
+    let obs_src_c: ObservableCache<u64, RegItem> = src_cache.as_observable_cache()
+    defer obs_src_c.close()
+    let err_idle_c: DeliveryMailbox<CollectionError> = obs_src_c.errors()
+    assert !err_idle_c.has_pending()
+    err_idle_c.close()
+
+    let cv: ObservableCacheView<u64, RegItem, CacheConnection<u64, RegItem>> = ObservableCacheView.new(src_cache.connect()?)
+    let cv_tag: u64 = cv.read { v =>
+        if v.lookup(1) is .Some(it) { it.tag } else { 0 }
+    } ?? 0
+    cv.into_pipe().close()
+    assert cv_tag == 10
+
+    let drv_c: ObservableCacheDriver<u64, RegItem, CacheConnection<u64, RegItem>> = ObservableCache.from_pipe(src_cache.connect()?)
+    let mat_c: ObservableCache<u64, RegItem> = drv_c.as_observable()
+    let mat_c_errs: DeliveryMailbox<CollectionError> = mat_c.errors()
+
+    let _during_c: u64 = mat_c.read { v =>
+        let applied: u64 = drv_c.sync()
+        assert applied == 0
+        assert drv_c.pending_count() == 1
+        v.count()
+    } ?? 0
+    let first_c_err: Option<CollectionError> = mat_c_errs.pop()
+
+    let sync_c1: u64 = drv_c.sync()
+    let look_c1: Option<RegItem> = mat_c.lookup(1) ?? .None
+
+    // refresh_key_with propagates new item value through ObservableCacheDriver!
+    let _ = src_cache.refresh_key_with(1, RegItem { id: 1, tag: 77 }) ?? ChangeSet.empty<CacheChange<u64, RegItem>>(0)
+    let sync_c2: u64 = drv_c.sync()
+    let look_c2: Option<RegItem> = mat_c.lookup(1) ?? .None
+    mat_c_errs.close()
+    mat_c.close()
+    drv_c.into_pipe().close()
+    assert first_c_err == .Some(.NestedUpdate)
+    assert sync_c1 == 1
+    assert look_c1 == .Some(RegItem { id: 1, tag: 10 })
+    assert sync_c2 == 1
+    assert look_c2 == .Some(RegItem { id: 1, tag: 77 })
+}
+
+// ============================================================================
+// Task 7: Lossless CollectionError <-> ReactiveError round-trip
+// ============================================================================
+
+test "reg_collection_error_reactive_error_lossless_round_trip" {
+    let all_errs: Vec<CollectionError> = [
+        .Poisoned,
+        .MissingKey,
+        .IndexOutOfRange,
+        .NestedUpdate,
+        .Contended,
+        .Disposed,
+    ]
+    for e in all_errs {
+        let re1: ReactiveError = collection_error_to_reactive(e)
+        let re2: ReactiveError = reactive_error_from_collection(e)
+        assert re1 == re2
+        assert collection_error_from_reactive(re1) == e
+    }
+    assert collection_error_from_reactive(.Cycle) == .NestedUpdate
+    assert collection_error_from_reactive(.External("CollectionError::Disposed")) == .Disposed
+    assert collection_error_from_reactive(.External("unknown_external")) == .Poisoned
+}

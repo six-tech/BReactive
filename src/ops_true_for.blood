@@ -12,6 +12,24 @@ pub trait ItemValuePredicate<T, U> {
     fn matches_item_value(s: Self, item: T, value: U) -> bool
 }
 
+/// Value-only adapter turning any Predicate<U> into an ItemValuePredicate<T, U>.
+@derive(Copy)
+pub struct ValueOnlyPredicate<T, U, Pred> {
+    pub pred: Pred
+    priv _t: Option<T>
+    priv _u: Option<U>
+}
+
+pub fn ValueOnlyPredicate.new<T, U, Pred>(move pred: Pred) -> ValueOnlyPredicate<T, U, Pred> {
+    ValueOnlyPredicate { pred, _t: .None, _u: .None }
+}
+
+impl<T, U, Pred: Predicate<U>> ItemValuePredicate<T, U> for ValueOnlyPredicate<T, U, Pred> {
+    fn matches_item_value(s: ValueOnlyPredicate<T, U, Pred>, _item: T, value: U) -> bool {
+        Predicate.matches(s.pred, value)
+    }
+}
+
 /// Functor trait creating a per-item ValuePipe stream for CacheTrueForPipe.
 pub trait KeyedStreamFactory<K, T, Sub: ?Discard> {
     fn make_stream(s: Self, item: T, key: K) -> Sub
@@ -624,9 +642,20 @@ pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
             p.state.begin_start()
             let starts: Vec<TrueForStart<K, T>> = p.state.apply_source(batch)
             let old_children: Vec<TrueForChild<K, Sub>> = std.mem.replace(mut p.children, Vec.new_linear<TrueForChild<K, Sub>>())
-            let kept: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
+            let rev_old: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
             loop {
                 let .Ok(child) = (try { Vec.pop_linear(mut old_children)? }) else {
+                    break
+                }
+                Vec.push_linear(mut rev_old, move child)
+            }
+            Vec.drain_with(move old_children) { move child =>
+                let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+                close_child(move child_pipe)
+            }
+            let kept: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
+            loop {
+                let .Ok(child) = (try { Vec.pop_linear(mut rev_old)? }) else {
                     break
                 }
                 let alive: bool = match p.state.items.get_view(child.key) {
@@ -640,7 +669,7 @@ pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
                     close_child(move child_pipe)
                 }
             }
-            Vec.drain_with(move old_children) { move child =>
+            Vec.drain_with(move rev_old) { move child =>
                 let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
                 close_child(move child_pipe)
             }
@@ -687,10 +716,21 @@ pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
         }
     }
     let active: Vec<TrueForChild<K, Sub>> = std.mem.replace(mut p.children, Vec.new_linear<TrueForChild<K, Sub>>())
+    let rev_active: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
+    loop {
+        let .Ok(child) = (try { Vec.pop_linear(mut active)? }) else {
+            break
+        }
+        Vec.push_linear(mut rev_active, move child)
+    }
+    Vec.drain_with(move active) { move child =>
+        let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
+        close_child(move child_pipe)
+    }
     let next_active: Vec<TrueForChild<K, Sub>> = Vec.new_linear<TrueForChild<K, Sub>>()
     let first_err: Option<CollectionError> = .None
     loop {
-        let .Ok(child) = (try { Vec.pop_linear(mut active)? }) else {
+        let .Ok(child) = (try { Vec.pop_linear(mut rev_active)? }) else {
             break
         }
         if first_err is .None && ValuePipe.has_pending(child.pipe) {
@@ -723,7 +763,7 @@ pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
         }
         Vec.push_linear(mut next_active, move child)
     }
-    Vec.drain_with(move active) { move child =>
+    Vec.drain_with(move rev_active) { move child =>
         let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
         close_child(move child_pipe)
     }
@@ -753,6 +793,106 @@ pub fn CacheTrueForPipe.close<K, T, U, P: ?Discard, Sub: ?Discard, Sel: ?Discard
     }
     close_factory(move factory)
     move pipe
+}
+
+/// Value-only true_for_all constructor over a keyed cache stream.
+pub fn true_for_all_value<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Pred: Predicate<U>>(
+    move pipe: P,
+    move factory: Sel,
+    move pred: Pred,
+) -> CacheTrueForPipe<K, T, U, P, Sub, Sel, ValueOnlyPredicate<T, U, Pred>> {
+    CacheTrueForPipe.all(move pipe, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
+}
+
+/// Value-only true_for_any constructor over a keyed cache stream.
+pub fn true_for_any_value<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Pred: Predicate<U>>(
+    move pipe: P,
+    move factory: Sel,
+    move pred: Pred,
+) -> CacheTrueForPipe<K, T, U, P, Sub, Sel, ValueOnlyPredicate<T, U, Pred>> {
+    CacheTrueForPipe.any(move pipe, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
+}
+
+/// Value-only fn-pointer true_for_all constructor over a keyed cache stream.
+pub fn true_for_all_value_fn<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard>(
+    move pipe: P,
+    move factory: Sel,
+    func: fn(U) -> bool,
+) -> CacheTrueForPipe<K, T, U, P, Sub, Sel, ValueOnlyPredicate<T, U, FnPredicate<U>>> {
+    true_for_all_value(move pipe, move factory, FnPredicate.new(func))
+}
+
+/// Value-only fn-pointer true_for_any constructor over a keyed cache stream.
+pub fn true_for_any_value_fn<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard>(
+    move pipe: P,
+    move factory: Sel,
+    func: fn(U) -> bool,
+) -> CacheTrueForPipe<K, T, U, P, Sub, Sel, ValueOnlyPredicate<T, U, FnPredicate<U>>> {
+    true_for_any_value(move pipe, move factory, FnPredicate.new(func))
+}
+
+/// Convenience true_for_all constructor directly on SourceCache (affine factory).
+pub fn SourceCache.true_for_all<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub>, Cond: ItemValuePredicate<T, U>>(
+    cache: SourceCache<K, T>,
+    move factory: Sel,
+    move cond: Cond,
+) -> CacheTrueForPipe<K, T, U, CacheConnection<K, T>, Sub, Sel, Cond> fails { CollectionError } {
+    CacheTrueForPipe.all(cache.connect()?, move factory, move cond)
+}
+
+/// Convenience true_for_any constructor directly on SourceCache (affine factory).
+pub fn SourceCache.true_for_any<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub>, Cond: ItemValuePredicate<T, U>>(
+    cache: SourceCache<K, T>,
+    move factory: Sel,
+    move cond: Cond,
+) -> CacheTrueForPipe<K, T, U, CacheConnection<K, T>, Sub, Sel, Cond> fails { CollectionError } {
+    CacheTrueForPipe.any(cache.connect()?, move factory, move cond)
+}
+
+/// Convenience value-only true_for_all constructor directly on SourceCache (affine factory).
+pub fn SourceCache.true_for_all_value<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub>, Pred: Predicate<U>>(
+    cache: SourceCache<K, T>,
+    move factory: Sel,
+    move pred: Pred,
+) -> CacheTrueForPipe<K, T, U, CacheConnection<K, T>, Sub, Sel, ValueOnlyPredicate<T, U, Pred>> fails { CollectionError } {
+    CacheTrueForPipe.all(cache.connect()?, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
+}
+
+/// Convenience value-only true_for_any constructor directly on SourceCache (affine factory).
+pub fn SourceCache.true_for_any_value<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub>, Pred: Predicate<U>>(
+    cache: SourceCache<K, T>,
+    move factory: Sel,
+    move pred: Pred,
+) -> CacheTrueForPipe<K, T, U, CacheConnection<K, T>, Sub, Sel, ValueOnlyPredicate<T, U, Pred>> fails { CollectionError } {
+    CacheTrueForPipe.any(cache.connect()?, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
+}
+
+/// Linear-factory variant of SourceCache.true_for_all_value closing factory on connect error.
+pub fn SourceCache.true_for_all_value_linear<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Pred: Predicate<U>>(
+    cache: SourceCache<K, T>,
+    move factory: Sel,
+    move pred: Pred,
+    close_factory: (move Sel) -> (),
+) -> CacheTrueForPipe<K, T, U, CacheConnection<K, T>, Sub, Sel, ValueOnlyPredicate<T, U, Pred>> fails { CollectionError } {
+    let conn: CacheConnection<K, T> = cache.connect() catch { e => {
+        close_factory(move factory)
+        fail e
+    } }
+    CacheTrueForPipe.all(move conn, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
+}
+
+/// Linear-factory variant of SourceCache.true_for_any_value closing factory on connect error.
+pub fn SourceCache.true_for_any_value_linear<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, U, Sub: ValuePipe<U> + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Pred: Predicate<U>>(
+    cache: SourceCache<K, T>,
+    move factory: Sel,
+    move pred: Pred,
+    close_factory: (move Sel) -> (),
+) -> CacheTrueForPipe<K, T, U, CacheConnection<K, T>, Sub, Sel, ValueOnlyPredicate<T, U, Pred>> fails { CollectionError } {
+    let conn: CacheConnection<K, T> = cache.connect() catch { e => {
+        close_factory(move factory)
+        fail e
+    } }
+    CacheTrueForPipe.any(move conn, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
 }
 
 impl<K: std.Clone + std.Eq + std.Hash, T: std.Clone, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for CacheTrueForItemPipe<K, T, P, Pred> {

@@ -41,6 +41,8 @@ priv fn release_keyed_sub<K: std.Portable, T: std.Portable>(move e: KeyedSubEntr
 
 priv linear struct KeyedRegistry<K, T> {
     entries: Vec<KeyedSubEntry<K, T>>
+    id_to_slot: Map<u64, u64>
+    key_buckets: Map<K, Vec<u64>>
     next_id: u64
     partitioned_batches: u64
     partitioned_changes: u64
@@ -53,6 +55,8 @@ priv linear struct KeyedRegistry<K, T> {
 priv fn release_keyed_registry<K: std.Portable, T: std.Portable>(move reg: KeyedRegistry<K, T>) {
     let KeyedRegistry {
         entries,
+        id_to_slot: _its,
+        key_buckets: _kb,
         next_id: _nid,
         partitioned_batches: _pb,
         partitioned_changes: _pc,
@@ -74,7 +78,7 @@ pub linear struct KeyedMailbox<K, T> {
     priv sub_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
 }
 
-/// Routes cache change batches strictly to subscribers watching the touched keys.
+/// Routes cache change batches strictly to subscribers watching the touched keys in O(B + W_touched).
 /// Skips all partitioning work when zero watchers are registered (Trap 3).
 pub linear struct KeyedChangeHub<K, T> {
     priv registry: Shared<Mutex<KeyedRegistry<K, T>>>
@@ -84,6 +88,8 @@ pub linear struct KeyedChangeHub<K, T> {
 pub fn KeyedChangeHub.new<K: std.Eq + std.Hash + std.Portable, T: std.Portable>() -> KeyedChangeHub<K, T> {
     let init: KeyedRegistry<K, T> = KeyedRegistry {
         entries: Vec.new_linear<KeyedSubEntry<K, T>>(),
+        id_to_slot: Map.new<u64, u64>(),
+        key_buckets: Map.new<K, Vec<u64>>(),
         next_id: 1,
         partitioned_batches: 0,
         partitioned_changes: 0,
@@ -123,8 +129,28 @@ pub fn KeyedChangeHub.watcher_count<K: std.Portable, T: std.Portable>(hub: Keyed
     hub.active_watchers.with { p => p.value.load(.Acquire) }
 }
 
+priv fn keyed_reg_insert<K: std.Clone + std.Eq + std.Hash + std.Portable, T: std.Portable>(
+    mut reg: KeyedRegistry<K, T>,
+    id: u64,
+    move entry: KeyedSubEntry<K, T>,
+) {
+    let slot: u64 = reg.entries.len_linear()
+    let bucket_key: K = entry.key.clone()
+    reg.entries.push_linear(move entry)
+    reg.id_to_slot.insert(id, slot)
+    reg.key_buckets.push_entry(move bucket_key, id)
+}
+
+@inline
+priv fn with_keyed_reg<K: std.Portable, T: std.Portable, R: ?Discard>(
+    reg_lock: Shared<Mutex<KeyedRegistry<K, T>>>,
+    body: (mut KeyedRegistry<K, T>) -> R,
+) -> R {
+    Shared.with_mutex(reg_lock, body)
+}
+
 /// Subscribes a pull-based mailbox to changes affecting key.
-pub fn KeyedChangeHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portable, T: std.Portable>(
+pub fn KeyedChangeHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable>(
     hub: KeyedChangeHub<K, T>,
     move key: K,
 ) -> KeyedMailbox<K, T> {
@@ -150,9 +176,9 @@ pub fn KeyedChangeHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portable,
         .Err(.Full { item }) => release_keyed_sub(move item)
         .Err(.Closed { item }) => release_keyed_sub(move item)
     }
-    let _ok: bool = Shared.with_mutex(hub.registry) { mut reg =>
+    let _ok: bool = with_keyed_reg(hub.registry) { mut reg =>
         if reg_ch.try_recv() is .Ok(entry) {
-            reg.entries.push_linear(move entry)
+            keyed_reg_insert(mut reg, id, move entry)
             true
         } else {
             false
@@ -178,16 +204,11 @@ pub fn KeyedChangeHub.note_setup_lookups<K: std.Portable, T: std.Portable>(hub: 
     }
 }
 
-/// Returns a consistent snapshot of hub counters and active bucket/subscriber totals.
+/// Returns a consistent O(1) snapshot of hub counters and active bucket/subscriber totals.
 pub fn KeyedChangeHub.snapshot<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable>(
     hub: KeyedChangeHub<K, T>,
 ) -> KeyedDeliverySnapshot {
     Shared.with_mutex(hub.registry) { mut reg =>
-        let n: u64 = reg.entries.len_linear()
-        let distinct: Set<K> = Set.new<K>()
-        for i in 0..n {
-            let _ins: bool = distinct.insert(clone_detached(reg.entries[i].key))
-        }
         KeyedDeliverySnapshot {
             partitioned_batches: reg.partitioned_batches,
             partitioned_changes: reg.partitioned_changes,
@@ -195,156 +216,52 @@ pub fn KeyedChangeHub.snapshot<K: std.Clone + std.Eq + std.Hash + std.Portable +
             delivered_mailboxes: reg.delivered_mailboxes,
             setup_item_lookups: reg.setup_item_lookups,
             setup_position_lookups: reg.setup_position_lookups,
-            active_subscribers: n,
-            active_buckets: distinct.len(),
+            active_subscribers: reg.entries.len_linear(),
+            active_buckets: reg.key_buckets.len(),
         }
     }
 }
 
-priv fn build_keyed_batch<K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Storable>(
-    versioned: VersionedChangeSet<CacheChange<K, T>>,
-    target_key: K,
+priv fn finalize_keyed_batch<K, T>(
+    move collected: Vec<VersionedChange<CacheChange<K, T>>>,
     segmented: bool,
     batch_ver: u64,
-) -> Option<VersionedChangeSet<CacheChange<K, T>>> {
-    let change_count: u64 = versioned.change_set.changes.len()
-    let collected: Vec<VersionedChange<CacheChange<K, T>>> = []
-    for i in 0..change_count {
-        let ver: u64 = versioned.change_version_at(i)
-        match versioned.change_set.changes[i] {
-            .Clear { previous } => {
-                for entry in previous {
-                    if entry.key == target_key {
-                        let single_clear: CacheChange<K, T> = .Clear {
-                            previous: [CacheEntry.new(entry.key.clone(), entry.value.clone())],
-                        }
-                        collected.push(VersionedChange.new(ver, move single_clear))
-                    }
-                }
-            }
-            other => {
-                if other.key_view() is .Some(kv) {
-                    if kv.to_owned() == target_key {
-                        collected.push(VersionedChange.new(ver, other.clone()))
-                    }
-                }
-            }
-        }
-    }
-    if collected.is_empty() {
-        return .None
-    }
+) -> VersionedChangeSet<CacheChange<K, T>> {
     if segmented {
-        .Some(VersionedChangeSet.from_versioned_changes(move collected, batch_ver))
+        VersionedChangeSet.from_versioned_changes(move collected, batch_ver)
     } else {
         let raw: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(collected.len())
         for ve in move collected {
             raw.push(move ve.change)
         }
-        .Some(VersionedChangeSet.new(ChangeSet.new(move raw, batch_ver)))
+        VersionedChangeSet.new(ChangeSet.new(move raw, batch_ver))
     }
 }
 
-/// Partitions versioned across currently watched keys and enqueues directly to their mailboxes.
-/// Returns the number of matched keys routed (0 when no watchers exist or no touched key is watched).
-priv struct KeyedWatcherPair<K> {
-    keys: Vec<K>
-    ids: Vec<u64>
-}
-
-priv fn keyed_read_ids<K: std.Portable, T: std.Portable>(
-    hub: KeyedChangeHub<K, T>,
-    change_count: u64,
-) -> Vec<u64> {
-    Shared.with_mutex(hub.registry) { mut reg =>
-        let n: u64 = reg.entries.len_linear()
-        let ids: Vec<u64> = Vec.with_capacity<u64>(n)
-        for i in 0..n {
-            ids.push(reg.entries[i].id)
-        }
-        if n > 0 {
-            reg.partitioned_batches += 1
-            reg.partitioned_changes += change_count
-        }
-        ids
-    }
-}
-
-priv fn keyed_read_key_for_id<K: std.Clone + std.Portable + std.Storable, T: std.Portable>(
-    hub: KeyedChangeHub<K, T>,
-    target_id: u64,
-) -> Option<K> {
-    let stage: std.sync.Channel<K> = std.sync.Channel.new<K>(1)
-    let _found: bool = Shared.with_mutex(hub.registry) { mut reg =>
-        let n: u64 = reg.entries.len_linear()
-        let hit: bool = for i in 0..n {
-            if reg.entries[i].id == target_id {
-                let _sr: std.Result<(), std.sync.SendError<K>> = stage.try_send(reg.entries[i].key.clone())
-                break true
-            }
-        } else { false }
-        hit
-    }
-    let res: Option<K> = match stage.try_recv() {
-        .Ok(k) => .Some(move k)
-        .Err(_) => .None
-    }
-    std.sync.Channel.release(move stage)
-    res
-}
-
-priv fn keyed_snapshot_watchers<K: std.Clone + std.Portable + std.Storable, T: std.Portable>(
-    hub: KeyedChangeHub<K, T>,
-    change_count: u64,
-) -> (Vec<K>, Vec<u64>) {
-    let ids_all: Vec<u64> = keyed_read_ids(hub, change_count)
-    let ks: Vec<K> = Vec.with_capacity<K>(ids_all.len())
-    let ids: Vec<u64> = Vec.with_capacity<u64>(ids_all.len())
-    for tid in ids_all {
-        if keyed_read_key_for_id(hub, tid) is .Some(k) {
-            ks.push(move k)
-            ids.push(tid)
-        }
-    }
-    (move ks, move ids)
-}
-
-priv fn keyed_send_to_id<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
-    hub: KeyedChangeHub<K, T>,
+priv fn deliver_to_slot<K: std.Portable, T: std.Portable>(
+    mut reg: KeyedRegistry<K, T>,
     target_id: u64,
     move payload: VersionedChangeSet<CacheChange<K, T>>,
 ) -> bool {
-    let stage: std.sync.Channel<VersionedChangeSet<CacheChange<K, T>>> = std.sync.Channel.new<VersionedChangeSet<CacheChange<K, T>>>(1)
-    let _sr: std.Result<(), std.sync.SendError<VersionedChangeSet<CacheChange<K, T>>>> = stage.try_send(move payload)
-    let ok: bool = Shared.with_mutex(hub.registry) { mut reg =>
-        if stage.try_recv() is .Ok(item) {
-            let n_e: u64 = reg.entries.len_linear()
-            let sent: bool = false
-            for ei in 0..n_e {
-                if reg.entries[ei].id == target_id {
-                    if reg.entries[ei].sink.try_send(move item) is .Ok(_) {
-                        let _ps: u64 = reg.entries[ei].pending.with { p => p.value.fetch_add(1, .AcqRel) }
-                        reg.delivered_mailboxes += 1
-                        sent = true
-                    }
-                    break
-                }
+    let slot_opt: Option<u64> = match reg.id_to_slot.get_view(target_id) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    if slot_opt is .Some(slot) {
+        if slot < reg.entries.len_linear() {
+            if reg.entries[slot].sink.try_send(move payload) is .Ok(_) {
+                let _ps: u64 = reg.entries[slot].pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                reg.delivered_mailboxes += 1
+                return true
             }
-            sent
-        } else {
-            false
         }
     }
-    std.sync.Channel.release(move stage)
-    ok
+    false
 }
 
-priv fn keyed_bump_routed<K: std.Portable, T: std.Portable>(hub: KeyedChangeHub<K, T>) {
-    Shared.with_mutex(hub.registry) { mut reg =>
-        reg.routed_keys += 1
-    }
-}
-
+/// Partitions versioned across currently watched keys in O(B + W_touched) via key_buckets
+/// and enqueues directly to their mailboxes in a single lock acquisition.
+/// Returns the number of matched keys routed (0 when no watchers exist or no touched key is watched).
 pub fn KeyedChangeHub.publish<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     hub: KeyedChangeHub<K, T>,
     versioned: VersionedChangeSet<CacheChange<K, T>>,
@@ -355,24 +272,110 @@ pub fn KeyedChangeHub.publish<K: std.Clone + std.Eq + std.Hash + std.Portable + 
     let change_count: u64 = versioned.change_set.changes.len()
     let segmented: bool = versioned.has_change_versions()
     let batch_ver: u64 = versioned.version()
-    let (ks_snap, ids_snap) = keyed_snapshot_watchers(hub, change_count)
-    let routed_keys_set: Set<K> = Set.new<K>()
-    let matched_keys: u64 = 0
-    let nw: u64 = ks_snap.len()
-    for wi in 0..nw {
-        let target_key: K = ks_snap[wi].clone()
-        let target_id: u64 = ids_snap[wi]
-        if build_keyed_batch(versioned, target_key, segmented, batch_ver) is .Some(out_batch) {
-            if keyed_send_to_id(hub, target_id, move out_batch) {
-                if routed_keys_set.insert(move target_key) {
-                    matched_keys += 1
-                    keyed_bump_routed(hub)
+    with_keyed_reg(hub.registry) { mut reg =>
+        if reg.key_buckets.is_empty() {
+            0u64
+        } else {
+            reg.partitioned_batches += 1
+            reg.partitioned_changes += change_count
+
+            let per_key_order: Vec<K> = []
+            let per_key_changes: Map<K, Vec<VersionedChange<CacheChange<K, T>>>> = Map.new<K, Vec<VersionedChange<CacheChange<K, T>>>>()
+
+            for i in 0..change_count {
+                let ver: u64 = versioned.change_version_at(i)
+                match versioned.change_set.changes[i] {
+                    .Clear { previous } => {
+                        if previous.is_empty() {
+                            let bk_keys: [K] = reg.key_buckets.keys_view()
+                            for bk in bk_keys {
+                                let k_owned: K = clone_detached(bk)
+                                let empty_clr: CacheChange<K, T> = .Clear { previous: [] }
+                                if !per_key_changes.contains(k_owned) {
+                                    per_key_order.push(k_owned.clone())
+                                }
+                                per_key_changes.push_entry(move k_owned, VersionedChange.new(ver, move empty_clr))
+                            }
+                        } else {
+                            for entry in previous {
+                                if reg.key_buckets.contains(entry.key) {
+                                    let k_owned: K = clone_detached(entry.key)
+                                    let single_clear: CacheChange<K, T> = .Clear {
+                                        previous: [CacheEntry.new(clone_detached(entry.key), clone_detached(entry.value))],
+                                    }
+                                    if !per_key_changes.contains(k_owned) {
+                                        per_key_order.push(k_owned.clone())
+                                    }
+                                    per_key_changes.push_entry(move k_owned, VersionedChange.new(ver, move single_clear))
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if other.key_view() is .Some(kv) {
+                            if reg.key_buckets.contains(kv) {
+                                let k_owned: K = clone_detached(kv)
+                                if !per_key_changes.contains(k_owned) {
+                                    per_key_order.push(k_owned.clone())
+                                }
+                                per_key_changes.push_entry(move k_owned, VersionedChange.new(ver, other.clone()))
+                            }
+                        }
+                    }
                 }
             }
+
+            let matched_keys: u64 = 0
+            for k in move per_key_order {
+                if per_key_changes.remove(k) is .Some(collected) {
+                    let single_sub: Option<u64> = match reg.key_buckets.get_view(k) {
+                        .Some(ids_v) if ids_v.len() == 1 => .Some(ids_v[0])
+                        _ => .None
+                    }
+                    if single_sub is .Some(only_id) {
+                        let out_batch: VersionedChangeSet<CacheChange<K, T>> = finalize_keyed_batch(move collected, segmented, batch_ver)
+                        if deliver_to_slot(mut reg, only_id, move out_batch) {
+                            matched_keys += 1
+                            reg.routed_keys += 1
+                        }
+                    } else {
+                        let target_ids: Vec<u64> = match reg.key_buckets.get_view(k) {
+                            .Some(ids_v) => {
+                                let n_ids: u64 = ids_v.len()
+                                let copy: Vec<u64> = Vec.with_capacity<u64>(n_ids)
+                                for ii in 0..n_ids {
+                                    copy.push(ids_v[ii])
+                                }
+                                copy
+                            }
+                            .None => []
+                        }
+                        let num_subs: u64 = target_ids.len()
+                        if num_subs > 0 {
+                            let out_batch: VersionedChangeSet<CacheChange<K, T>> = finalize_keyed_batch(move collected, segmented, batch_ver)
+                            let delivered_any: bool = false
+                            let last_idx: u64 = num_subs - 1
+                            for si in 0..last_idx {
+                                if deliver_to_slot(mut reg, target_ids[si], out_batch.clone()) {
+                                    delivered_any = true
+                                }
+                            }
+                            if deliver_to_slot(mut reg, target_ids[last_idx], move out_batch) {
+                                delivered_any = true
+                            }
+                            if delivered_any {
+                                matched_keys += 1
+                                reg.routed_keys += 1
+                            }
+                        }
+                    }
+                }
+            }
+            matched_keys
         }
     }
-    matched_keys
 }
+
 /// Diagnostics-instrumented variant of publish() reporting keyed hit/miss metrics.
 pub fn KeyedChangeHub.publish_diag<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     hub: KeyedChangeHub<K, T>,
@@ -424,35 +427,71 @@ pub fn KeyedMailbox.drain_into<K: std.Portable, T: std.Portable>(
     count
 }
 
-pub fn KeyedMailbox.unsubscribe<K: std.Portable + std.Storable, T: std.Portable>(m: KeyedMailbox<K, T>) -> bool {
-    let sid: u64 = m.id.raw
-    std.sync.Channel.close(m.channel)
-    let drop_ch: std.sync.Channel<KeyedSubEntry<K, T>> = std.sync.Channel.new<KeyedSubEntry<K, T>>(1)
-    let drop_sink: std.sync.Sink<KeyedSubEntry<K, T>> = drop_ch.sink()
-    let removed: bool = Shared.with_mutex(m.registry) { mut reg =>
-        let n: u64 = reg.entries.len_linear()
-        let found: bool = false
+priv fn remove_id_from_bucket<K: std.Eq + std.Hash>(mut buckets: Map<K, Vec<u64>>, move key: K, sid: u64) {
+    if buckets.remove(key) is .Some(ids) {
+        let n: u64 = ids.len()
         for i in 0..n {
-            if reg.entries[i].id == sid {
+            if ids[i] == sid {
                 let last_idx: u64 = n - 1
-                let popped: KeyedSubEntry<K, T> = reg.entries.pop_linear() catch {
-                    NotFound { .. } => break
+                if i != last_idx {
+                    ids.swap(i, last_idx)
                 }
-                let victim: KeyedSubEntry<K, T> = if i == last_idx {
+                let _popped: Option<u64> = ids.try_pop()
+                break
+            }
+        }
+        if !ids.is_empty() {
+            buckets.insert(move key, move ids)
+        }
+    }
+}
+
+priv fn keyed_reg_remove<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable>(
+    mut reg: KeyedRegistry<K, T>,
+    sid: u64,
+    drop_sink: std.sync.Sink<KeyedSubEntry<K, T>>,
+) -> bool {
+    if reg.id_to_slot.remove(sid) is .Some(slot) {
+        let n: u64 = reg.entries.len_linear()
+        let last_idx: u64 = n - 1
+        let popped_opt: Option<KeyedSubEntry<K, T>> = try {
+            .Some(reg.entries.pop_linear()?)
+        } catch {
+            NotFound { .. } => .None
+        }
+        match move popped_opt {
+            .Some(popped) => {
+                let victim: KeyedSubEntry<K, T> = if slot == last_idx {
                     move popped
                 } else {
-                    std.mem.replace(mut reg.entries[i], move popped)
+                    let moved_id: u64 = popped.id
+                    let old_entry: KeyedSubEntry<K, T> = std.mem.replace(mut reg.entries[slot], move popped)
+                    reg.id_to_slot.insert(moved_id, slot)
+                    move old_entry
                 }
+                let victim_key: K = victim.key.clone()
+                remove_id_from_bucket(mut reg.key_buckets, move victim_key, sid)
                 match drop_sink.try_send(move victim) {
                     .Ok(_) => {}
                     .Err(.Full { item }) => release_keyed_sub(move item)
                     .Err(.Closed { item }) => release_keyed_sub(move item)
                 }
-                found = true
-                break
+                true
             }
+            .None => false
         }
-        found
+    } else {
+        false
+    }
+}
+
+pub fn KeyedMailbox.unsubscribe<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable>(m: KeyedMailbox<K, T>) -> bool {
+    let sid: u64 = m.id.raw
+    std.sync.Channel.close(m.channel)
+    let drop_ch: std.sync.Channel<KeyedSubEntry<K, T>> = std.sync.Channel.new<KeyedSubEntry<K, T>>(1)
+    let drop_sink: std.sync.Sink<KeyedSubEntry<K, T>> = drop_ch.sink()
+    let removed: bool = with_keyed_reg(m.registry) { mut reg =>
+        keyed_reg_remove(mut reg, sid, drop_sink)
     }
     std.sync.Sink.release(move drop_sink)
     std.sync.Channel.close_drain(move drop_ch) { move e => release_keyed_sub(move e) }
@@ -469,7 +508,7 @@ pub fn KeyedMailbox.unsubscribe<K: std.Portable + std.Storable, T: std.Portable>
     removed
 }
 
-pub fn KeyedMailbox.close<K: std.Portable + std.Storable, T: std.Portable>(move m: KeyedMailbox<K, T>) {
+pub fn KeyedMailbox.close<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable>(move m: KeyedMailbox<K, T>) {
     let _did: bool = m.unsubscribe()
     let KeyedMailbox { key: _k, id: _id, channel, registry, active_watchers, sub_pending } = m
     std.sync.Channel.release(move channel)

@@ -8,9 +8,17 @@ pub enum RefCountPhase {
     Connected { generation: u64 }
 }
 
+/// Published batch tagged with a strictly monotonic hub publish sequence so post-snapshot
+/// batches with the same ChangeSet.version as the snapshot are never dropped.
+priv struct SequencedChangeSet<C> {
+    seq: u64
+    change_set: ChangeSet<C>
+}
+
 priv struct ListRefCountState<T> {
     items: Vec<T>
     version: u64
+    publish_seq: u64
     sub_count: u64
     next_gen: u64
     phase: RefCountPhase
@@ -40,7 +48,7 @@ pub linear struct ListRefCountJoin<T> {
 /// and VersionedChangeSet to guarantee snapshot-before-live ordering, failed-start rollback,
 /// stale-generation rejection, and clean last-subscriber teardown.
 pub linear struct ListRefCountHub<T> {
-    priv queue: DeliveryQueue<VersionedChangeSet<ListChange<T>>>
+    priv queue: DeliveryQueue<SequencedChangeSet<ListChange<T>>>
     priv lock: SourceLock<ListRefCountState<T>>
     priv active_gen: Shared<std.sync.CachePadded<Atomic<u64>>>
 }
@@ -48,9 +56,9 @@ pub linear struct ListRefCountHub<T> {
 /// Subscriber handle returned by ListRefCountHub.subscribe (implements ChangePipe).
 pub linear struct ListRefCountSub<T> {
     priv snapshot: Option<ChangeSet<ListChange<T>>>
-    priv snapshot_version: u64
+    priv snapshot_seq: u64
     priv joined_gen: u64
-    priv mailbox: DeliveryMailbox<VersionedChangeSet<ListChange<T>>>
+    priv mailbox: DeliveryMailbox<SequencedChangeSet<ListChange<T>>>
     priv active_gen: Shared<std.sync.CachePadded<Atomic<u64>>>
     priv lock: SourceLock<ListRefCountState<T>>
     priv closed: bool
@@ -58,10 +66,11 @@ pub linear struct ListRefCountSub<T> {
 
 pub fn ListRefCountHub.new<T: std.Portable>() -> ListRefCountHub<T> {
     ListRefCountHub {
-        queue: DeliveryQueue.new<VersionedChangeSet<ListChange<T>>>(),
+        queue: DeliveryQueue.new<SequencedChangeSet<ListChange<T>>>(),
         lock: SourceLock.new(ListRefCountState {
             items: [],
             version: 0,
+            publish_seq: 0,
             sub_count: 0,
             next_gen: 1,
             phase: .Idle,
@@ -97,7 +106,7 @@ priv struct ListJoinResult<T> {
     ok: bool
     should_start: bool
     generation: u64
-    snapshot_version: u64
+    snapshot_seq: u64
     snapshot: Option<ChangeSet<ListChange<T>>>
 }
 
@@ -107,7 +116,7 @@ pub fn ListRefCountHub.subscribe<T: std.Clone + std.Portable + std.Storable>(
     h: ListRefCountHub<T>,
     caller_id: u64,
 ) -> ListRefCountJoin<T> fails { CollectionError } {
-    let mailbox: DeliveryMailbox<VersionedChangeSet<ListChange<T>>> = h.queue.subscribe()
+    let mailbox: DeliveryMailbox<SequencedChangeSet<ListChange<T>>> = h.queue.subscribe()
     let res: ListJoinResult<T> = h.lock.with_lock_blocking { mut st =>
         let can_join: bool = match st.phase {
             .Idle => true
@@ -115,7 +124,7 @@ pub fn ListRefCountHub.subscribe<T: std.Clone + std.Portable + std.Storable>(
             .Starting { owner_id, .. } => owner_id == caller_id
         }
         if !can_join {
-            ListJoinResult { ok: false, should_start: false, generation: 0, snapshot_version: 0, snapshot: .None }
+            ListJoinResult { ok: false, should_start: false, generation: 0, snapshot_seq: 0, snapshot: .None }
         } else {
             let should_start: bool = st.phase is .Idle
             let gen: u64 = match st.phase {
@@ -131,7 +140,7 @@ pub fn ListRefCountHub.subscribe<T: std.Clone + std.Portable + std.Storable>(
             }
             st.sub_count += 1
             let snap: Option<ChangeSet<ListChange<T>>> = list_rc_snapshot(st)
-            ListJoinResult { ok: true, should_start, generation: gen, snapshot_version: st.version, snapshot: move snap }
+            ListJoinResult { ok: true, should_start, generation: gen, snapshot_seq: st.publish_seq, snapshot: move snap }
         }
     } catch { e => {
         DeliveryMailbox.close(move mailbox)
@@ -144,7 +153,7 @@ pub fn ListRefCountHub.subscribe<T: std.Clone + std.Portable + std.Storable>(
     ListRefCountJoin {
         subscription: ListRefCountSub {
             snapshot: clone_detached(res.snapshot),
-            snapshot_version: res.snapshot_version,
+            snapshot_seq: res.snapshot_seq,
             joined_gen: res.generation,
             mailbox: move mailbox,
             active_gen: h.active_gen.share(),
@@ -186,6 +195,7 @@ pub fn ListRefCountHub.rollback_start<T: std.Portable>(h: ListRefCountHub<T>, ge
             st.phase = .Idle
             st.items.clear()
             st.version = 0
+            st.publish_seq = 0
             st.sub_count = 0
             st.next_gen = st.next_gen.wrapping_add(1)
             h.active_gen.with { p => p.value.store(0u64, .Release) }
@@ -201,23 +211,27 @@ pub fn ListRefCountHub.publish<T: std.Clone + std.Portable>(
     generation: u64,
     move batch: ChangeSet<ListChange<T>>,
 ) -> bool {
-    let vcs: VersionedChangeSet<ListChange<T>> = VersionedChangeSet.new(move batch)
-    let accepted: bool = h.lock.with_lock_blocking { mut st =>
+    let seq_opt: Option<u64> = h.lock.with_lock_blocking { mut st =>
         let ok: bool = match st.phase {
             .Connected { generation: cur } => cur == generation
             .Starting { generation: cur, .. } => cur == generation
             .Idle => false
         }
         if ok {
-            apply_list_changes(mut st.items, vcs.change_set.changes.view_of())
-            st.version = vcs.change_set.version
+            apply_list_changes(mut st.items, batch.changes.view_of())
+            st.version = batch.version
+            st.publish_seq = std.u64.saturating_add(st.publish_seq, 1)
+            .Some(st.publish_seq)
+        } else {
+            .None
         }
-        ok
-    } catch { CollectionError.Poisoned => false, CollectionError.MissingKey => false, CollectionError.IndexOutOfRange => false, CollectionError.NestedUpdate => false, CollectionError.Contended => false, CollectionError.Disposed => false }
-    if accepted {
-        h.queue.push(move vcs)
+    } catch { CollectionError.Poisoned => .None, CollectionError.MissingKey => .None, CollectionError.IndexOutOfRange => .None, CollectionError.NestedUpdate => .None, CollectionError.Contended => .None, CollectionError.Disposed => .None }
+    if seq_opt is .Some(seq) {
+        h.queue.push(SequencedChangeSet { seq, change_set: move batch })
+        true
+    } else {
+        false
     }
-    accepted
 }
 
 /// Returns true if this subscription is still active (not closed or rolled back).
@@ -248,11 +262,11 @@ pub fn ListRefCountSub.poll<T: std.Portable + std.Storable>(mut s: ListRefCountS
         out.push(move snap)
     }
     if s.mailbox.has_pending() {
-        let raw: Vec<VersionedChangeSet<ListChange<T>>> = []
+        let raw: Vec<SequencedChangeSet<ListChange<T>>> = []
         let _n: u64 = s.mailbox.drain_into(mut raw)
-        for vcs in move raw {
-            if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
-                out.push(move cs)
+        for scs in move raw {
+            if scs.seq > s.snapshot_seq {
+                out.push(move scs.change_set)
             }
         }
     }
@@ -261,7 +275,7 @@ pub fn ListRefCountSub.poll<T: std.Portable + std.Storable>(mut s: ListRefCountS
 
 /// Unsubscribes and returns true if this was the last subscriber (caller should tear down upstream).
 pub fn ListRefCountSub.close<T: std.Portable>(move s: ListRefCountSub<T>) -> bool {
-    let ListRefCountSub { snapshot: _sn, snapshot_version: _sv, joined_gen, mailbox, active_gen, lock, closed } = s
+    let ListRefCountSub { snapshot: _sn, snapshot_seq: _ss, joined_gen, mailbox, active_gen, lock, closed } = s
     DeliveryMailbox.close(move mailbox)
     let is_gen_live: bool = active_gen.with({ p => p.value.load(.Acquire) }) == joined_gen
     let should_teardown: bool = if !closed && is_gen_live {
@@ -273,6 +287,7 @@ pub fn ListRefCountSub.close<T: std.Portable>(move s: ListRefCountSub<T>) -> boo
                 st.phase = .Idle
                 st.items.clear()
                 st.version = 0
+                st.publish_seq = 0
                 st.next_gen = st.next_gen.wrapping_add(1)
                 active_gen.with { p => p.value.store(0u64, .Release) }
                 true
@@ -297,6 +312,106 @@ impl<T: std.Portable + std.Storable> ChangePipe<ListChange<T>> for ListRefCountS
     }
 }
 
+/// Layer B pull-based ref_count ChangePipe sharing one upstream list ChangePipe across subscribers.
+pub linear struct ListRefCountPipe<T, P> {
+    priv upstream: P
+    priv hub: ListRefCountHub<T>
+    priv primary: ListRefCountSub<T>
+    priv generation: u64
+}
+
+pub fn ListRefCountPipe.new<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move upstream: P,
+) -> ListRefCountPipe<T, P> {
+    let queue: DeliveryQueue<SequencedChangeSet<ListChange<T>>> = DeliveryQueue.new<SequencedChangeSet<ListChange<T>>>()
+    let mailbox: DeliveryMailbox<SequencedChangeSet<ListChange<T>>> = queue.subscribe()
+    let lock: SourceLock<ListRefCountState<T>> = SourceLock.new(ListRefCountState {
+        items: [],
+        version: 0,
+        publish_seq: 0,
+        sub_count: 1,
+        next_gen: 2,
+        phase: .Connected { generation: 1 },
+    })
+    let active_gen: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(1u64)))
+    let primary: ListRefCountSub<T> = ListRefCountSub {
+        snapshot: .None,
+        snapshot_seq: 0,
+        joined_gen: 1,
+        mailbox: move mailbox,
+        active_gen: active_gen.share(),
+        lock: lock.share(),
+        closed: false,
+    }
+    let hub: ListRefCountHub<T> = ListRefCountHub { queue, lock, active_gen }
+    ListRefCountPipe { upstream: move upstream, hub, primary, generation: 1 }
+}
+
+pub fn ref_count_list<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move upstream: P,
+) -> ListRefCountPipe<T, P> {
+    ListRefCountPipe.new(move upstream)
+}
+
+pub fn ListRefCountPipe.subscribe<T: std.Clone + std.Portable + std.Storable, P: ?Discard>(
+    p: ListRefCountPipe<T, P>,
+    caller_id: u64,
+) -> ListRefCountSub<T> fails { CollectionError } {
+    let join: ListRefCountJoin<T> = p.hub.subscribe(caller_id)?
+    let ListRefCountJoin { subscription, should_start: _ss, generation: _g } = join
+    move subscription
+}
+
+pub fn ListRefCountPipe.subscriber_count<T: std.Portable, P: ?Discard>(p: ListRefCountPipe<T, P>) -> u64 fails { CollectionError } {
+    p.hub.subscriber_count()?
+}
+
+pub fn ListRefCountPipe.pump<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListRefCountPipe<T, P>,
+) -> u64 fails { CollectionError } {
+    if !ChangePipe.has_pending(p.upstream) {
+        return 0
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.upstream)?
+    let count: u64 = 0
+    for batch in move batches {
+        if p.hub.publish(p.generation, move batch) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn ListRefCountPipe.has_pending<T: std.Portable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    p: ListRefCountPipe<T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.upstream) || p.primary.has_pending()
+}
+
+pub fn ListRefCountPipe.poll<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListRefCountPipe<T, P>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let _n: u64 = p.pump()?
+    p.primary.poll()
+}
+
+pub fn ListRefCountPipe.into_upstream<T: std.Portable, P: ?Discard>(move p: ListRefCountPipe<T, P>) -> P {
+    let ListRefCountPipe { upstream, hub, primary, generation: _g } = p
+    let _td: bool = ListRefCountSub.close(move primary)
+    ListRefCountHub.close(move hub)
+    move upstream
+}
+
+impl<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard> ChangePipe<ListChange<T>> for ListRefCountPipe<T, P> {
+    fn has_pending(s: ListRefCountPipe<T, P>) -> bool {
+        ListRefCountPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListRefCountPipe<T, P>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListRefCountPipe.poll(mut s)?
+    }
+}
+
 // ============================================================================
 // CacheRefCountHub<K, T> / CacheRefCountSub<K, T> (uses KeyOrder<K>, O(1) lookup)
 // ============================================================================
@@ -307,6 +422,7 @@ priv struct CacheRefCountState<K, T> {
     items: Map<K, T>
     order: KeyOrder<K>
     version: u64
+    publish_seq: u64
     sub_count: u64
     next_gen: u64
     phase: RefCountPhase
@@ -346,7 +462,7 @@ pub linear struct CacheRefCountJoin<K, T> {
 /// Thread-safe shared multicasting hub for keyed cache change streams.
 /// Uses KeyOrder<K> (O(1) key lookup, Fenwick-tree removals) and DeliveryQueue.
 pub linear struct CacheRefCountHub<K, T> {
-    priv queue: DeliveryQueue<VersionedChangeSet<CacheChange<K, T>>>
+    priv queue: DeliveryQueue<SequencedChangeSet<CacheChange<K, T>>>
     priv lock: SourceLock<CacheRefCountState<K, T>>
     priv active_gen: Shared<std.sync.CachePadded<Atomic<u64>>>
 }
@@ -354,9 +470,9 @@ pub linear struct CacheRefCountHub<K, T> {
 /// Subscriber handle returned by CacheRefCountHub.subscribe (implements ChangePipe).
 pub linear struct CacheRefCountSub<K, T> {
     priv snapshot: Option<ChangeSet<CacheChange<K, T>>>
-    priv snapshot_version: u64
+    priv snapshot_seq: u64
     priv joined_gen: u64
-    priv mailbox: DeliveryMailbox<VersionedChangeSet<CacheChange<K, T>>>
+    priv mailbox: DeliveryMailbox<SequencedChangeSet<CacheChange<K, T>>>
     priv active_gen: Shared<std.sync.CachePadded<Atomic<u64>>>
     priv lock: SourceLock<CacheRefCountState<K, T>>
     priv closed: bool
@@ -364,11 +480,12 @@ pub linear struct CacheRefCountSub<K, T> {
 
 pub fn CacheRefCountHub.new<K: std.Portable, T: std.Portable>() -> CacheRefCountHub<K, T> {
     CacheRefCountHub {
-        queue: DeliveryQueue.new<VersionedChangeSet<CacheChange<K, T>>>(),
+        queue: DeliveryQueue.new<SequencedChangeSet<CacheChange<K, T>>>(),
         lock: SourceLock.new(CacheRefCountState {
             items: Map.new<K, T>(),
             order: KeyOrder.new<K>(),
             version: 0,
+            publish_seq: 0,
             sub_count: 0,
             next_gen: 1,
             phase: .Idle,
@@ -404,7 +521,7 @@ priv struct CacheJoinResult<K, T> {
     ok: bool
     should_start: bool
     generation: u64
-    snapshot_version: u64
+    snapshot_seq: u64
     snapshot: Option<ChangeSet<CacheChange<K, T>>>
 }
 
@@ -412,7 +529,7 @@ pub fn CacheRefCountHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portabl
     h: CacheRefCountHub<K, T>,
     caller_id: u64,
 ) -> CacheRefCountJoin<K, T> fails { CollectionError } {
-    let mailbox: DeliveryMailbox<VersionedChangeSet<CacheChange<K, T>>> = h.queue.subscribe()
+    let mailbox: DeliveryMailbox<SequencedChangeSet<CacheChange<K, T>>> = h.queue.subscribe()
     let res: CacheJoinResult<K, T> = h.lock.with_lock_blocking { mut st =>
         let can_join: bool = match st.phase {
             .Idle => true
@@ -420,7 +537,7 @@ pub fn CacheRefCountHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portabl
             .Starting { owner_id, .. } => owner_id == caller_id
         }
         if !can_join {
-            CacheJoinResult { ok: false, should_start: false, generation: 0, snapshot_version: 0, snapshot: .None }
+            CacheJoinResult { ok: false, should_start: false, generation: 0, snapshot_seq: 0, snapshot: .None }
         } else {
             let should_start: bool = st.phase is .Idle
             let gen: u64 = match st.phase {
@@ -436,7 +553,7 @@ pub fn CacheRefCountHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portabl
             }
             st.sub_count += 1
             let snap: Option<ChangeSet<CacheChange<K, T>>> = cache_rc_snapshot(st.items, st.order, st.version)
-            CacheJoinResult { ok: true, should_start, generation: gen, snapshot_version: st.version, snapshot: move snap }
+            CacheJoinResult { ok: true, should_start, generation: gen, snapshot_seq: st.publish_seq, snapshot: move snap }
         }
     } catch { e => {
         DeliveryMailbox.close(move mailbox)
@@ -449,7 +566,7 @@ pub fn CacheRefCountHub.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portabl
     CacheRefCountJoin {
         subscription: CacheRefCountSub {
             snapshot: clone_detached(res.snapshot),
-            snapshot_version: res.snapshot_version,
+            snapshot_seq: res.snapshot_seq,
             joined_gen: res.generation,
             mailbox: move mailbox,
             active_gen: h.active_gen.share(),
@@ -490,6 +607,7 @@ pub fn CacheRefCountHub.rollback_start<K: std.Portable, T: std.Portable>(h: Cach
             st.items.clear()
             st.order.clear()
             st.version = 0
+            st.publish_seq = 0
             st.sub_count = 0
             st.next_gen = st.next_gen.wrapping_add(1)
             h.active_gen.with { p => p.value.store(0u64, .Release) }
@@ -503,23 +621,27 @@ pub fn CacheRefCountHub.publish<K: std.Clone + std.Eq + std.Hash + std.Portable,
     generation: u64,
     move batch: ChangeSet<CacheChange<K, T>>,
 ) -> bool {
-    let vcs: VersionedChangeSet<CacheChange<K, T>> = VersionedChangeSet.new(move batch)
-    let accepted: bool = h.lock.with_lock_blocking { mut st =>
+    let seq_opt: Option<u64> = h.lock.with_lock_blocking { mut st =>
         let ok: bool = match st.phase {
             .Connected { generation: cur } => cur == generation
             .Starting { generation: cur, .. } => cur == generation
             .Idle => false
         }
         if ok {
-            apply_cache_changes(mut st.items, mut st.order, vcs.change_set.changes.view_of())
-            st.version = vcs.change_set.version
+            apply_cache_changes(mut st.items, mut st.order, batch.changes.view_of())
+            st.version = batch.version
+            st.publish_seq = std.u64.saturating_add(st.publish_seq, 1)
+            .Some(st.publish_seq)
+        } else {
+            .None
         }
-        ok
-    } catch { CollectionError.Poisoned => false, CollectionError.MissingKey => false, CollectionError.IndexOutOfRange => false, CollectionError.NestedUpdate => false, CollectionError.Contended => false, CollectionError.Disposed => false }
-    if accepted {
-        h.queue.push(move vcs)
+    } catch { CollectionError.Poisoned => .None, CollectionError.MissingKey => .None, CollectionError.IndexOutOfRange => .None, CollectionError.NestedUpdate => .None, CollectionError.Contended => .None, CollectionError.Disposed => .None }
+    if seq_opt is .Some(seq) {
+        h.queue.push(SequencedChangeSet { seq, change_set: move batch })
+        true
+    } else {
+        false
     }
-    accepted
 }
 
 pub fn CacheRefCountSub.is_active<K: std.Portable, T: std.Portable>(s: CacheRefCountSub<K, T>) -> bool {
@@ -551,11 +673,11 @@ pub fn CacheRefCountSub.poll<K: std.Portable + std.Storable, T: std.Portable + s
         out.push(move snap)
     }
     if s.mailbox.has_pending() {
-        let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
+        let raw: Vec<SequencedChangeSet<CacheChange<K, T>>> = []
         let _n: u64 = s.mailbox.drain_into(mut raw)
-        for vcs in move raw {
-            if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
-                out.push(move cs)
+        for scs in move raw {
+            if scs.seq > s.snapshot_seq {
+                out.push(move scs.change_set)
             }
         }
     }
@@ -563,7 +685,7 @@ pub fn CacheRefCountSub.poll<K: std.Portable + std.Storable, T: std.Portable + s
 }
 
 pub fn CacheRefCountSub.close<K: std.Portable, T: std.Portable>(move s: CacheRefCountSub<K, T>) -> bool {
-    let CacheRefCountSub { snapshot: _sn, snapshot_version: _sv, joined_gen, mailbox, active_gen, lock, closed } = s
+    let CacheRefCountSub { snapshot: _sn, snapshot_seq: _ss, joined_gen, mailbox, active_gen, lock, closed } = s
     DeliveryMailbox.close(move mailbox)
     let is_gen_live: bool = active_gen.with({ p => p.value.load(.Acquire) }) == joined_gen
     let should_teardown: bool = if !closed && is_gen_live {
@@ -576,6 +698,7 @@ pub fn CacheRefCountSub.close<K: std.Portable, T: std.Portable>(move s: CacheRef
                 st.items.clear()
                 st.order.clear()
                 st.version = 0
+                st.publish_seq = 0
                 st.next_gen = st.next_gen.wrapping_add(1)
                 active_gen.with { p => p.value.store(0u64, .Release) }
                 true
@@ -597,5 +720,110 @@ impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ChangePipe<
     }
     fn poll_changes(mut s: CacheRefCountSub<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
         CacheRefCountSub.poll(mut s)
+    }
+}
+
+/// Layer B pull-based ref_count ChangePipe sharing one upstream cache ChangePipe across subscribers.
+pub linear struct CacheRefCountPipe<K, T, P> {
+    priv upstream: P
+    priv hub: CacheRefCountHub<K, T>
+    priv primary: CacheRefCountSub<K, T>
+    priv generation: u64
+}
+
+pub fn CacheRefCountPipe.new<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+) -> CacheRefCountPipe<K, T, P> {
+    let queue: DeliveryQueue<SequencedChangeSet<CacheChange<K, T>>> = DeliveryQueue.new<SequencedChangeSet<CacheChange<K, T>>>()
+    let mailbox: DeliveryMailbox<SequencedChangeSet<CacheChange<K, T>>> = queue.subscribe()
+    let lock: SourceLock<CacheRefCountState<K, T>> = SourceLock.new(CacheRefCountState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        version: 0,
+        publish_seq: 0,
+        sub_count: 1,
+        next_gen: 2,
+        phase: .Connected { generation: 1 },
+    })
+    let active_gen: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(1u64)))
+    let primary: CacheRefCountSub<K, T> = CacheRefCountSub {
+        snapshot: .None,
+        snapshot_seq: 0,
+        joined_gen: 1,
+        mailbox: move mailbox,
+        active_gen: active_gen.share(),
+        lock: lock.share(),
+        closed: false,
+    }
+    let hub: CacheRefCountHub<K, T> = CacheRefCountHub { queue, lock, active_gen }
+    CacheRefCountPipe { upstream: move upstream, hub, primary, generation: 1 }
+}
+
+pub fn ref_count_cache<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move upstream: P,
+) -> CacheRefCountPipe<K, T, P> {
+    CacheRefCountPipe.new(move upstream)
+}
+
+pub fn CacheRefCountPipe.subscribe<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard>(
+    p: CacheRefCountPipe<K, T, P>,
+    caller_id: u64,
+) -> CacheRefCountSub<K, T> fails { CollectionError } {
+    let join: CacheRefCountJoin<K, T> = p.hub.subscribe(caller_id)?
+    let CacheRefCountJoin { subscription, should_start: _ss, generation: _g } = join
+    move subscription
+}
+
+pub fn CacheRefCountPipe.subscriber_count<K: std.Portable, T: std.Portable, P: ?Discard>(
+    p: CacheRefCountPipe<K, T, P>,
+) -> u64 fails { CollectionError } {
+    p.hub.subscriber_count()?
+}
+
+pub fn CacheRefCountPipe.pump<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheRefCountPipe<K, T, P>,
+) -> u64 fails { CollectionError } {
+    if !ChangePipe.has_pending(p.upstream) {
+        return 0
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.upstream)?
+    let count: u64 = 0
+    for batch in move batches {
+        if p.hub.publish(p.generation, move batch) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn CacheRefCountPipe.has_pending<K: std.Portable, T: std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    p: CacheRefCountPipe<K, T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.upstream) || p.primary.has_pending()
+}
+
+pub fn CacheRefCountPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheRefCountPipe<K, T, P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let _n: u64 = p.pump()?
+    p.primary.poll()
+}
+
+pub fn CacheRefCountPipe.into_upstream<K: std.Portable, T: std.Portable, P: ?Discard>(
+    move p: CacheRefCountPipe<K, T, P>,
+) -> P {
+    let CacheRefCountPipe { upstream, hub, primary, generation: _g } = p
+    let _td: bool = CacheRefCountSub.close(move primary)
+    CacheRefCountHub.close(move hub)
+    move upstream
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheRefCountPipe<K, T, P> {
+    fn has_pending(s: CacheRefCountPipe<K, T, P>) -> bool {
+        CacheRefCountPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheRefCountPipe<K, T, P>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheRefCountPipe.poll(mut s)?
     }
 }

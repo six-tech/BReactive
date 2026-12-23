@@ -227,12 +227,34 @@ pub fn ExpiryTimer.is_closed(t: ExpiryTimer) -> bool {
     t.timer.is_closed()
 }
 
+pub fn ExpiryTimer.is_polling(t: ExpiryTimer) -> bool {
+    t.polling_ns is .Some(_)
+}
+
 pub fn ExpiryTimer.active_generation(t: ExpiryTimer) -> u64 {
     t.active_generation
 }
 
 pub fn ExpiryTimer.fire(mut t: ExpiryTimer, generation: u64) -> bool {
     t.timer.fire(generation)
+}
+
+/// Plans the timer to fire immediately on service Scheduler (delay 0).
+pub fn ExpiryTimer.plan_now(mut t: ExpiryTimer, now_ns: u64) needs { Scheduler } {
+    if t.timer.is_closed() {
+        return
+    }
+    if t.timer.disarm() is .Some(prev) {
+        let _c: bool = Scheduler.cancel(prev)
+    }
+    t.due_ns = now_ns
+    if t.timer.arm() is .Some(generation) {
+        t.active_generation = generation
+        let handle: ScheduledHandle = Scheduler.schedule_after(0u64, generation)
+        if t.timer.store(generation, handle) is .Some(stale) {
+            let _c: bool = Scheduler.cancel(stale)
+        }
+    }
 }
 
 /// Plans or reschedules the timer on service Scheduler for the earliest due time next_due.
@@ -1139,7 +1161,6 @@ pub linear struct CacheExpirePipe<K, T, P, S> {
     priv pipe: P
     priv selector: S
     priv state: CacheExpireState<K, T>
-    priv queued: Vec<ChangeSet<CacheChange<K, T>>>
 }
 
 pub fn CacheExpirePipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, S: TtlSelector<T>>(
@@ -1151,14 +1172,13 @@ pub fn CacheExpirePipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, S:
         pipe,
         selector,
         state: CacheExpireState.new<K, T>(polling_ns),
-        queued: [],
     }
 }
 
 pub fn CacheExpirePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, S>(
     p: CacheExpirePipe<K, T, P, S>,
 ) -> bool {
-    !p.queued.is_empty() || ChangePipe.has_pending(p.pipe)
+    ChangePipe.has_pending(p.pipe)
 }
 
 pub fn CacheExpirePipe.active_timer_generation<K, T, P: ?Discard, S>(p: CacheExpirePipe<K, T, P, S>) -> u64 {
@@ -1181,7 +1201,7 @@ priv fn apply_cache_expire_sel<K: std.Clone + std.Eq + std.Hash + std.Storable, 
 pub fn CacheExpirePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, S: TtlSelector<T>>(
     mut p: CacheExpirePipe<K, T, P, S>,
 ) -> Vec<ChangeSet<CacheChange<K, T>>> needs { Scheduler } fails { CollectionError } {
-    let out: Vec<ChangeSet<CacheChange<K, T>>> = std.mem.take(mut p.queued)
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
     let now_ns: u64 = Scheduler.now_ns()
     if ChangePipe.has_pending(p.pipe) {
         let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
@@ -1198,9 +1218,11 @@ pub fn CacheExpirePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: 
         }
         p.state.timer.plan(p.state.next_due_ns(), now_ns)
     }
-    if p.state.expire_due(now_ns) is .Some(exp) {
-        out.push(move exp)
-        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    if !p.state.timer.is_polling() {
+        if p.state.expire_due(now_ns) is .Some(exp) {
+            out.push(move exp)
+            p.state.timer.plan(p.state.next_due_ns(), now_ns)
+        }
     }
     out
 }
@@ -1220,7 +1242,7 @@ pub fn CacheExpirePipe.on_timer_fired<K: std.Clone + std.Eq + std.Hash, T: std.C
 
 pub fn CacheExpirePipe.close<K, T, P: ?Discard, S>(move p: CacheExpirePipe<K, T, P, S>) -> P needs { Scheduler } {
     p.state.timer.close()
-    let CacheExpirePipe { pipe, selector: _s, state: _st, queued: _q } = p
+    let CacheExpirePipe { pipe, selector: _s, state: _st } = p
     move pipe
 }
 
@@ -1231,11 +1253,18 @@ pub fn cache_expire_after_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     CacheExpirePipe.new(move pipe, FnTtlSelector.new(func), .None)
 }
 
+pub fn cache_expire_after_with_polling_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> Option<u64>,
+    polling_ns: u64,
+) -> CacheExpirePipe<K, T, P, FnTtlSelector<T>> {
+    CacheExpirePipe.new(move pipe, FnTtlSelector.new(func), .Some(polling_ns))
+}
+
 pub linear struct ListExpirePipe<T, P, S> {
     priv pipe: P
     priv selector: S
     priv state: ListExpireState<T>
-    priv queued: Vec<ChangeSet<ListChange<T>>>
 }
 
 pub fn ListExpirePipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, S: TtlSelector<T>>(
@@ -1247,14 +1276,13 @@ pub fn ListExpirePipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, S: TtlSele
         pipe,
         selector,
         state: ListExpireState.new<T>(polling_ns),
-        queued: [],
     }
 }
 
 pub fn ListExpirePipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, S>(
     p: ListExpirePipe<T, P, S>,
 ) -> bool {
-    !p.queued.is_empty() || ChangePipe.has_pending(p.pipe)
+    ChangePipe.has_pending(p.pipe)
 }
 
 pub fn ListExpirePipe.active_timer_generation<T, P: ?Discard, S>(p: ListExpirePipe<T, P, S>) -> u64 {
@@ -1277,7 +1305,7 @@ priv fn apply_list_expire_sel<T: std.Clone + std.Storable, S: TtlSelector<T>>(
 pub fn ListExpirePipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, S: TtlSelector<T>>(
     mut p: ListExpirePipe<T, P, S>,
 ) -> Vec<ChangeSet<ListChange<T>>> needs { Scheduler } fails { CollectionError } {
-    let out: Vec<ChangeSet<ListChange<T>>> = std.mem.take(mut p.queued)
+    let out: Vec<ChangeSet<ListChange<T>>> = []
     let now_ns: u64 = Scheduler.now_ns()
     if ChangePipe.has_pending(p.pipe) {
         let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
@@ -1294,9 +1322,11 @@ pub fn ListExpirePipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange
         }
         p.state.timer.plan(p.state.next_due_ns(), now_ns)
     }
-    if p.state.expire_due(now_ns) is .Some(exp) {
-        out.push(move exp)
-        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    if !p.state.timer.is_polling() {
+        if p.state.expire_due(now_ns) is .Some(exp) {
+            out.push(move exp)
+            p.state.timer.plan(p.state.next_due_ns(), now_ns)
+        }
     }
     out
 }
@@ -1316,7 +1346,7 @@ pub fn ListExpirePipe.on_timer_fired<T: std.Clone, P: ?Discard, S>(
 
 pub fn ListExpirePipe.close<T, P: ?Discard, S>(move p: ListExpirePipe<T, P, S>) -> P needs { Scheduler } {
     p.state.timer.close()
-    let ListExpirePipe { pipe, selector: _s, state: _st, queued: _q } = p
+    let ListExpirePipe { pipe, selector: _s, state: _st } = p
     move pipe
 }
 
@@ -1325,4 +1355,264 @@ pub fn list_expire_after_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
     func: fn(T) -> Option<u64>,
 ) -> ListExpirePipe<T, P, FnTtlSelector<T>> {
     ListExpirePipe.new(move pipe, FnTtlSelector.new(func), .None)
+}
+
+pub fn list_expire_after_with_polling_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    func: fn(T) -> Option<u64>,
+    polling_ns: u64,
+) -> ListExpirePipe<T, P, FnTtlSelector<T>> {
+    ListExpirePipe.new(move pipe, FnTtlSelector.new(func), .Some(polling_ns))
+}
+
+// ---------- Layer B: Source-removing expiration pipes ----------
+
+/// Layer B driver removing expired entries directly from a SourceCache on service Scheduler.
+pub linear struct SourceCacheExpirePipe<K, T, S> {
+    priv source: SourceCache<K, T>
+    priv conn: CacheConnection<K, T>
+    priv selector: S
+    priv state: SourceCacheExpireState<K, T>
+}
+
+pub fn SourceCacheExpirePipe.new<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, S: TtlSelector<T>>(
+    source: SourceCache<K, T>,
+    move selector: S,
+    polling_ns: Option<u64>,
+) -> SourceCacheExpirePipe<K, T, S> fails { CollectionError } {
+    let conn: CacheConnection<K, T> = source.connect()?
+    SourceCacheExpirePipe {
+        source: source.share(),
+        conn: move conn,
+        selector,
+        state: SourceCacheExpireState.new<K, T>(polling_ns),
+    }
+}
+
+pub fn SourceCacheExpirePipe.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable, S>(
+    p: SourceCacheExpirePipe<K, T, S>,
+) -> bool {
+    ChangePipe.has_pending(p.conn)
+}
+
+pub fn SourceCacheExpirePipe.is_timer_armed<K, T, S>(p: SourceCacheExpirePipe<K, T, S>) -> bool {
+    p.state.timer.is_armed()
+}
+
+pub fn SourceCacheExpirePipe.active_timer_generation<K, T, S>(p: SourceCacheExpirePipe<K, T, S>) -> u64 {
+    p.state.timer.active_generation()
+}
+
+priv fn apply_src_cache_expire_sel<K: std.Clone + std.Eq + std.Hash, T, S: TtlSelector<T>>(
+    mut st: SourceCacheExpireState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    sel: S,
+    now_ns: u64,
+) {
+    st.apply_source_with(batch, { item => TtlSelector.ttl_ns(sel, item) }, now_ns)
+}
+
+pub fn SourceCacheExpirePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, S: TtlSelector<T>>(
+    mut p: SourceCacheExpirePipe<K, T, S>,
+) -> Vec<CacheEntry<K, T>> needs { Scheduler } fails { CollectionError } {
+    let now_ns: u64 = Scheduler.now_ns()
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_cache_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    if p.state.timer.is_polling() {
+        return []
+    }
+    let removed: Vec<CacheEntry<K, T>> = expire_source_cache(mut p.state, p.source, now_ns)?
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_cache_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+    }
+    if p.state.take_catch_up() {
+        p.state.timer.plan_now(now_ns)
+    } else {
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    removed
+}
+
+pub fn SourceCacheExpirePipe.on_timer_fired<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, S: TtlSelector<T>>(
+    mut p: SourceCacheExpirePipe<K, T, S>,
+    generation: u64,
+) -> Vec<CacheEntry<K, T>> needs { Scheduler } fails { CollectionError } {
+    if !p.state.timer.fire(generation) {
+        return []
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_cache_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+    }
+    let removed: Vec<CacheEntry<K, T>> = expire_source_cache(mut p.state, p.source, now_ns)?
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_cache_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+    }
+    if p.state.take_catch_up() {
+        p.state.timer.plan_now(now_ns)
+    } else {
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    removed
+}
+
+pub fn SourceCacheExpirePipe.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable, S>(
+    move p: SourceCacheExpirePipe<K, T, S>,
+) needs { Scheduler } {
+    p.state.timer.close()
+    let SourceCacheExpirePipe { source, conn, selector: _s, state: _st } = p
+    CacheConnection.close(move conn)
+    SourceCache.close(move source)
+}
+
+pub fn source_cache_expire_after_fn<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    source: SourceCache<K, T>,
+    func: fn(T) -> Option<u64>,
+) -> SourceCacheExpirePipe<K, T, FnTtlSelector<T>> fails { CollectionError } {
+    SourceCacheExpirePipe.new(source, FnTtlSelector.new(func), .None)?
+}
+
+pub fn source_cache_expire_after_with_polling_fn<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    source: SourceCache<K, T>,
+    func: fn(T) -> Option<u64>,
+    polling_ns: u64,
+) -> SourceCacheExpirePipe<K, T, FnTtlSelector<T>> fails { CollectionError } {
+    SourceCacheExpirePipe.new(source, FnTtlSelector.new(func), .Some(polling_ns))?
+}
+
+/// Layer B driver removing expired items directly from a SourceList on service Scheduler.
+pub linear struct SourceListExpirePipe<T, S> {
+    priv source: SourceList<T>
+    priv conn: ListConnection<T>
+    priv selector: S
+    priv state: SourceListExpireState<T>
+}
+
+pub fn SourceListExpirePipe.new<T: std.Clone + std.Portable + std.Storable, S: TtlSelector<T>>(
+    source: SourceList<T>,
+    move selector: S,
+    polling_ns: Option<u64>,
+) -> SourceListExpirePipe<T, S> fails { CollectionError } {
+    let conn: ListConnection<T> = source.connect()?
+    SourceListExpirePipe {
+        source: source.share(),
+        conn: move conn,
+        selector,
+        state: SourceListExpireState.new<T>(polling_ns),
+    }
+}
+
+pub fn SourceListExpirePipe.has_pending<T: std.Portable + std.Storable, S>(p: SourceListExpirePipe<T, S>) -> bool {
+    ChangePipe.has_pending(p.conn)
+}
+
+pub fn SourceListExpirePipe.is_timer_armed<T, S>(p: SourceListExpirePipe<T, S>) -> bool {
+    p.state.timer.is_armed()
+}
+
+pub fn SourceListExpirePipe.active_timer_generation<T, S>(p: SourceListExpirePipe<T, S>) -> u64 {
+    p.state.timer.active_generation()
+}
+
+priv fn apply_src_list_expire_sel<T, S: TtlSelector<T>>(
+    mut st: SourceListExpireState<T>,
+    batch: ChangeSet<ListChange<T>>,
+    sel: S,
+    now_ns: u64,
+) {
+    st.apply_source_with(batch, { item => TtlSelector.ttl_ns(sel, item) }, now_ns)
+}
+
+pub fn SourceListExpirePipe.poll<T: std.Clone + std.Portable + std.Storable, S: TtlSelector<T>>(
+    mut p: SourceListExpirePipe<T, S>,
+) -> Vec<T> needs { Scheduler } fails { CollectionError } {
+    let now_ns: u64 = Scheduler.now_ns()
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_list_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    if p.state.timer.is_polling() {
+        return []
+    }
+    let removed: Vec<T> = expire_source_list(mut p.state, p.source, now_ns)?
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_list_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+    }
+    if p.state.take_catch_up() {
+        p.state.timer.plan_now(now_ns)
+    } else {
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    removed
+}
+
+pub fn SourceListExpirePipe.on_timer_fired<T: std.Clone + std.Portable + std.Storable, S: TtlSelector<T>>(
+    mut p: SourceListExpirePipe<T, S>,
+    generation: u64,
+) -> Vec<T> needs { Scheduler } fails { CollectionError } {
+    if !p.state.timer.fire(generation) {
+        return []
+    }
+    let now_ns: u64 = Scheduler.now_ns()
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_list_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+    }
+    let removed: Vec<T> = expire_source_list(mut p.state, p.source, now_ns)?
+    if ChangePipe.has_pending(p.conn) {
+        let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.conn)?
+        for batch in move batches {
+            apply_src_list_expire_sel(mut p.state, batch, p.selector, now_ns)
+        }
+    }
+    if p.state.take_catch_up() {
+        p.state.timer.plan_now(now_ns)
+    } else {
+        p.state.timer.plan(p.state.next_due_ns(), now_ns)
+    }
+    removed
+}
+
+pub fn SourceListExpirePipe.close<T: std.Portable, S>(move p: SourceListExpirePipe<T, S>) needs { Scheduler } {
+    p.state.timer.close()
+    let SourceListExpirePipe { source, conn, selector: _s, state: _st } = p
+    ListConnection.close(move conn)
+    SourceList.close(move source)
+}
+
+pub fn source_list_expire_after_fn<T: std.Clone + std.Portable + std.Storable>(
+    source: SourceList<T>,
+    func: fn(T) -> Option<u64>,
+) -> SourceListExpirePipe<T, FnTtlSelector<T>> fails { CollectionError } {
+    SourceListExpirePipe.new(source, FnTtlSelector.new(func), .None)?
+}
+
+pub fn source_list_expire_after_with_polling_fn<T: std.Clone + std.Portable + std.Storable>(
+    source: SourceList<T>,
+    func: fn(T) -> Option<u64>,
+    polling_ns: u64,
+) -> SourceListExpirePipe<T, FnTtlSelector<T>> fails { CollectionError } {
+    SourceListExpirePipe.new(source, FnTtlSelector.new(func), .Some(polling_ns))?
 }

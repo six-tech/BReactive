@@ -1,0 +1,1322 @@
+namespace breactive
+
+// ============================================================================
+// Helper functors & test pipes for regression tests
+// ============================================================================
+
+@derive(Copy)
+priv struct RegDouble {}
+
+impl ComputedMapper<u64, u64> for RegDouble {
+    fn map_value(_s: RegDouble, item: u64) -> u64 {
+        item * 2
+    }
+}
+
+impl OwnedMapper<u64, u64> for RegDouble {
+    fn map_owned(_s: RegDouble, item: u64) -> u64 {
+        item * 2
+    }
+}
+
+@derive(Copy)
+priv struct RegAddTen {}
+
+impl ComputedMapper<u64, u64> for RegAddTen {
+    fn map_value(_s: RegAddTen, item: u64) -> u64 {
+        item + 10
+    }
+}
+
+@derive(Copy)
+priv struct RegParity {}
+
+impl ComputedMapper<u64, u64> for RegParity {
+    fn map_value(_s: RegParity, item: u64) -> u64 {
+        item % 2
+    }
+}
+
+@derive(Copy)
+priv struct RegIsPositive {}
+
+impl ComputedMapper<u64, bool> for RegIsPositive {
+    fn map_value(_s: RegIsPositive, item: u64) -> bool {
+        item > 0
+    }
+}
+
+@derive(Copy)
+priv struct RegSumMod2 {}
+
+impl Combiner2<u64, u64, u64> for RegSumMod2 {
+    fn combine(_s: RegSumMod2, a: u64, b: u64) -> u64 {
+        (a + b) % 2
+    }
+}
+
+@derive(Copy)
+priv struct RegBothPositive {}
+
+impl Combiner2<u64, u64, bool> for RegBothPositive {
+    fn combine(_s: RegBothPositive, a: u64, b: u64) -> bool {
+        a > 0 && b > 0
+    }
+}
+
+@derive(Copy)
+priv struct RegSum3 {}
+
+impl Combiner3<u64, u64, u64, u64> for RegSum3 {
+    fn combine(_s: RegSum3, a: u64, b: u64, c: u64) -> u64 {
+        a + b + c
+    }
+}
+
+@derive(Copy)
+priv struct RegEvenPred {}
+
+impl Predicate<u64> for RegEvenPred {
+    fn matches(_s: RegEvenPred, item: u64) -> bool {
+        item % 2 == 0
+    }
+}
+
+@derive(Copy)
+priv struct RegEvenHalf {}
+
+impl OwnedMapper<u64, Option<u64>> for RegEvenHalf {
+    fn map_owned(_s: RegEvenHalf, item: u64) -> Option<u64> {
+        if item % 2 == 0 {
+            .Some(item / 2)
+        } else {
+            .None
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RegMod10Eq {}
+
+impl ValueEquality<u64> for RegMod10Eq {
+    fn same(_s: RegMod10Eq, a: u64, b: u64) -> bool {
+        (a % 10) == (b % 10)
+    }
+}
+
+@derive(Copy)
+priv struct RegAddPair {}
+
+impl ValueCombiner<u64, u64, u64> for RegAddPair {
+    fn combine(_s: RegAddPair, a: u64, b: u64) -> u64 {
+        a + b
+    }
+}
+
+@derive(Copy)
+priv struct RegAccSum {}
+
+impl ValueAccumulator<u64, u64> for RegAccSum {
+    fn step(_s: RegAccSum, acc: u64, item: u64) -> u64 {
+        acc + item
+    }
+}
+
+@derive(Copy)
+priv struct RegMapErrWrap {}
+
+impl OwnedMapper<ReactiveError, ReactiveError> for RegMapErrWrap {
+    fn map_owned(_s: RegMapErrWrap, item: ReactiveError) -> ReactiveError {
+        match item {
+            .Disposed => .External("mapped:disposed")
+            .Cycle => .External("mapped:cycle")
+            .Poisoned => .External("mapped:poisoned")
+            .External(msg) => .External("wrapped:$msg")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RegErrCodeToStr {}
+
+impl OwnedMapper<u64, str> for RegErrCodeToStr {
+    fn map_owned(_s: RegErrCodeToStr, code: u64) -> str {
+        "err-$code"
+    }
+}
+
+priv struct RegPollCountingPipe {
+    items: Vec<u64>
+    polls: u64
+}
+
+impl ValuePipe<u64> for RegPollCountingPipe {
+    fn has_pending(s: RegPollCountingPipe) -> bool {
+        !s.items.is_empty()
+    }
+    fn poll_values(mut s: RegPollCountingPipe) -> Vec<u64> fails { ReactiveError } {
+        s.polls += 1
+        std.mem.take(mut s.items)
+    }
+}
+
+@derive(Copy)
+priv struct RegFailingPipe {
+    fail_now: bool
+}
+
+impl ValuePipe<u64> for RegFailingPipe {
+    fn has_pending(s: RegFailingPipe) -> bool {
+        s.fail_now
+    }
+    fn poll_values(mut s: RegFailingPipe) -> Vec<u64> fails { ReactiveError } {
+        if s.fail_now {
+            s.fail_now = false
+            fail .Disposed
+        }
+        []
+    }
+}
+
+priv linear struct RegBusSelector {
+    bus_a: EventBus<u64>
+    bus_b: EventBus<u64>
+}
+
+impl InnerStreamSelector<u64, EventMailbox<u64>> for RegBusSelector {
+    fn select_stream(s: RegBusSelector, item: u64) -> EventMailbox<u64> {
+        if item == 1 {
+            s.bus_a.subscribe()
+        } else {
+            s.bus_b.subscribe()
+        }
+    }
+}
+
+impl Closeable for RegBusSelector {
+    fn close_handle(move s: RegBusSelector) {
+        let RegBusSelector { bus_a, bus_b } = s
+        EventBus.close(move bus_a)
+        EventBus.close(move bus_b)
+    }
+}
+
+priv linear struct RegEffectSumHandler {
+    total: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+impl EffectHandler<u64> for RegEffectSumHandler {
+    fn on_value(s: RegEffectSumHandler, value: u64) {
+        let _p: u64 = s.total.with { p => p.value.fetch_add(value, .AcqRel) }
+    }
+}
+
+priv linear struct RegActivationCounterHook {
+    tag: u64
+    fail_on_activate: bool
+    activated: Shared<std.sync.CachePadded<Atomic<u64>>>
+    disposed: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+impl ActivationHook for RegActivationCounterHook {
+    fn on_activate(s: RegActivationCounterHook, bag: DisposeBag) -> () fails { ReactiveError } {
+        let _a: u64 = s.activated.with { p => p.value.fetch_add(1, .AcqRel) }
+        let d_flag: Shared<std.sync.CachePadded<Atomic<bool>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(false)))
+        bag.add(Subscription.from_flag(move d_flag, s.disposed.share()))
+        if s.fail_on_activate {
+            fail .External("hook-${s.tag}-failed")
+        }
+    }
+}
+
+impl Closeable for RegActivationCounterHook {
+    fn close_handle(move s: RegActivationCounterHook) {
+        let RegActivationCounterHook { tag: _t, fail_on_activate: _f, activated, disposed } = s
+        Shared.release(move activated)
+        Shared.release(move disposed)
+    }
+}
+
+priv linear struct RegViewModel {
+    act: ViewModelActivator
+}
+
+impl ActivatableViewModel for RegViewModel {
+    fn activator(s: RegViewModel) -> ViewModelActivator {
+        s.act.share()
+    }
+}
+
+// ============================================================================
+// Bug #10 & Subscription UnsubFlag tests
+// ============================================================================
+
+test "regression Bug#10: DeliveryMailbox.unsubscribe_handle unsubscribes idempotently without double-decrement" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m1: DeliveryMailbox<u64> = q.subscribe()
+    let sub1: Subscription = m1.unsubscribe_handle()
+    assert_eq_u64(q.subscriber_count(), 1)
+    assert_true(m1.is_alive())
+
+    q.push(10u64)
+    assert_true(m1.has_pending())
+    assert_eq_u64(m1.pop() ?? 0, 10)
+
+    // Dispose via non-generic Subscription handle
+    Subscription.dispose(move sub1)
+    assert_false(m1.is_alive())
+    assert_eq_u64(q.subscriber_count(), 0)
+    assert_false(q.has_subscribers())
+    assert_eq_u64(q.pending_count(), 0)
+    assert_false(m1.has_pending())
+
+    // Subsequent pushes are dropped and push_single returns false
+    q.push(20u64)
+    assert_eq_u64(q.pending_count(), 0)
+    assert_true(m1.pop().is_none())
+    let single_res: Result<bool, CollectionError> = try { q.push_single(30u64)? }
+    assert_true(single_res == .Ok(false))
+
+    // Subscribing a new mailbox prunes the dead entry cleanly and push_single succeeds
+    let m2: DeliveryMailbox<u64> = q.subscribe()
+    let sub2: Subscription = m2.unsubscribe_handle()
+    assert_eq_u64(q.subscriber_count(), 1)
+    let single_res2: Result<bool, CollectionError> = try { q.push_single(40u64)? }
+    assert_true(single_res2 == .Ok(true))
+    assert_eq_u64(m2.pop() ?? 0, 40)
+
+    // Closing m1 after sub1 already disposed MUST NOT decrement active_subs (stays 1!)
+    DeliveryMailbox.close(move m1)
+    assert_eq_u64(q.subscriber_count(), 1)
+
+    // Reverse order: unsubscribe m2 directly, THEN dispose sub2 -> stays 0 without underflow!
+    assert_true(m2.unsubscribe())
+    assert_eq_u64(q.subscriber_count(), 0)
+    Subscription.dispose(move sub2)
+    assert_eq_u64(q.subscriber_count(), 0)
+
+    DeliveryMailbox.close(move m2)
+    DeliveryQueue.close(move q)
+}
+
+priv fn reg_delivery_sub_push_worker(
+    q_ch: std.sync.Channel<DeliveryQueue<u64>>,
+    barrier: std.sync.Barrier,
+    count: u64,
+) {
+    match q_ch.try_recv() {
+        .Ok(q) => {
+            let _leader: bool = barrier.wait()
+            for i in 1..=count {
+                q.push(i)
+            }
+            DeliveryQueue.close(move q)
+        }
+        .Err(_) => {}
+    }
+}
+
+test "regression Bug#10: concurrent subscribe and push never drops items after subscribe returns" {
+    provide { std.tasks.PoolTasks } {
+        let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2)
+        let q_ch: std.sync.Channel<DeliveryQueue<u64>> = std.sync.Channel.new<DeliveryQueue<u64>>(1)
+        let q_sink: std.sync.Sink<DeliveryQueue<u64>> = q_ch.sink()
+        match q_sink.try_send(q.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => DeliveryQueue.close(move item)
+            .Err(.Closed { item }) => DeliveryQueue.close(move item)
+        }
+        std.sync.Sink.release(move q_sink)
+
+        let m: DeliveryMailbox<u64> = q.subscribe()
+        scope {
+            let writer = fork { reg_delivery_sub_push_worker(q_ch, barrier, 200) }
+            let _l: bool = barrier.wait()
+            // Also subscribe a second mailbox concurrently with live pushes
+            let m2: DeliveryMailbox<u64> = q.subscribe()
+            writer.join_ok()
+            // After join, push sentinel 9999 — BOTH mailboxes must receive it
+            q.push(9999u64)
+            let out1: Vec<u64> = []
+            let _n1: u64 = m.drain_into(mut out1)
+            assert_eq_u64(out1.len(), 201)
+            assert_eq_u64(out1[200], 9999)
+
+            let out2: Vec<u64> = []
+            let n2: u64 = m2.drain_into(mut out2)
+            assert_true(n2 >= 1)
+            assert_eq_u64(out2[n2 - 1], 9999)
+            DeliveryMailbox.close(move m2)
+        }
+        std.sync.Channel.close_drain(move q_ch) { move item => DeliveryQueue.close(move item) }
+        DeliveryMailbox.close(move m)
+        DeliveryQueue.close(move q)
+    }
+}
+
+// ============================================================================
+// Task 2: Disposable, DisposeWith, DisposeBag.add_child
+// ============================================================================
+
+test "regression Task2: Disposable, DisposeWith trait, and lazy DisposeBag.add_child" {
+    let bag: DisposeBag = DisposeBag.new()
+    let c1: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let c2: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let c3: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+
+    // DisposeWith for Subscription
+    let s1: Subscription = Subscription.from_counter(c1.share())
+    DisposeWith.dispose_with_bag(move s1, bag)
+
+    // DisposeWith for Disposable + Disposable.empty / into_subscription
+    let d_empty: Disposable = Disposable.empty()
+    Disposable.dispose(move d_empty)
+    let d1: Disposable = Disposable.new(Subscription.from_counter(c2.share()))
+    DisposeWith.dispose_with_bag(move d1, bag)
+
+    // DisposeWith for CompositeSubscription
+    let comp: CompositeSubscription = CompositeSubscription.new()
+    comp.add(Subscription.from_counter(c3.share()))
+    DisposeWith.dispose_with_bag(move comp, bag)
+
+    // DisposeBag.add_child MUST NOT eagerly dispose child!
+    let child: DisposeBag = DisposeBag.new()
+    let child_ref: DisposeBag = child.share()
+    let child_before: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let child_after: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    child.add(Subscription.from_counter(child_before.share()))
+    bag.add_child(move child)
+
+    // Child is STILL alive until parent disposes!
+    assert_false(child_ref.is_disposed())
+    assert_eq_u64(child_before.with({ p => p.value.load(.Acquire) }), 0)
+
+    // Subscriptions added to child AFTER add_child also stay alive until parent disposes!
+    child_ref.add(Subscription.from_counter(child_after.share()))
+    assert_eq_u64(child_after.with({ p => p.value.load(.Acquire) }), 0)
+
+    // Disposing parent disposes everything including child & late-added child subscriptions
+    bag.dispose()
+    assert_true(child_ref.is_disposed())
+    assert_eq_u64(c1.with({ p => p.value.load(.Acquire) }), 1)
+    assert_eq_u64(c2.with({ p => p.value.load(.Acquire) }), 1)
+    assert_eq_u64(c3.with({ p => p.value.load(.Acquire) }), 1)
+    assert_eq_u64(child_before.with({ p => p.value.load(.Acquire) }), 1)
+    assert_eq_u64(child_after.with({ p => p.value.load(.Acquire) }), 1)
+
+    // Adding a child to an ALREADY disposed parent disposes the child immediately
+    let late_child: DisposeBag = DisposeBag.new()
+    let late_ref: DisposeBag = late_child.share()
+    bag.add_child(move late_child)
+    assert_true(late_ref.is_disposed())
+
+    DisposeBag.close(move late_ref)
+    DisposeBag.close(move child_ref)
+    DisposeBag.close(move bag)
+    Shared.release(move c1)
+    Shared.release(move c2)
+    Shared.release(move c3)
+    Shared.release(move child_before)
+    Shared.release(move child_after)
+}
+
+// ============================================================================
+// Bug #2: Scheduler chained timers & TasksClockScheduler / wait_next_due
+// ============================================================================
+
+test "regression Bug#2: ManualClock.advance_ns_with fires chained timers in same advance" {
+    let clock: ManualClock = ManualClock.new()
+    let fired: Vec<(u64, u64)> = []
+    provide { ManualScheduler(clock.share_state()) } {
+        let _h1: ScheduledHandle = Scheduler.schedule_after(10u64, 1u64)
+        clock.advance_ns_with(25u64) { task_id =>
+            let now: u64 = Scheduler.now_ns()
+            fired.push((task_id, now))
+            if task_id == 1 {
+                // Chained timer due at 10 + 5 = 15 (within 25) -> MUST fire in same advance!
+                let _h2: ScheduledHandle = Scheduler.schedule_after(5u64, 2u64)
+            } else if task_id == 2 {
+                // Chained timer due at 15 + 20 = 35 (past 25) -> stays pending!
+                let _h3: ScheduledHandle = Scheduler.schedule_after(20u64, 3u64)
+            }
+        }
+        assert_eq_u64(clock.now_ns(), 25)
+        assert_eq_u64(fired.len(), 2)
+        assert_eq_u64(fired[0].0, 1)
+        assert_eq_u64(fired[0].1, 10)
+        assert_eq_u64(fired[1].0, 2)
+        assert_eq_u64(fired[1].1, 15)
+        assert_eq_u64(clock.pending_count(), 1)
+        assert_true(clock.next_deadline_ns() == .Some(35u64))
+
+        // Second advance fires task 3 at exact deadline 35
+        clock.advance_ns_with(15u64) { task_id =>
+            fired.push((task_id, Scheduler.now_ns()))
+        }
+        assert_eq_u64(clock.now_ns(), 40)
+        assert_eq_u64(fired.len(), 3)
+        assert_eq_u64(fired[2].0, 3)
+        assert_eq_u64(fired[2].1, 35)
+        assert_eq_u64(clock.pending_count(), 0)
+    }
+    ManualClock.close(move clock)
+}
+
+test "regression Bug#2: TasksClockScheduler shares heap with TasksClock and wait_next_due fires due tasks" {
+    provide { std.sys.Clock.Test } {
+        let clock: TasksClock = TasksClock.new()
+        provide { TasksClockScheduler(clock.share_heap()) } {
+            let now0: u64 = Scheduler.now_ns()
+            let _h1: ScheduledHandle = Scheduler.schedule_after(1000u64, 101u64)
+            let _h2: ScheduledHandle = Scheduler.schedule_after(5000u64, 202u64)
+            assert_eq_u64(clock.pending_count(), 2)
+            assert_true(clock.next_deadline_ns() == .Some(now0 + 1000u64))
+
+            // Waiting shorter than first deadline returns empty
+            let none_yet: Vec<u64> = clock.wait_next_due(400u64)
+            assert_eq_u64(none_yet.len(), 0)
+            assert_eq_u64(clock.pending_count(), 2)
+
+            // Waiting past first deadline wakes and returns task 101
+            let due1: Vec<u64> = clock.wait_next_due(2000u64)
+            assert_eq_u64(due1.len(), 1)
+            assert_eq_u64(due1[0], 101)
+            assert_eq_u64(clock.pending_count(), 1)
+
+            // Waiting past second deadline returns task 202
+            let due2: Vec<u64> = clock.wait_next_due(10000u64)
+            assert_eq_u64(due2.len(), 1)
+            assert_eq_u64(due2[0], 202)
+            assert_eq_u64(clock.pending_count(), 0)
+        }
+        TasksClock.close(move clock)
+    }
+}
+
+// ============================================================================
+// Bug #3: Signal concurrent lost-update & commit-order delivery + unsubscribe_handle
+// ============================================================================
+
+priv fn reg_signal_update_worker(
+    s_ch: std.sync.Channel<Signal<u64>>,
+    barrier: std.sync.Barrier,
+    iters: u64,
+) {
+    match s_ch.try_recv() {
+        .Ok(s) => {
+            let _l: bool = barrier.wait()
+            for _i in 0..iters {
+                let _ch: SignalChange<u64> = s.update { mut v => v += 1 }
+            }
+            Signal.close(move s)
+        }
+        .Err(_) => {}
+    }
+}
+
+test "regression Bug#3: Signal concurrent update has zero lost updates and strict version-ordered change stream" {
+    provide { std.tasks.PoolTasks } {
+        let s: Signal<u64> = Signal.new(0u64)
+        let cs: SignalChangeStream<u64> = s.changes()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(4)
+        let s_ch: std.sync.Channel<Signal<u64>> = std.sync.Channel.new<Signal<u64>>(4)
+        let sink: std.sync.Sink<Signal<u64>> = s_ch.sink()
+        for _i in 0..4u64 {
+            match sink.try_send(s.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Signal.close(move item)
+                .Err(.Closed { item }) => Signal.close(move item)
+            }
+        }
+        std.sync.Sink.release(move sink)
+        scope {
+            let t0 = fork { reg_signal_update_worker(s_ch, barrier, 100) }
+            let t1 = fork { reg_signal_update_worker(s_ch, barrier, 100) }
+            let t2 = fork { reg_signal_update_worker(s_ch, barrier, 100) }
+            let t3 = fork { reg_signal_update_worker(s_ch, barrier, 100) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        std.sync.Channel.close_drain(move s_ch) { move item => Signal.close(move item) }
+
+        // Zero lost updates: 4 * 100 == 400
+        assert_eq_u64(s.get(), 400)
+        assert_eq_u64(s.version(), 400)
+
+        // Strict commit/version ordering on changes()
+        let changes: Vec<SignalChange<u64>> = []
+        let n: u64 = cs.drain_into(mut changes)
+        assert_eq_u64(n, 400)
+        for i in 0..400u64 {
+            assert_eq_u64(changes[i].version, i + 1)
+            assert_eq_u64(changes[i].previous, i)
+            assert_eq_u64(changes[i].current, i + 1)
+        }
+        SignalChangeStream.close(move cs)
+        Signal.close(move s)
+    }
+}
+
+test "regression Bug#3: SignalValueStream and SignalChangeStream unsubscribe_handle" {
+    let s: Signal<u64> = Signal.new(7u64)
+    let vs: SignalValueStream<u64> = s.values()
+    let cs: SignalChangeStream<u64> = s.changes()
+    let vs_sub: Subscription = vs.unsubscribe_handle()
+    let cs_sub: Subscription = cs.unsubscribe_handle()
+
+    // Disposing vs_sub before popping baseline immediately silences baseline and updates
+    assert_true(vs.has_pending())
+    Subscription.dispose(move vs_sub)
+    assert_false(vs.has_pending())
+    assert_true(vs.pop().is_none())
+
+    let _c1: Option<SignalChange<u64>> = s.set(8u64)
+    assert_true(cs.has_pending())
+    assert_eq_u64((cs.pop() ?? SignalChange { previous: 0, current: 0, version: 0 }).current, 8)
+
+    Subscription.dispose(move cs_sub)
+    let _c2: Option<SignalChange<u64>> = s.set(9u64)
+    assert_false(cs.has_pending())
+    assert_true(cs.pop().is_none())
+
+    SignalValueStream.close(move vs)
+    SignalChangeStream.close(move cs)
+    Signal.close(move s)
+}
+
+// ============================================================================
+// Bug #11 & Bug #1: Computed distinct through Readable, from_readable, Computed2/3, CommandWith
+// ============================================================================
+
+priv fn expect_ok_u64(res: Result<u64, ReactiveError>) -> u64 {
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn expect_ok_bool(res: Result<bool, ReactiveError>) -> bool {
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn expect_ok_vv_u64(res: Result<VersionedValue<u64>, ReactiveError>) -> VersionedValue<u64> {
+    match res {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            VersionedValue { version: 0, value: 0 }
+        }
+    }
+}
+
+priv fn expect_ok_vec_u64(res: Result<Vec<u64>, ReactiveError>) -> Vec<u64> {
+    match res {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn expect_ok_vec_pair(res: Result<Vec<(u64, u64)>, ReactiveError>) -> Vec<(u64, u64)> {
+    match res {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn expect_ok_vec_res_str(res: Result<Vec<Result<u64, str>>, ReactiveError>) -> Vec<Result<u64, str>> {
+    match res {
+        .Ok(v) => v.clone()
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+test "regression Bug#11: Computed1.new_distinct and AtomicComputed1.new_distinct honor distinct through Readable" {
+    let s: Signal<u64> = Signal.new(1u64)
+    let parity: Computed1<u64, u64, RegParity> = Computed1.new_distinct(s.read_only(), RegParity {})
+    let cs: SignalChangeStream<u64> = parity.changes()
+    let v0: u64 = expect_ok_u64(try { Readable.version(parity)? })
+    assert_eq_u64(v0, 0)
+
+    // 1 -> 3 keeps parity == 1: Readable MUST NOT advance version or emit change!
+    let _c1: Option<SignalChange<u64>> = s.set(3u64)
+    let stack1: Vec<u64> = []
+    let vv1: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(parity, mut stack1)? })
+    assert_eq_u64(vv1.value, 1)
+    assert_eq_u64(vv1.version, 0)
+    assert_false(cs.has_pending())
+
+    // 3 -> 4 changes parity 1 -> 0: Readable MUST advance version to 1 and emit change!
+    let _c2: Option<SignalChange<u64>> = s.set(4u64)
+    let stack2: Vec<u64> = []
+    let vv2: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(parity, mut stack2)? })
+    assert_eq_u64(vv2.value, 0)
+    assert_eq_u64(vv2.version, 1)
+    assert_true(cs.has_pending())
+    assert_eq_u64((cs.pop() ?? SignalChange { previous: 9, current: 9, version: 0 }).current, 0)
+
+    SignalChangeStream.close(move cs)
+    Computed1.close(move parity)
+    Signal.close(move s)
+
+    // Same verification for AtomicComputed1.new_distinct
+    let asig: AtomicSignal<u64> = AtomicSignal.new(1u64)
+    let ap: AtomicComputed1<u64, u64, RegParity> = AtomicComputed1.new_distinct(asig.read_only(), RegParity {})
+    let acs: SignalChangeStream<u64> = ap.changes()
+    let _ac1: Option<SignalChange<u64>> = asig.set(5u64)
+    let astack1: Vec<u64> = []
+    let av1: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(ap, mut astack1)? })
+    assert_eq_u64(av1.value, 1)
+    assert_eq_u64(av1.version, 0)
+    assert_false(acs.has_pending())
+
+    let _ac2: Option<SignalChange<u64>> = asig.set(6u64)
+    let astack2: Vec<u64> = []
+    let av2: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(ap, mut astack2)? })
+    assert_eq_u64(av2.value, 0)
+    assert_eq_u64(av2.version, 1)
+    assert_true(acs.has_pending())
+
+    SignalChangeStream.close(move acs)
+    AtomicComputed1.close(move ap)
+    AtomicSignal.close(move asig)
+}
+
+test "regression Task5: Computed1.from_readable, Computed2.new_distinct, Computed3.from_readable/values/id, AtomicComputed2.values" {
+    let a: Signal<u64> = Signal.new(2u64)
+    let b: Signal<u64> = Signal.new(4u64)
+    let c_atom: AtomicSignal<u64> = AtomicSignal.new(10u64)
+
+    // Computed1.from_readable chaining Computed1 -> Computed1From
+    let c1: Computed1<u64, u64, RegDouble> = Computed1.new(a.read_only(), RegDouble {})
+    let chained_res: Result<Computed1From<Computed1<u64, u64, RegDouble>, u64, u64, RegAddTen>, ReactiveError> = try {
+        Computed1.from_readable(move c1, RegAddTen {})?
+    }
+    let .Ok(chained) = chained_res else {
+        assert false
+        AtomicSignal.close(move c_atom)
+        Signal.close(move b)
+        Signal.close(move a)
+        return
+    }
+    assert_eq_u64(expect_ok_u64(try { chained.get()? }), 14)
+    let _sa: Option<SignalChange<u64>> = a.set(5u64)
+    assert_eq_u64(expect_ok_u64(try { chained.get()? }), 20)
+
+    // Computed2.new_distinct honors distinct in get() and Readable
+    let c2_dist = Computed2.new_distinct(a.read_only(), b.read_only(), RegSumMod2 {})
+    let c2_cs: SignalChangeStream<u64> = c2_dist.changes()
+    assert_eq_u64(expect_ok_u64(try { c2_dist.get()? }), 1)
+    let _sa2: Option<SignalChange<u64>> = a.set(7u64) // 7+4=11 % 2 == 1 (unchanged)
+    let st2: Vec<u64> = []
+    let vv2: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(c2_dist, mut st2)? })
+    assert_eq_u64(vv2.value, 1)
+    assert_eq_u64(vv2.version, 0)
+    assert_false(c2_cs.has_pending())
+    let _sb2: Option<SignalChange<u64>> = b.set(5u64) // 7+5=12 % 2 == 0 (changed)
+    assert_eq_u64(expect_ok_u64(try { c2_dist.get()? }), 0)
+    assert_true(c2_cs.has_pending())
+    SignalChangeStream.close(move c2_cs)
+    Computed2.close_signals(move c2_dist)
+
+    // Computed3.from_readable + id() + values()
+    let c3_res: Result<Computed3<Computed1From<Computed1<u64, u64, RegDouble>, u64, u64, RegAddTen>, ReadSignal<u64>, ReadAtomicSignal<u64>, u64, u64, u64, u64, RegSum3>, ReactiveError> = try {
+        Computed3.from_readable(move chained, b.read_only(), c_atom.read_only(), RegSum3 {})?
+    }
+    let .Ok(c3) = c3_res else {
+        assert false
+        AtomicSignal.close(move c_atom)
+        Signal.close(move b)
+        Signal.close(move a)
+        return
+    }
+    assert_true(c3.id() != 0)
+    let c3_vals: SignalValueStream<u64> = c3.values()
+    assert_eq_u64(expect_ok_u64(try { c3.get()? }), 39) // (7*2+10)=24 + 5 + 10 = 39
+    assert_eq_u64(c3_vals.pop() ?? 0, 39)
+    let _sc: Option<SignalChange<u64>> = c_atom.set(20u64)
+    assert_eq_u64(expect_ok_u64(try { c3.get()? }), 49)
+    assert_eq_u64(c3_vals.pop() ?? 0, 49)
+    SignalValueStream.close(move c3_vals)
+    Computed3.close(move c3)
+
+    // AtomicComputed2.values()
+    let x_atom: AtomicSignal<u64> = AtomicSignal.new(3u64)
+    let ac2 = AtomicComputed2.from_signals(c_atom.read_only(), x_atom.read_only(), RegSumMod2 {})
+    let ac2_vals: SignalValueStream<u64> = ac2.values()
+    assert_eq_u64(ac2_vals.pop() ?? 9, 1) // (20+3)%2 == 1
+    let _sx: Option<SignalChange<u64>> = x_atom.set(4u64)
+    assert_eq_u64(expect_ok_u64(try { ac2.get()? }), 0)
+    assert_eq_u64(ac2_vals.pop() ?? 9, 0)
+    SignalValueStream.close(move ac2_vals)
+    AtomicComputed2.close_signals(move ac2)
+    AtomicSignal.close(move x_atom)
+    AtomicSignal.close(move c_atom)
+    Signal.close(move b)
+    Signal.close(move a)
+}
+
+test "regression Task5: ComputedFromStream auto-polls on Readable and ComputedFromPipe wraps composed ValuePipe" {
+    // 1. ComputedFromStream Readable auto-poll + changes/values
+    let bus: EventBus<u64> = EventBus.new()
+    let es: EventStream<u64> = bus.stream()
+    let cfs: ComputedFromStream<u64> = ComputedFromStream.new(1u64, es.subscribe_raw())
+    let cfs_vals: SignalValueStream<u64> = cfs.values()
+    let cfs_ch: SignalChangeStream<u64> = cfs.changes()
+    EventStream.close(move es)
+
+    assert_eq_u64(cfs_vals.pop() ?? 0, 1)
+    bus.emit(42u64)
+    // Read via Readable WITHOUT calling poll() or get() manually!
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(cfs, mut stack)? })
+    assert_eq_u64(vv.value, 42)
+    assert_eq_u64(vv.version, 1)
+    assert_eq_u64(cfs_vals.pop() ?? 0, 42)
+    assert_eq_u64((cfs_ch.pop() ?? SignalChange { previous: 0, current: 0, version: 0 }).current, 42)
+
+    SignalValueStream.close(move cfs_vals)
+    SignalChangeStream.close(move cfs_ch)
+    ComputedFromStream.close(move cfs)
+    EventBus.close(move bus)
+
+    // 2. ComputedFromPipe wrapping MapPipe<SignalValueStream<u64>, ...>
+    let src: Signal<u64> = Signal.new(3u64)
+    let pipe: MapPipe<SignalValueStream<u64>, u64, u64, RegDouble> = MapPipe.new(src.values(), RegDouble {})
+    let cfp: ComputedFromPipe<u64, MapPipe<SignalValueStream<u64>, u64, u64, RegDouble>> = ComputedFromPipe.new(0u64, move pipe)
+    assert_eq_u64(expect_ok_u64(try { cfp.get()? }), 6) // baseline 3 * 2 = 6
+    let _u1: Option<SignalChange<u64>> = src.set(11u64)
+    // Auto-poll through Readable!
+    let pstack: Vec<u64> = []
+    let pvv: VersionedValue<u64> = expect_ok_vv_u64(try { Readable.read_versioned(cfp, mut pstack)? })
+    assert_eq_u64(pvv.value, 22)
+    cfp.detach()
+    let _u2: Option<SignalChange<u64>> = src.set(99u64)
+    assert_eq_u64(expect_ok_u64(try { cfp.get()? }), 22)
+
+    ComputedFromPipe.close(move cfp)
+    Signal.close(move src)
+}
+
+test "regression Bug#1: CommandWith and AsyncCommandWith observe fresh Computed1/Computed2/AtomicComputed1 enablement" {
+    let count: Signal<u64> = Signal.new(0u64)
+    let can_run: Computed1<u64, bool, RegIsPositive> = Computed1.new(count.read_only(), RegIsPositive {})
+    let cmd = Command.with_can_execute_readable(move can_run)
+
+    assert_false(expect_ok_bool(try { cmd.can_execute()? }))
+    let ran: u64 = 0
+    let dis: bool = try {
+        cmd.execute() { =>
+            ran += 1
+            .Ok(())
+        }?
+        false
+    } catch {
+        CommandError.Disabled => true
+        CommandError.Cancelled => false
+        CommandError.Failed(_) => false
+        CommandError.Reactive(_) => false
+    }
+    assert_true(dis)
+    assert_eq_u64(ran, 0)
+
+    // Flip upstream signal WITHOUT touching Computed directly — CommandWith evaluates fresh!
+    let _c1: Option<SignalChange<u64>> = count.set(5u64)
+    assert_true(expect_ok_bool(try { cmd.can_execute()? }))
+    let ok_res: Result<(), CommandError> = try {
+        cmd.execute() { =>
+            ran += 1
+            .Ok(())
+        }?
+    }
+    assert_true(ok_res.is_ok())
+    assert_eq_u64(ran, 1)
+
+    // Flip back to 0 -> disabled again immediately
+    let _c2: Option<SignalChange<u64>> = count.set(0u64)
+    assert_false(expect_ok_bool(try { cmd.can_execute()? }))
+    CommandWith.close(move cmd)
+
+    // AsyncCommandWith gated by Computed2
+    let b: Signal<u64> = Signal.new(1u64)
+    let both_ok = Computed2.from_signals(count.read_only(), b.read_only(), RegBothPositive {})
+    let acmd: AsyncCommandWith<Computed2<ReadSignal<u64>, ReadSignal<u64>, u64, u64, bool, RegBothPositive>> = AsyncCommand.with_can_execute_readable(move both_ok)
+    assert_false(expect_ok_bool(try { acmd.can_execute()? }))
+    let _c3: Option<SignalChange<u64>> = count.set(2u64)
+    assert_true(expect_ok_bool(try { acmd.can_execute()? }))
+    let ticket_res: Result<CommandExecutionTicket, CommandError> = try {
+        let tk: CommandExecutionTicket = acmd.begin()?
+        move tk
+    }
+    match move ticket_res {
+        .Ok(ticket) => {
+            ticket.finish(.Ok(()))
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    let st_ro: ReadSignal<CommandState> = acmd.state()
+    assert_true(st_ro.get() == CommandState.Succeeded)
+    ReadSignal.close(move st_ro)
+    AsyncCommandWith.close(move acmd)
+    Signal.close(move b)
+    Signal.close(move count)
+}
+
+// ============================================================================
+// Task 6: Effect.watch_pipe / unsubscribe_handle, ActivatorWithHooks, EventStream.map
+// ============================================================================
+
+test "regression Task6: Effect.unsubscribe_handle, Effect.watch_pipe (PipeEffect), and EventStream.map" {
+    let bus: EventBus<u64> = EventBus.new()
+    let es: EventStream<u64> = bus.stream()
+    let eff: Effect<u64> = Effect.watch(es.subscribe_raw())
+    let eff_sub: Subscription = eff.unsubscribe_handle()
+    EventStream.close(move es)
+
+    let seen: Vec<u64> = []
+    bus.emit(10u64)
+    assert_eq_u64(eff.drain { v => seen.push(v) }, 1)
+    Subscription.dispose(move eff_sub)
+    assert_false(eff.is_active())
+    bus.emit(20u64)
+    assert_eq_u64(eff.drain { v => seen.push(v) }, 0)
+    assert_eq_u64(seen.len(), 1)
+    Effect.dispose(move eff)
+
+    // EventStream.map -> MappedEventMailbox -> Effect.watch_pipe
+    let mapped_es: MappedEventStream<u64, u64, RegDouble> = bus.stream().map(RegDouble {})
+    let mapped_mb: MappedEventMailbox<u64, u64, RegDouble> = mapped_es.subscribe()
+    let pe = Effect.watch_pipe(move mapped_mb)
+    let pe_sub: Subscription = pe.unsubscribe_handle()
+
+    bus.emit(3u64)
+    bus.emit(4u64)
+    let total: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let h: RegEffectSumHandler = RegEffectSumHandler { total: total.share() }
+    assert_eq_u64(expect_ok_u64(try { pe.drain_with_handler(h)? }), 2)
+    assert_eq_u64(total.with({ p => p.value.load(.Acquire) }), 14) // 6 + 8
+
+    // Dispose PipeEffect via Subscription handle
+    Subscription.dispose(move pe_sub)
+    assert_false(pe.is_active())
+    bus.emit(100u64)
+    assert_eq_u64(expect_ok_u64(try { pe.drain { _v => {} }? }), 0)
+
+    PipeEffect.dispose(move pe)
+    let RegEffectSumHandler { total: h_tot } = h
+    Shared.release(move h_tot)
+    Shared.release(move total)
+    MappedEventStream.close(move mapped_es)
+    EventBus.close(move bus)
+}
+
+test "regression Task6: ActivatableViewModel and ActivatorWithHooks across multiple activation cycles" {
+    let vm: RegViewModel = RegViewModel { act: ViewModelActivator.new() }
+    let act_from_trait: ViewModelActivator = ActivatableViewModel.activator(vm)
+    assert_false(act_from_trait.is_active())
+    ViewModelActivator.close(move act_from_trait)
+    let RegViewModel { act: vm_act } = vm
+    ViewModelActivator.close(move vm_act)
+
+    let activated: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let disposed: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let ah: ActivatorWithHooks<RegActivationCounterHook> = ActivatorWithHooks.new()
+
+    let r1: Result<(), ReactiveError> = try {
+        ah.when_activated_linear(RegActivationCounterHook {
+            tag: 1,
+            fail_on_activate: false,
+            activated: activated.share(),
+            disposed: disposed.share(),
+        })?
+    }
+    assert_true(r1.is_ok())
+    assert_eq_u64(ah.hook_count(), 1)
+    assert_eq_u64(activated.with({ p => p.value.load(.Acquire) }), 0)
+
+    // Cycle 1: activates hook 1
+    let tok1_res: Result<ActivationToken, ReactiveError> = try { ah.activate()? }
+    match move tok1_res {
+        .Ok(tok1) => {
+            assert_true(tok1.is_active())
+            assert_eq_u64(activated.with({ p => p.value.load(.Acquire) }), 1)
+            assert_eq_u64(disposed.with({ p => p.value.load(.Acquire) }), 0)
+
+            // Registering hook 2 WHILE ACTIVE runs it immediately against current generation
+            let r2: Result<(), ReactiveError> = try {
+                ah.when_activated_linear(RegActivationCounterHook {
+                    tag: 2,
+                    fail_on_activate: false,
+                    activated: activated.share(),
+                    disposed: disposed.share(),
+                })?
+            }
+            assert_true(r2.is_ok())
+            assert_eq_u64(activated.with({ p => p.value.load(.Acquire) }), 2)
+            assert_eq_u64(disposed.with({ p => p.value.load(.Acquire) }), 0)
+
+            // Registering a failing hook while active rolls back its partial bag and does NOT register it
+            let fail_err: bool = try {
+                ah.when_activated_linear(RegActivationCounterHook {
+                    tag: 3,
+                    fail_on_activate: true,
+                    activated: activated.share(),
+                    disposed: disposed.share(),
+                })?
+                false
+            } catch {
+                ReactiveError.External(_) => true
+                ReactiveError.Poisoned => false
+                ReactiveError.Cycle => false
+                ReactiveError.Disposed => false
+            }
+            assert_true(fail_err)
+            assert_eq_u64(ah.hook_count(), 2)
+            assert_eq_u64(disposed.with({ p => p.value.load(.Acquire) }), 1) // partial bag rolled back
+
+            // End cycle 1: disposes both hook 1 and hook 2 bags
+            ActivationToken.dispose(move tok1)
+        }
+        .Err(_) => assert false
+    }
+    assert_false(ah.is_active())
+    assert_eq_u64(disposed.with({ p => p.value.load(.Acquire) }), 3)
+
+    // Cycle 2: re-runs BOTH registered hooks
+    let tok2_res: Result<ActivationToken, ReactiveError> = try { ah.activate()? }
+    match move tok2_res {
+        .Ok(tok2) => {
+            assert_eq_u64(activated.with({ p => p.value.load(.Acquire) }), 5) // 2 + 1 (failed) + 2 (cycle 2)
+            ActivationToken.dispose(move tok2)
+        }
+        .Err(_) => assert false
+    }
+    assert_eq_u64(disposed.with({ p => p.value.load(.Acquire) }), 5)
+
+    ActivatorWithHooks.close_linear(move ah)
+    Shared.release(move activated)
+    Shared.release(move disposed)
+}
+
+// ============================================================================
+// Bug #9: ShareHub share_replay dedup under concurrent publish + subscribe
+// ============================================================================
+
+priv fn reg_share_replay_pub_worker(
+    h_ch: std.sync.Channel<ShareHub<u64>>,
+    gen: u64,
+    barrier: std.sync.Barrier,
+    count: u64,
+) {
+    match h_ch.try_recv() {
+        .Ok(h) => {
+            let _l: bool = barrier.wait()
+            for i in 1..=count {
+                let _ok: bool = h.publish(gen, i)
+            }
+            ShareHub.close(move h)
+        }
+        .Err(_) => {}
+    }
+}
+
+test "regression Bug#9: ShareHub share_replay never delivers duplicate values on concurrent subscribe + publish" {
+    provide { std.tasks.PoolTasks } {
+        let hub: ShareHub<u64> = ShareHub.new<u64>(true)
+        let (seed_sub, opt_gen) = hub.subscribe()
+        let gen: u64 = opt_gen ?? 0
+        assert_true(gen != 0)
+        assert_true(hub.publish(gen, 0u64))
+
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2)
+        let h_ch: std.sync.Channel<ShareHub<u64>> = std.sync.Channel.new<ShareHub<u64>>(1)
+        let h_sink: std.sync.Sink<ShareHub<u64>> = h_ch.sink()
+        match h_sink.try_send(hub.share()) {
+            .Ok(_) => {}
+            .Err(.Full { item }) => ShareHub.close(move item)
+            .Err(.Closed { item }) => ShareHub.close(move item)
+        }
+        std.sync.Sink.release(move h_sink)
+
+        let late_subs: Vec<ShareSubscriber<u64>> = Vec.new_linear<ShareSubscriber<u64>>()
+        scope {
+            let pub_task = fork { reg_share_replay_pub_worker(h_ch, gen, barrier, 200) }
+            let _l: bool = barrier.wait()
+            for _k in 0..20u64 {
+                let (s, g2) = hub.subscribe()
+                assert_true(g2.is_none())
+                late_subs.push_linear(move s)
+            }
+            pub_task.join_ok()
+        }
+        std.sync.Channel.close_drain(move h_ch) { move item => ShareHub.close(move item) }
+
+        // Every late subscriber must receive strictly increasing values with ZERO duplicates!
+        loop {
+            match (try late_subs.pop_linear()) {
+                .Ok(sub) => {
+                    let vals: Vec<u64> = []
+                    let n: u64 = sub.drain_into(mut vals)
+                    assert_true(n >= 1)
+                    for i in 1..n {
+                        assert_true(vals[i] > vals[i - 1])
+                    }
+                    assert_eq_u64(vals[n - 1], 200)
+                    ShareSubscriber.close(move sub)
+                }
+                .Err(_) => break
+            }
+        }
+        Vec.drain_with(move late_subs) { move s => ShareSubscriber.close(move s) }
+        ShareSubscriber.close(move seed_sub)
+        ShareHub.close(move hub)
+    }
+}
+
+// ============================================================================
+// Bug #4 & Layer B composability: ?Discard, into_upstream, TakePipe, MapStreamErr, SwitchMapSelectPipe
+// ============================================================================
+
+test "regression Bug#4: all Layer B pipes wrap linear SignalValueStream and unwrap via into_upstream" {
+    let s1: Signal<u64> = Signal.new(2u64)
+    let s2: Signal<u64> = Signal.new(10u64)
+
+    // MapPipe
+    let mp = MapPipe.new(s1.values(), RegDouble {})
+    let mv: Vec<u64> = expect_ok_vec_u64(try { mp.poll()? })
+    assert_eq_u64(mv.len(), 1)
+    assert_eq_u64(mv[0], 4)
+    SignalValueStream.close(MapPipe.into_upstream(move mp))
+
+    // StartWithPipe
+    let sw = StartWithPipe.new(s1.values(), 99u64)
+    let swv: Vec<u64> = expect_ok_vec_u64(try { sw.poll()? })
+    assert_eq_u64(swv.len(), 2)
+    assert_eq_u64(swv[0], 99)
+    assert_eq_u64(swv[1], 2)
+    SignalValueStream.close(StartWithPipe.into_upstream(move sw))
+
+    // FilterPipe + FilterMapPipe
+    let fp = FilterPipe.new(s1.values(), RegEvenPred {})
+    assert_eq_u64(expect_ok_vec_u64(try { fp.poll()? }).len(), 1)
+    SignalValueStream.close(FilterPipe.into_upstream(move fp))
+
+    let fmp = FilterMapPipe.new(s1.values(), RegEvenHalf {})
+    let fmv: Vec<u64> = expect_ok_vec_u64(try { fmp.poll()? })
+    assert_eq_u64(fmv[0], 1)
+    SignalValueStream.close(FilterMapPipe.into_upstream(move fmp))
+
+    // DistinctPipe + DistinctByPipe + SkipPipe
+    let dp = DistinctPipe.new(s1.values())
+    assert_eq_u64(expect_ok_vec_u64(try { dp.poll()? }).len(), 1)
+    SignalValueStream.close(DistinctPipe.into_upstream(move dp))
+
+    let dbp = DistinctByPipe.new(s1.values(), RegMod10Eq {})
+    let _c1: Option<SignalChange<u64>> = s1.set(12u64) // same mod 10
+    assert_eq_u64(expect_ok_vec_u64(try { dbp.poll()? }).len(), 1)
+    SignalValueStream.close(DistinctByPipe.into_upstream(move dbp))
+
+    let skp = SkipPipe.new(s1.values(), 1)
+    assert_eq_u64(expect_ok_vec_u64(try { skp.poll()? }).len(), 0)
+    SignalValueStream.close(SkipPipe.into_upstream(move skp))
+
+    // TakePipe + TakeUntilPipe
+    let tp = TakePipe.new(s1.values(), 1)
+    assert_eq_u64(expect_ok_vec_u64(try { tp.poll()? }).len(), 1)
+    assert_true(tp.is_completed())
+    SignalValueStream.close(TakePipe.into_upstream(move tp))
+
+    let tup = TakeUntilPipe.new(s1.values(), s2.values())
+    assert_eq_u64(expect_ok_vec_u64(try { tup.poll()? }).len(), 0) // s2 baseline triggers stop
+    assert_true(tup.is_completed())
+    let (tu_u, tu_n) = TakeUntilPipe.into_upstreams(move tup)
+    SignalValueStream.close(move tu_u)
+    SignalValueStream.close(move tu_n)
+
+    // MergePipe + CombineLatestPipe + WithLatestFromPipe
+    let mg = MergePipe.new(s1.values(), s2.values())
+    assert_eq_u64(expect_ok_vec_u64(try { mg.poll()? }).len(), 2)
+    let (mg_l, mg_r) = MergePipe.into_upstreams(move mg)
+    SignalValueStream.close(move mg_l)
+    SignalValueStream.close(move mg_r)
+
+    let cl = CombineLatestPipe.new(s1.values(), s2.values(), RegAddPair {})
+    let clv: Vec<u64> = expect_ok_vec_u64(try { cl.poll()? })
+    assert_eq_u64(clv.len(), 1)
+    assert_eq_u64(clv[0], 22) // 12 + 10
+    let (cl_l, cl_r) = CombineLatestPipe.into_upstreams(move cl)
+    SignalValueStream.close(move cl_l)
+    SignalValueStream.close(move cl_r)
+
+    let wlf = WithLatestFromPipe.new(s1.values(), s2.values(), RegAddPair {})
+    let wlv: Vec<u64> = expect_ok_vec_u64(try { wlf.poll()? })
+    assert_eq_u64(wlv.len(), 1)
+    assert_eq_u64(wlv[0], 22)
+    let (wl_p, wl_o) = WithLatestFromPipe.into_upstreams(move wlf)
+    SignalValueStream.close(move wl_p)
+    SignalValueStream.close(move wl_o)
+
+    // ScanPipe + PairwisePipe
+    let scp = ScanPipe.new(s1.values(), 100u64, RegAccSum {})
+    assert_eq_u64(expect_ok_vec_u64(try { scp.poll()? })[0], 112)
+    SignalValueStream.close(ScanPipe.into_upstream(move scp))
+
+    let pwp = PairwisePipe.new(s1.values())
+    let _c2: Option<SignalChange<u64>> = s1.set(15u64)
+    let pwv: Vec<(u64, u64)> = expect_ok_vec_pair(try { pwp.poll()? })
+    assert_eq_u64(pwv.len(), 1)
+    assert_eq_u64(pwv[0].0, 12)
+    assert_eq_u64(pwv[0].1, 15)
+    SignalValueStream.close(PairwisePipe.into_upstream(move pwp))
+
+    // Timed pipes wrapping linear SignalValueStream: DebouncePipe, ThrottlePipe, SamplePipe
+    let clock: ManualClock = ManualClock.new()
+    provide { ManualScheduler(clock.share_state()) } {
+        let deb = DebouncePipe.new(s1.values(), 10u64)
+        assert_eq_u64(expect_ok_vec_u64(try { deb.poll()? }).len(), 0)
+        assert_true(deb.is_armed())
+        deb.close()
+        SignalValueStream.close(DebouncePipe.into_upstream(move deb))
+
+        let thr = ThrottlePipe.new(s1.values(), 10u64)
+        assert_eq_u64(expect_ok_vec_u64(try { thr.poll()? }).len(), 1)
+        SignalValueStream.close(ThrottlePipe.into_upstream(move thr))
+
+        let smp = SamplePipe.new(s1.values(), 10u64)
+        assert_eq_u64(expect_ok_vec_u64(try { smp.poll()? }).len(), 0)
+        smp.close()
+        SignalValueStream.close(SamplePipe.into_upstream(move smp))
+    }
+    ManualClock.close(move clock)
+
+    // MapErrPipe wrapping linear SignalValueStream<Result<u64, u64>>
+    let rs: Signal<Result<u64, u64>> = Signal.new(.Err(404u64))
+    let mep = MapErrPipe.new(rs.values(), RegErrCodeToStr {})
+    let mev: Vec<Result<u64, str>> = expect_ok_vec_res_str(try { mep.poll()? })
+    assert_eq_u64(mev.len(), 1)
+    assert_true(mev[0] == .Err("err-404"))
+    SignalValueStream.close(MapErrPipe.into_upstream(move mep))
+    Signal.close(move rs)
+
+    // SwitchMapPipe wrapping linear SignalValueStream
+    let inner_q: DeliveryQueue<(u64, u64)> = DeliveryQueue.new<(u64, u64)>()
+    let swm = SwitchMapPipe.new(s1.values(), inner_q.subscribe())
+    assert_eq_u64(expect_ok_vec_u64(try { swm.poll()? }).len(), 0)
+    assert_eq_u64(swm.generation(), 1)
+    SignalValueStream.close(SwitchMapPipe.into_upstream(move swm))
+    DeliveryQueue.close(move inner_q)
+
+    Signal.close(move s2)
+    Signal.close(move s1)
+}
+
+test "regression Task7: TakePipe and TakeUntilPipe stop polling upstream once completed" {
+    let counter: RegPollCountingPipe = RegPollCountingPipe { items: [1, 2, 3], polls: 0 }
+    let tp = TakePipe.new(move counter, 2)
+    let first: Vec<u64> = tp.poll()?
+    assert_eq_u64(first.len(), 2)
+    assert_true(tp.is_completed())
+    assert_false(tp.has_pending())
+    // Further polls MUST NOT touch upstream
+    assert_eq_u64(tp.poll()?.len(), 0)
+    assert_eq_u64(tp.poll()?.len(), 0)
+    let back: RegPollCountingPipe = TakePipe.into_upstream(move tp)
+    assert_eq_u64(back.polls, 1)
+
+    // TakeUntilPipe stops polling upstream once notifier triggers
+    let counter2: RegPollCountingPipe = RegPollCountingPipe { items: [10, 20], polls: 0 }
+    let notif: VecValuePipe<u64> = VecValuePipe.from_vec([1u64])
+    let tup = TakeUntilPipe.new(move counter2, move notif)
+    assert_eq_u64(tup.poll()?.len(), 0)
+    assert_true(tup.is_completed())
+    assert_false(tup.has_pending())
+    assert_eq_u64(tup.poll()?.len(), 0)
+    let (back2, _n2) = TakeUntilPipe.into_upstreams(move tup)
+    assert_eq_u64(back2.polls, 0)
+}
+
+test "regression Task7: map_stream_err / MapStreamErrPipe and ErrIntoPipe convert ReactiveError" {
+    let fp1: RegFailingPipe = RegFailingPipe { fail_now: true }
+    let mapped = map_stream_err(move fp1, RegMapErrWrap {})
+    let got_mapped: bool = try {
+        let _v: Vec<u64> = mapped.poll()?
+        false
+    } catch {
+        ReactiveError.External(msg) => msg == "mapped:disposed"
+        ReactiveError.Poisoned => false
+        ReactiveError.Cycle => false
+        ReactiveError.Disposed => false
+    }
+    assert_true(got_mapped)
+    let _u1: RegFailingPipe = MapStreamErrPipe.into_upstream(move mapped)
+
+    let fp2: RegFailingPipe = RegFailingPipe { fail_now: true }
+    let err_into = ErrIntoPipe.new(move fp2, ReactiveToCommandErr {})
+    let res: Result<Vec<u64>, CommandError> = err_into.poll()
+    assert_true(res == .Err(CommandError.Reactive(ReactiveError.Disposed)))
+    let _u2: RegFailingPipe = ErrIntoPipe.into_upstream(move err_into)
+}
+
+test "regression Task7: SwitchMapSelectPipe subscribes to inner streams and closes superseded ones" {
+    let outer: Signal<u64> = Signal.new(1u64)
+    let bus_a: EventBus<u64> = EventBus.new()
+    let bus_b: EventBus<u64> = EventBus.new()
+    let selector: RegBusSelector = RegBusSelector { bus_a: bus_a.share(), bus_b: bus_b.share() }
+    let sw = SwitchMapSelectPipe.new(outer.values(), move selector)
+
+    // First poll processes outer baseline 1 -> subscribes to bus_a
+    assert_eq_u64(expect_ok_vec_u64(try { sw.poll()? }).len(), 0)
+    assert_eq_u64(sw.generation(), 1)
+    assert_true(sw.has_active_inner())
+    assert_eq_u64(bus_a.subscriber_count(), 1)
+    assert_eq_u64(bus_b.subscriber_count(), 0)
+
+    bus_a.emit(101u64)
+    bus_a.emit(102u64)
+    let batch1: Vec<u64> = expect_ok_vec_u64(try { sw.poll()? })
+    assert_eq_u64(batch1.len(), 2)
+    assert_eq_u64(batch1[0], 101)
+    assert_eq_u64(batch1[1], 102)
+
+    // Switch outer to 2 -> bus_a MUST be unsubscribed/closed immediately and bus_b subscribed!
+    let _u1: Option<SignalChange<u64>> = outer.set(2u64)
+    bus_a.emit(999u64) // superseded!
+    assert_eq_u64(expect_ok_vec_u64(try { sw.poll()? }).len(), 0)
+    assert_eq_u64(sw.generation(), 2)
+    assert_eq_u64(bus_a.subscriber_count(), 0)
+    assert_eq_u64(bus_b.subscriber_count(), 1)
+
+    bus_b.emit(201u64)
+    let batch2: Vec<u64> = expect_ok_vec_u64(try { sw.poll()? })
+    assert_eq_u64(batch2.len(), 1)
+    assert_eq_u64(batch2[0], 201)
+
+    // Closing SwitchMapSelectPipe closes active inner stream (bus_b drops to 0 subscribers)
+    SwitchMapSelectPipe.close_linear(move sw)
+    assert_eq_u64(bus_b.subscriber_count(), 0)
+    EventBus.close(move bus_a)
+    EventBus.close(move bus_b)
+    Signal.close(move outer)
+}

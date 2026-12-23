@@ -41,10 +41,11 @@ priv fn entry_before(a: TimerEntry, b: TimerEntry) -> bool {
     }
 }
 
-priv struct TimerHeap {
-    entries: Vec<TimerEntry>
-    next_seq: u64
-    next_handle: u64
+/// Min-heap of scheduled timer entries shared by ManualClock and TasksClock.
+pub struct TimerHeap {
+    priv entries: Vec<TimerEntry>
+    priv next_seq: u64
+    priv next_handle: u64
 }
 
 priv fn TimerHeap.new() -> TimerHeap {
@@ -243,6 +244,37 @@ pub fn ManualClock.advance_ns(c: ManualClock, delta_ns: u64) -> Vec<u64> {
     due_ids
 }
 
+/// Advances virtual time by delta_ns, stepping now_ns to each due entry's deadline and invoking
+/// on_task(task_id) strictly outside the mutex, so chained timers scheduled during on_task fire
+/// at due + d within the same advance_ns_with call (exact ManualScheduler::advance_by semantics).
+pub fn ManualClock.advance_ns_with(c: ManualClock, delta_ns: u64, on_task: u64 -> ()) {
+    let target: u64 = Shared.with_mutex(c.state) { mut s =>
+        std.u64.saturating_add(s.now_ns, delta_ns)
+    }
+    loop {
+        let next_task: Option<u64> = Shared.with_mutex(c.state) { mut s =>
+            match s.heap.pop_due(target) {
+                .Some(entry) => {
+                    if entry.deadline_ns > s.now_ns {
+                        s.now_ns = entry.deadline_ns
+                    }
+                    .Some(entry.task_id)
+                }
+                .None => {
+                    if target > s.now_ns {
+                        s.now_ns = target
+                    }
+                    .None
+                }
+            }
+        }
+        match next_task {
+            .Some(task_id) => on_task(task_id)
+            .None => break
+        }
+    }
+}
+
 /// Returns all task IDs already due at the current virtual time without advancing the clock.
 pub fn ManualClock.run_due(c: ManualClock) -> Vec<u64> {
     c.advance_ns(0)
@@ -272,6 +304,10 @@ pub fn TasksClock.new() -> TasksClock {
     TasksClock { heap: Shared.new_mutex(TimerHeap.new()) }
 }
 
+pub fn TasksClock.share_heap(c: TasksClock) -> Shared<Mutex<TimerHeap>> {
+    c.heap.share()
+}
+
 pub fn TasksClock.share(c: TasksClock) -> TasksClock {
     TasksClock { heap: c.heap.share() }
 }
@@ -283,6 +319,10 @@ pub fn TasksClock.close(move c: TasksClock) {
 
 pub fn TasksClock.pending_count(c: TasksClock) -> u64 {
     Shared.with_mutex(c.heap) { mut h => h.len() }
+}
+
+pub fn TasksClock.next_deadline_ns(c: TasksClock) -> Option<u64> {
+    Shared.with_mutex(c.heap) { mut h => h.peek_deadline() }
 }
 
 pub fn TasksClock.drain_due(c: TasksClock) -> Vec<u64> needs { std.sys.Clock } {
@@ -297,6 +337,63 @@ pub fn TasksClock.drain_due(c: TasksClock) -> Vec<u64> needs { std.sys.Clock } {
         }
     }
     due_ids
+}
+
+/// Waits cleanly using std.sys.Clock until at least one due task fires or max_wait_ns elapses,
+/// returning all due task IDs in (deadline, seq) order.
+pub fn TasksClock.wait_next_due(c: TasksClock, max_wait_ns: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let start: u64 = std.sys.Clock.now()
+    let limit: u64 = std.u64.saturating_add(start, max_wait_ns)
+    loop {
+        let due: Vec<u64> = c.drain_due()
+        if !due.is_empty() {
+            return due
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= limit {
+            return []
+        }
+        let remaining_limit: u64 = limit - now
+        let wait_ns: u64 = match c.next_deadline_ns() {
+            .Some(dl) => {
+                if dl <= now {
+                    continue
+                }
+                let until_dl: u64 = dl - now
+                if until_dl < remaining_limit { until_dl } else { remaining_limit }
+            }
+            .None => remaining_limit
+        }
+        if wait_ns == 0 {
+            return c.drain_due()
+        }
+        let max_slice: u64 = 50_000_000u64
+        let step_ns: u64 = if wait_ns > max_slice { max_slice } else { wait_ns }
+        let before_sleep: u64 = now
+        std.sys.Clock.sleep(std.time.Duration { ns: step_ns.to_i64() })
+        let after_sleep: u64 = std.sys.Clock.now()
+        if after_sleep <= before_sleep {
+            return c.drain_due()
+        }
+    }
+}
+
+/// Live Scheduler layer backed by std.sys.Clock and a caller-owned TasksClock heap.
+pub layer TasksClockScheduler(move heap: Shared<Mutex<TimerHeap>>): Scheduler needs { std.sys.Clock } {
+    let inner: Shared<Mutex<TimerHeap>> = move heap
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn schedule_after(delay_ns: u64, task_id: u64) -> ScheduledHandle {
+        let now: u64 = std.sys.Clock.now()
+        let due: u64 = std.u64.saturating_add(now, delay_ns)
+        Shared.with_mutex(inner) { mut h =>
+            h.push(due, task_id)
+        }
+    }
+    fn cancel(handle: ScheduledHandle) -> bool {
+        Shared.with_mutex(inner) { mut h =>
+            h.cancel(handle)
+        }
+    }
 }
 
 /// Live Scheduler layer backed by std.sys.Clock and an internal timer heap.

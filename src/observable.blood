@@ -3,10 +3,14 @@ namespace breactive
 /// Read-only projection over a SourceList (no mutators exposed).
 pub linear struct ObservableList<T> {
     priv source: SourceList<T>
+    priv error_queue: DeliveryQueue<CollectionError>
 }
 
 pub fn ObservableList.from_source<T: std.Portable + std.Storable>(source: SourceList<T>) -> ObservableList<T> {
-    ObservableList { source: source.share() }
+    ObservableList {
+        source: source.share(),
+        error_queue: DeliveryQueue.new<CollectionError>(),
+    }
 }
 
 pub fn SourceList.as_observable_list<T: std.Portable + std.Storable>(s: SourceList<T>) -> ObservableList<T> {
@@ -14,27 +18,37 @@ pub fn SourceList.as_observable_list<T: std.Portable + std.Storable>(s: SourceLi
 }
 
 pub fn ObservableList.share<T: std.Portable + std.Storable>(o: ObservableList<T>) -> ObservableList<T> {
-    ObservableList { source: o.source.share() }
+    ObservableList {
+        source: o.source.share(),
+        error_queue: o.error_queue.share(),
+    }
 }
 
 pub fn ObservableList.close<T: std.Portable + std.Storable>(move o: ObservableList<T>) {
-    let ObservableList { source } = o
+    let ObservableList { source, error_queue } = o
     source.close()
+    error_queue.close()
+}
+
+/// Subscribes to stream-fed apply/poll errors for this ObservableList.
+/// Source-backed instances never publish errors (returns an idle empty mailbox).
+pub fn ObservableList.errors<T: std.Portable + std.Storable>(o: ObservableList<T>) -> DeliveryMailbox<CollectionError> {
+    o.error_queue.subscribe()
 }
 
 pub fn ObservableList.items<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> Vec<T> fails { CollectionError } {
     o.source.items()?
 }
 
-pub fn ObservableList.len<T: std.Portable + std.Storable>(o: ObservableList<T>) -> u64 fails { CollectionError } {
+pub fn ObservableList.len<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> u64 fails { CollectionError } {
     o.source.len()?
 }
 
-pub fn ObservableList.is_empty<T: std.Portable + std.Storable>(o: ObservableList<T>) -> bool fails { CollectionError } {
+pub fn ObservableList.is_empty<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> bool fails { CollectionError } {
     o.source.is_empty()?
 }
 
-pub fn ObservableList.version<T: std.Portable + std.Storable>(o: ObservableList<T>) -> u64 fails { CollectionError } {
+pub fn ObservableList.version<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> u64 fails { CollectionError } {
     o.source.version()?
 }
 
@@ -42,7 +56,7 @@ pub fn ObservableList.get<T: std.Clone + std.Portable + std.Storable>(o: Observa
     o.source.get(index)?
 }
 
-pub fn ObservableList.contains<T: std.Eq + std.Portable + std.Storable>(o: ObservableList<T>, item: T) -> bool fails { CollectionError } {
+pub fn ObservableList.contains<T: std.Clone + std.Eq + std.Portable + std.Storable>(o: ObservableList<T>, item: T) -> bool fails { CollectionError } {
     o.source.contains(item)?
 }
 
@@ -57,16 +71,134 @@ pub fn ObservableList.connect<T: std.Clone + std.Portable + std.Storable>(o: Obs
     o.source.connect()?
 }
 
-pub fn ObservableList.changes<T: std.Portable + std.Storable>(o: ObservableList<T>) -> ListChangesPipe<T> {
+pub fn ObservableList.changes<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> ListChangesPipe<T> {
     o.source.changes()
 }
 
-pub fn ObservableList.preview<T: std.Portable + std.Storable>(o: ObservableList<T>) -> ListPreviewPipe<T> {
+pub fn ObservableList.preview<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> ListPreviewPipe<T> {
     o.source.preview()
 }
 
-pub fn ObservableList.count_changed<T: std.Portable + std.Storable>(o: ObservableList<T>) -> CountChangedPipe fails { CollectionError } {
+pub fn ObservableList.count_changed<T: std.Clone + std.Portable + std.Storable>(o: ObservableList<T>) -> CountChangedPipe fails { CollectionError } {
     o.source.count_changed()?
+}
+
+/// Pull-driven materializer backing a full read-only ObservableList<T> from any ChangePipe<ListChange<T>>.
+/// Preserves batch order across temporary contention and publishes apply/poll failures via errors().
+pub linear struct ObservableListDriver<T, P> {
+    priv source: SourceList<T>
+    priv pipe: P
+    priv pending: std.VecDeque<ChangeSet<ListChange<T>>>
+    priv error_queue: DeliveryQueue<CollectionError>
+}
+
+pub fn ObservableList.from_pipe<T: std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move pipe: P,
+) -> ObservableListDriver<T, P> {
+    ObservableList.from_pipe_with_policy<T, P>(move pipe, .Blocking)
+}
+
+pub fn ObservableList.from_pipe_with_policy<T: std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    move pipe: P,
+    policy: LockPolicy,
+) -> ObservableListDriver<T, P> {
+    ObservableListDriver {
+        source: SourceList.empty_with_policy<T>(policy),
+        pipe,
+        pending: std.VecDeque.new<ChangeSet<ListChange<T>>>(),
+        error_queue: DeliveryQueue.new<CollectionError>(),
+    }
+}
+
+pub fn ObservableList.from_pipe_with_source<T: std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    source: SourceList<T>,
+    move pipe: P,
+) -> ObservableListDriver<T, P> {
+    ObservableListDriver {
+        source: source.share(),
+        pipe,
+        pending: std.VecDeque.new<ChangeSet<ListChange<T>>>(),
+        error_queue: DeliveryQueue.new<CollectionError>(),
+    }
+}
+
+pub fn ObservableListDriver.as_observable<T: std.Portable + std.Storable, P: ?Discard>(
+    d: ObservableListDriver<T, P>,
+) -> ObservableList<T> {
+    ObservableList {
+        source: d.source.share(),
+        error_queue: d.error_queue.share(),
+    }
+}
+
+pub fn ObservableListDriver.errors<T: std.Portable + std.Storable, P: ?Discard>(
+    d: ObservableListDriver<T, P>,
+) -> DeliveryMailbox<CollectionError> {
+    d.error_queue.subscribe()
+}
+
+pub fn ObservableListDriver.has_pending<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    d: ObservableListDriver<T, P>,
+) -> bool {
+    !d.pending.is_empty() || ChangePipe.has_pending(d.pipe)
+}
+
+pub fn ObservableListDriver.pending_count<T, P: ?Discard>(d: ObservableListDriver<T, P>) -> u64 {
+    d.pending.len()
+}
+
+pub fn ObservableListDriver.sync<T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut d: ObservableListDriver<T, P>,
+) -> u64 {
+    if ChangePipe.has_pending(d.pipe) {
+        match try { ChangePipe.poll_changes(mut d.pipe)? } {
+            .Ok(batches) => {
+                for b in move batches {
+                    d.pending.push_back(move b)
+                }
+            }
+            .Err(err) => {
+                if d.error_queue.has_subscribers() {
+                    d.error_queue.push(err)
+                }
+            }
+        }
+    }
+    let applied: u64 = 0
+    loop {
+        if d.pending.pop_front() is .Some(batch) {
+            let res: Result<ChangeSet<ListChange<T>>, CollectionError> = try {
+                d.source.edit { mut u => apply_list_changes_to_updater(mut u, batch.changes.view_of()) }?
+            }
+            match res {
+                .Ok(_) => applied += 1
+                .Err(.Poisoned) => {
+                    if d.error_queue.has_subscribers() {
+                        d.error_queue.push(.Poisoned)
+                    }
+                }
+                .Err(err) => {
+                    d.pending.push_front(move batch)
+                    if d.error_queue.has_subscribers() {
+                        d.error_queue.push(err)
+                    }
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    applied
+}
+
+pub fn ObservableListDriver.into_pipe<T: std.Portable + std.Storable, P: ?Discard>(
+    move d: ObservableListDriver<T, P>,
+) -> P {
+    let ObservableListDriver { source, pipe, pending: _q, error_queue } = d
+    source.close()
+    error_queue.close()
+    move pipe
 }
 
 /// Lazily materialized read-only list view auto-syncing from a ChangePipe only when has_pending() is true (Trap 3).
@@ -148,6 +280,14 @@ pub fn ObservableListView.contains<T: std.Clone + std.Eq, P: ChangePipe<ListChan
     v.items.contains(item)
 }
 
+pub fn ObservableListView.read<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, R: ?Discard>(
+    mut v: ObservableListView<T, P>,
+    reader: ([T]) -> R,
+) -> R fails { CollectionError } {
+    let _n: u64 = v.sync()?
+    reader(v.items.view_of())
+}
+
 pub fn ObservableListView.into_pipe<T, P: ?Discard>(move v: ObservableListView<T, P>) -> P {
     let ObservableListView { items: _i, version: _ver, pipe } = v
     move pipe
@@ -156,10 +296,14 @@ pub fn ObservableListView.into_pipe<T, P: ?Discard>(move v: ObservableListView<T
 /// Read-only projection over a SourceCache (no mutators exposed).
 pub linear struct ObservableCache<K, T> {
     priv source: SourceCache<K, T>
+    priv error_queue: DeliveryQueue<CollectionError>
 }
 
 pub fn ObservableCache.from_source<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(source: SourceCache<K, T>) -> ObservableCache<K, T> {
-    ObservableCache { source: source.share() }
+    ObservableCache {
+        source: source.share(),
+        error_queue: DeliveryQueue.new<CollectionError>(),
+    }
 }
 
 pub fn SourceCache.as_observable_cache<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(c: SourceCache<K, T>) -> ObservableCache<K, T> {
@@ -167,12 +311,22 @@ pub fn SourceCache.as_observable_cache<K: std.Portable + std.Storable, T: std.Po
 }
 
 pub fn ObservableCache.share<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> ObservableCache<K, T> {
-    ObservableCache { source: o.source.share() }
+    ObservableCache {
+        source: o.source.share(),
+        error_queue: o.error_queue.share(),
+    }
 }
 
 pub fn ObservableCache.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(move o: ObservableCache<K, T>) {
-    let ObservableCache { source } = o
+    let ObservableCache { source, error_queue } = o
     source.close()
+    error_queue.close()
+}
+
+/// Subscribes to stream-fed apply/poll errors for this ObservableCache.
+/// Source-backed instances never publish errors (returns an idle empty mailbox).
+pub fn ObservableCache.errors<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> DeliveryMailbox<CollectionError> {
+    o.error_queue.subscribe()
 }
 
 pub fn ObservableCache.count<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> u64 fails { CollectionError } {
@@ -183,11 +337,11 @@ pub fn ObservableCache.is_empty<K: std.Portable + std.Storable, T: std.Portable 
     o.source.is_empty()?
 }
 
-pub fn ObservableCache.version<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> u64 fails { CollectionError } {
+pub fn ObservableCache.version<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> u64 fails { CollectionError } {
     o.source.version()?
 }
 
-pub fn ObservableCache.contains_key<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>, key: K) -> bool fails { CollectionError } {
+pub fn ObservableCache.contains_key<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>, key: K) -> bool fails { CollectionError } {
     o.source.contains_key(key)?
 }
 
@@ -195,11 +349,11 @@ pub fn ObservableCache.lookup<K: std.Clone + std.Eq + std.Hash + std.Portable + 
     o.source.lookup(key)?
 }
 
-pub fn ObservableCache.keys<K: std.Clone + std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> Vec<K> fails { CollectionError } {
+pub fn ObservableCache.keys<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> Vec<K> fails { CollectionError } {
     o.source.keys()?
 }
 
-pub fn ObservableCache.items<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> Vec<T> fails { CollectionError } {
+pub fn ObservableCache.items<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> Vec<T> fails { CollectionError } {
     o.source.items()?
 }
 
@@ -222,11 +376,11 @@ pub fn ObservableCache.connect<K: std.Clone + std.Eq + std.Hash + std.Portable +
     o.source.connect()?
 }
 
-pub fn ObservableCache.changes<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> CacheChangesPipe<K, T> {
+pub fn ObservableCache.changes<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> CacheChangesPipe<K, T> {
     o.source.changes()
 }
 
-pub fn ObservableCache.preview<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> CachePreviewPipe<K, T> {
+pub fn ObservableCache.preview<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> CachePreviewPipe<K, T> {
     o.source.preview()
 }
 
@@ -252,8 +406,162 @@ pub fn ObservableCache.watch_optional<K: std.Clone + std.Eq + std.Hash + std.Por
     o.source.watch_optional(move key, initial_none_when_missing)?
 }
 
-pub fn ObservableCache.count_changed<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(o: ObservableCache<K, T>) -> CountChangedPipe fails { CollectionError } {
+pub fn ObservableCache.count_changed<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(o: ObservableCache<K, T>) -> CountChangedPipe fails { CollectionError } {
     o.source.count_changed()?
+}
+
+priv fn apply_cache_changes_for_driver<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut cache: CacheUpdater<K, T>,
+    changes: [CacheChange<K, T>],
+) {
+    for ch in changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                cache.add_or_update_key_at(key.clone(), current.clone(), current_index)
+            }
+            .Update { key, current, current_index, .. } => {
+                cache.add_or_update_key_at(key.clone(), current.clone(), current_index)
+            }
+            .Refresh { key, current, .. } => {
+                let _ok: bool = cache.refresh_key_with(key, current.clone())
+            }
+            .Move { key, current, current_index, .. } => {
+                if !cache.move_key(key, current_index) {
+                    cache.add_or_update_key_at(key.clone(), current.clone(), .Some(current_index))
+                }
+            }
+            .Remove { key, .. } => {
+                let _old: Option<T> = cache.remove_key(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    cache.clear()
+                } else {
+                    for entry in previous {
+                        let _old: Option<T> = cache.remove_key(entry.key)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pull-driven materializer backing a full read-only ObservableCache<K, T> from any ChangePipe<CacheChange<K, T>>.
+/// Preserves batch order across temporary contention and publishes apply/poll failures via errors().
+pub linear struct ObservableCacheDriver<K, T, P> {
+    priv source: SourceCache<K, T>
+    priv pipe: P
+    priv pending: std.VecDeque<ChangeSet<CacheChange<K, T>>>
+    priv error_queue: DeliveryQueue<CollectionError>
+}
+
+pub fn ObservableCache.from_pipe<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move pipe: P,
+) -> ObservableCacheDriver<K, T, P> {
+    ObservableCache.from_pipe_with_policy<K, T, P>(move pipe, .Blocking)
+}
+
+pub fn ObservableCache.from_pipe_with_policy<K: std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    move pipe: P,
+    policy: LockPolicy,
+) -> ObservableCacheDriver<K, T, P> {
+    ObservableCacheDriver {
+        source: SourceCache.new_with_policy<K, T>(policy),
+        pipe,
+        pending: std.VecDeque.new<ChangeSet<CacheChange<K, T>>>(),
+        error_queue: DeliveryQueue.new<CollectionError>(),
+    }
+}
+
+pub fn ObservableCache.from_pipe_with_source<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    source: SourceCache<K, T>,
+    move pipe: P,
+) -> ObservableCacheDriver<K, T, P> {
+    ObservableCacheDriver {
+        source: source.share(),
+        pipe,
+        pending: std.VecDeque.new<ChangeSet<CacheChange<K, T>>>(),
+        error_queue: DeliveryQueue.new<CollectionError>(),
+    }
+}
+
+pub fn ObservableCacheDriver.as_observable<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard>(
+    d: ObservableCacheDriver<K, T, P>,
+) -> ObservableCache<K, T> {
+    ObservableCache {
+        source: d.source.share(),
+        error_queue: d.error_queue.share(),
+    }
+}
+
+pub fn ObservableCacheDriver.errors<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard>(
+    d: ObservableCacheDriver<K, T, P>,
+) -> DeliveryMailbox<CollectionError> {
+    d.error_queue.subscribe()
+}
+
+pub fn ObservableCacheDriver.has_pending<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    d: ObservableCacheDriver<K, T, P>,
+) -> bool {
+    !d.pending.is_empty() || ChangePipe.has_pending(d.pipe)
+}
+
+pub fn ObservableCacheDriver.pending_count<K, T, P: ?Discard>(d: ObservableCacheDriver<K, T, P>) -> u64 {
+    d.pending.len()
+}
+
+pub fn ObservableCacheDriver.sync<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut d: ObservableCacheDriver<K, T, P>,
+) -> u64 {
+    if ChangePipe.has_pending(d.pipe) {
+        match try { ChangePipe.poll_changes(mut d.pipe)? } {
+            .Ok(batches) => {
+                for b in move batches {
+                    d.pending.push_back(move b)
+                }
+            }
+            .Err(err) => {
+                if d.error_queue.has_subscribers() {
+                    d.error_queue.push(err)
+                }
+            }
+        }
+    }
+    let applied: u64 = 0
+    loop {
+        if d.pending.pop_front() is .Some(batch) {
+            let res: Result<ChangeSet<CacheChange<K, T>>, CollectionError> = try {
+                d.source.edit { mut u => apply_cache_changes_for_driver(mut u, batch.changes.view_of()) }?
+            }
+            match res {
+                .Ok(_) => applied += 1
+                .Err(.Poisoned) => {
+                    if d.error_queue.has_subscribers() {
+                        d.error_queue.push(.Poisoned)
+                    }
+                }
+                .Err(err) => {
+                    d.pending.push_front(move batch)
+                    if d.error_queue.has_subscribers() {
+                        d.error_queue.push(err)
+                    }
+                    break
+                }
+            }
+        } else {
+            break
+        }
+    }
+    applied
+}
+
+pub fn ObservableCacheDriver.into_pipe<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard>(
+    move d: ObservableCacheDriver<K, T, P>,
+) -> P {
+    let ObservableCacheDriver { source, pipe, pending: _q, error_queue } = d
+    source.close()
+    error_queue.close()
+    move pipe
 }
 
 /// Lazily materialized read-only cache view auto-syncing from a ChangePipe only when has_pending() is true (Trap 3).
@@ -363,6 +671,21 @@ pub fn ObservableCacheView.key_values<K: std.Clone + std.Eq + std.Hash + std.Sto
         }
     }
     out
+}
+
+pub fn ObservableCacheView.read<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, R: ?Discard>(
+    mut v: ObservableCacheView<K, T, P>,
+    reader: (CacheView<K, T>) -> R,
+) -> R fails { CollectionError } {
+    let _n: u64 = v.sync()?
+    let view_state: CacheView<K, T> = CacheView {
+        items: std.mem.replace(mut v.items, Map.new<K, T>()),
+        order: std.mem.replace(mut v.order, KeyOrder.new<K>()),
+    }
+    let res: R = reader(view_state)
+    v.items = move view_state.items
+    v.order = move view_state.order
+    move res
 }
 
 pub fn ObservableCacheView.into_pipe<K, T, P: ?Discard>(move v: ObservableCacheView<K, T, P>) -> P {

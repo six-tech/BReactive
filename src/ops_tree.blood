@@ -589,6 +589,48 @@ priv fn ops_tree_update_cycle_mark<K: std.Clone + std.Eq + std.Hash + std.Storab
     tree.cycle_edge_count = tree.cycle_edges.len()
 }
 
+priv fn ops_tree_reposition_child_in_parent<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    mut tree: CacheTree<K, T>,
+    child_key: K,
+    parent_key: K,
+) {
+    let target_rank: u64 = tree.order.index_of(child_key) ?? std.u64.MAX
+    if tree.entries.remove(parent_key) is .Some(pe) {
+        let _removed: bool = ops_tree_vec_remove_key(mut pe.actual_children, child_key)
+        let ks: [K] = pe.actual_children.view_of()
+        let insert_pos: u64 = loop (lo: u64 = 0, hi: u64 = ks.len()) {
+            if lo >= hi {
+                break lo
+            }
+            let mid: u64 = lo + (hi - lo) / 2
+            let mid_rank: u64 = tree.order.index_of(ks[mid]) ?? std.u64.MAX
+            if mid_rank < target_rank {
+                continue(mid + 1, hi)
+            } else {
+                continue(lo, mid)
+            }
+        }
+        let clamped: u64 = if insert_pos <= pe.actual_children.len() { insert_pos } else { pe.actual_children.len() }
+        let _ok: bool = try { pe.actual_children.insert(clamped, child_key.clone())?; true } catch { NotFound { .. } => false }
+        tree.entries.insert(parent_key.clone(), move pe)
+    }
+}
+
+priv fn ops_tree_retry_cycle_edges<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
+    mut tree: CacheTree<K, T>,
+) {
+    if tree.cycle_edges.is_empty() {
+        return
+    }
+    let blocked: Vec<K> = []
+    tree.cycle_edges.for_each { k => blocked.push(clone_detached(k)) }
+    for ck in move blocked {
+        if tree.entries.contains(ck) {
+            ops_tree_sync_parent_for_child(mut tree, ck)
+        }
+    }
+}
+
 priv fn ops_tree_sync_parent_for_child<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
     mut tree: CacheTree<K, T>,
     child_key: K,
@@ -622,6 +664,7 @@ priv fn ops_tree_sync_parent_for_child<K: std.Clone + std.Eq + std.Hash + std.St
                     .None => false
                 }
                 if same_prev && !ops_tree_would_create_cycle(tree, child_key.clone(), dp.clone()) {
+                    ops_tree_reposition_child_in_parent(mut tree, child_key.clone(), dp)
                     ops_tree_update_cycle_mark(mut tree, child_key)
                     return
                 }
@@ -786,6 +829,9 @@ priv fn ops_tree_add_or_replace<K: std.Clone + std.Eq + std.Hash + std.Storable,
     if !existed || dp_changed {
         ops_tree_sync_children_for_parent(mut tree, clone_detached(key))
     }
+    if dp_changed {
+        ops_tree_retry_cycle_edges(mut tree)
+    }
 }
 
 priv fn ops_tree_refresh_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone>(
@@ -803,6 +849,7 @@ priv fn ops_tree_refresh_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T
     ops_tree_sync_parent_for_child(mut tree, key.clone())
     if dp_changed {
         ops_tree_sync_children_for_parent(mut tree, key)
+        ops_tree_retry_cycle_edges(mut tree)
     }
 }
 
@@ -829,6 +876,7 @@ priv fn ops_tree_remove_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T>
             ops_tree_sync_parent_for_child(mut tree, ck)
         }
     }
+    ops_tree_retry_cycle_edges(mut tree)
 }
 
 priv fn ops_tree_clear<K, T>(mut tree: CacheTree<K, T>) {
@@ -1168,6 +1216,9 @@ priv fn ops_tree_apply_batch_with_selector<
                 if !existed || dp_changed {
                     ops_tree_sync_children_for_parent(mut tree, key)
                 }
+                if dp_changed {
+                    ops_tree_retry_cycle_edges(mut tree)
+                }
             }
             .Update { key, current, current_index, .. } => {
                 let parent_key: K = clone_detached(KeySelector.key(pivot, current))
@@ -1181,6 +1232,9 @@ priv fn ops_tree_apply_batch_with_selector<
                 if !existed || dp_changed {
                     ops_tree_sync_children_for_parent(mut tree, key)
                 }
+                if dp_changed {
+                    ops_tree_retry_cycle_edges(mut tree)
+                }
             }
             .Remove { key, .. } => ops_tree_remove_node(mut tree, key.clone())
             .Refresh { key, current, .. } => {
@@ -1191,6 +1245,7 @@ priv fn ops_tree_apply_batch_with_selector<
                     ops_tree_sync_parent_for_child(mut tree, key.clone())
                     if dp_changed {
                         ops_tree_sync_children_for_parent(mut tree, key)
+                        ops_tree_retry_cycle_edges(mut tree)
                     }
                 }
             }
@@ -1208,6 +1263,7 @@ priv fn ops_tree_apply_batch_with_selector<
                     ops_tree_sync_parent_for_child(mut tree, key.clone())
                     if dp_changed {
                         ops_tree_sync_children_for_parent(mut tree, key)
+                        ops_tree_retry_cycle_edges(mut tree)
                     }
                 }
             }
@@ -1462,4 +1518,156 @@ pub fn transform_to_tree_with_predicate_fn<K, T, P: ChangePipe<CacheChange<K, T>
     pred_fn: fn(TreeNode<K, T>) -> bool,
 ) -> FilteredTreePipe<K, T, P, FnKeySelector<T, K>, FnTreePredicate<K, T>> {
     FilteredTreePipe.new(move upstream, FnKeySelector.new(pivot_fn), FnTreePredicate.new(pred_fn))
+}
+
+/// Reactive filtered tree pipe whose TreePredicate is driven by a ValuePipe<Pred>.
+/// Predicate updates queue in predicates and apply automatically on poll().
+pub linear struct FilteredTreeStreamPipe<P, PP, K, T, KS, Pred> {
+    priv upstream: P
+    priv predicates: PP
+    priv pivot: KS
+    priv predicate: Option<Pred>
+    priv state: CacheTree<K, T>
+}
+
+pub fn FilteredTreeStreamPipe.new<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    PP: ValuePipe<Pred> + ?Discard,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+>(
+    move upstream: P,
+    move pivot: KS,
+    move predicates: PP,
+) -> FilteredTreeStreamPipe<P, PP, K, T, KS, Pred> {
+    FilteredTreeStreamPipe {
+        upstream,
+        predicates,
+        pivot,
+        predicate: .None,
+        state: CacheTree.new_filtered<K, T>(),
+    }
+}
+
+pub fn FilteredTreeStreamPipe.has_pending<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    PP: ValuePipe<Pred> + ?Discard,
+    K,
+    T,
+    KS,
+    Pred,
+>(
+    s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>,
+) -> bool {
+    ValuePipe.has_pending(s.predicates) || ChangePipe.has_pending(s.upstream)
+}
+
+pub fn FilteredTreeStreamPipe.poll<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    PP: ValuePipe<Pred> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+>(
+    mut s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>,
+) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> from {} fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> = []
+    if ValuePipe.has_pending(s.predicates) {
+        let preds: Vec<Pred> = ValuePipe.poll_values(mut s.predicates) catch {
+            err => match err {
+                .Poisoned => fail .Poisoned
+                .Cycle => fail .NestedUpdate
+                .Disposed => fail .Disposed
+                .External(_) => fail .Poisoned
+            }
+        }
+        for next_pred in move preds {
+            s.predicate = .Some(move next_pred)
+            if s.predicate is .Some(cur_pred) {
+                let cs: ChangeSet<CacheChange<K, TreeNode<K, T>>> = ops_tree_refilter_pred(mut s.state, s.state.version + 1, cur_pred)
+                if !cs.is_empty() {
+                    out.push(ChangeSet.new(clone_detached(cs.changes), cs.version))
+                }
+            }
+        }
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move batches {
+            let ver: u64 = batch.version
+            ops_tree_apply_batch_with_selector(mut s.state, move batch, s.pivot)
+            if s.predicate is .Some(cur_pred) {
+                let cs: ChangeSet<CacheChange<K, TreeNode<K, T>>> = ops_tree_refilter_pred(mut s.state, ver, cur_pred)
+                if !cs.is_empty() {
+                    out.push(ChangeSet.new(clone_detached(cs.changes), cs.version))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn FilteredTreeStreamPipe.node_snapshot<P: ?Discard, PP: ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, KS, Pred>(
+    s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>,
+    key: K,
+) -> Option<TreeNode<K, T>> {
+    s.state.node_snapshot(key)
+}
+
+pub fn FilteredTreeStreamPipe.into_parts<P: ?Discard, PP: ?Discard, K, T, KS, Pred>(
+    move s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>,
+) -> (P, PP) {
+    let FilteredTreeStreamPipe { upstream, predicates, pivot: _, predicate: _, state: _ } = s
+    (move upstream, move predicates)
+}
+
+impl<
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    PP: ValuePipe<Pred> + ?Discard,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+> ChangePipe<CacheChange<K, TreeNode<K, T>>> for FilteredTreeStreamPipe<P, PP, K, T, KS, Pred> {
+    fn has_pending(s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>) -> bool {
+        FilteredTreeStreamPipe.has_pending(s)
+    }
+
+    fn poll_changes(
+        mut s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>,
+    ) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> fails { CollectionError } {
+        s.poll()?
+    }
+}
+
+pub fn transform_to_tree_with_predicate_stream<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    PP: ValuePipe<Pred> + ?Discard,
+    KS: KeySelector<T, K>,
+    Pred: TreePredicate<K, T>,
+>(
+    move upstream: P,
+    move pivot: KS,
+    move predicates: PP,
+) -> FilteredTreeStreamPipe<P, PP, K, T, KS, Pred> {
+    FilteredTreeStreamPipe.new(move upstream, move pivot, move predicates)
+}
+
+pub fn transform_to_tree_with_predicate_stream_fn<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    PP: ValuePipe<Pred> + ?Discard,
+    Pred: TreePredicate<K, T>,
+>(
+    move upstream: P,
+    pivot_fn: fn(T) -> K,
+    move predicates: PP,
+) -> FilteredTreeStreamPipe<P, PP, K, T, FnKeySelector<T, K>, Pred> {
+    FilteredTreeStreamPipe.new(move upstream, FnKeySelector.new(pivot_fn), move predicates)
 }

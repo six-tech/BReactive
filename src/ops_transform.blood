@@ -288,7 +288,8 @@ pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E>(
                 let idx: u64 = if index < n { index } else { n }
                 let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), idx)
                 match tx(item) {
-                    .Ok(u) => {
+                    .Ok(u_raw) => {
+                        let u: U = clone_detached(u_raw)
                         let _ok: bool = try {
                             st.entries.insert(idx, .Some(u.clone()))?
                             true
@@ -312,7 +313,8 @@ pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E>(
                 let off: u64 = 0
                 for item in items {
                     match tx(item) {
-                        .Ok(u) => {
+                        .Ok(u_raw) => {
+                            let u: U = clone_detached(u_raw)
                             let _ok: bool = try {
                                 st.entries.insert(idx + off, .Some(u.clone()))?
                                 true
@@ -337,7 +339,8 @@ pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E>(
                 if index < st.entries.len() {
                     let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
                     match tx(new) {
-                        .Ok(u) => {
+                        .Ok(u_raw) => {
+                            let u: U = clone_detached(u_raw)
                             let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], .Some(u.clone()))
                             match move prev_opt {
                                 .Some(old_u) => out.push(.Replace { index: vis, old: move old_u, new: move u })
@@ -355,7 +358,8 @@ pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E>(
                     let vis: u64 = op_tx_list_safe_vis(st.entries.view_of(), index)
                     if st.transform_on_refresh {
                         match tx(item) {
-                            .Ok(u) => {
+                            .Ok(u_raw) => {
+                                let u: U = clone_detached(u_raw)
                                 let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], .Some(u.clone()))
                                 match move prev_opt {
                                     .Some(old_u) => out.push(.Replace { index: vis, old: move old_u, new: move u })
@@ -710,67 +714,76 @@ pub fn CacheTransform.apply_with_previous<K: std.Clone + std.Eq + std.Hash + std
     for ch in batch.changes {
         match ch {
             .Add { key, current, current_index } => {
-                let proj: U = tx(current, .None, key)
-                st.source_items.insert(key.clone(), current.clone())
-                op_tx_insert_key(mut st.order, key.clone(), current_index)
-                st.projected.insert(key.clone(), proj.clone())
-                st.scratch.push(.Add { key: key.clone(), current: move proj, current_index })
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                let proj: U = clone_detached(tx(cur, .None, kc))
+                st.source_items.insert(kc.clone(), cur)
+                op_tx_insert_key(mut st.order, kc.clone(), current_index)
+                st.projected.insert(kc.clone(), proj.clone())
+                st.scratch.push(.Add { key: move kc, current: move proj, current_index })
             }
             .Update { key, current, previous, current_index, previous_index } => {
-                let prev_src_opt: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                let prev_src_opt: Option<T> = st.source_items.replace(kc.clone(), cur.clone())
                 let prev_for_tx: Option<T> = match move prev_src_opt {
                     .Some(p) => .Some(move p)
-                    .None => .Some(previous.clone())
+                    .None => .Some(clone_detached(previous))
                 }
-                let proj: U = tx(current, prev_for_tx, key)
-                op_tx_insert_key(mut st.order, key.clone(), current_index)
-                if st.projected.replace(key.clone(), proj.clone()) is .Some(prev_proj) {
+                let proj: U = clone_detached(tx(cur, prev_for_tx, kc))
+                op_tx_insert_key(mut st.order, kc.clone(), current_index)
+                if st.projected.replace(kc.clone(), proj.clone()) is .Some(prev_proj) {
                     st.scratch.push(.Update {
-                        key: key.clone(),
+                        key: move kc,
                         current: move proj,
                         previous: move prev_proj,
                         current_index,
                         previous_index,
                     })
                 } else {
-                    st.scratch.push(.Add { key: key.clone(), current: move proj, current_index })
+                    st.scratch.push(.Add { key: move kc, current: move proj, current_index })
                 }
             }
             .Remove { key, previous_index, .. } => {
-                let _rm_s: Option<T> = st.source_items.remove(key)
-                let _rm_o: Option<u64> = st.order.remove(key)
-                if st.projected.remove(key) is .Some(prev_proj) {
-                    st.scratch.push(.Remove { key: key.clone(), previous: move prev_proj, previous_index })
+                let kc: K = clone_detached(key)
+                let _rm_s: Option<T> = st.source_items.remove(kc)
+                let _rm_o: Option<u64> = st.order.remove(kc)
+                if st.projected.remove(kc) is .Some(prev_proj) {
+                    st.scratch.push(.Remove { key: move kc, previous: move prev_proj, previous_index })
                 }
             }
             .Refresh { key, current, current_index } => {
-                let prev_src_opt: Option<T> = st.source_items.replace(key.clone(), current.clone())
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                let prev_src_opt: Option<T> = st.source_items.replace(kc.clone(), cur.clone())
                 if current_index is .Some(idx) {
-                    op_tx_move_key(mut st.order, key, idx)
+                    op_tx_move_key(mut st.order, kc, idx)
                 }
                 if st.transform_on_refresh {
-                    let proj: U = tx(current, prev_src_opt, key)
-                    if st.projected.replace(key.clone(), proj.clone()) is .Some(prev_proj) {
+                    let proj: U = clone_detached(tx(cur, prev_src_opt, kc))
+                    if st.projected.replace(kc.clone(), proj.clone()) is .Some(prev_proj) {
                         st.scratch.push(.Update {
-                            key: key.clone(),
+                            key: move kc,
                             current: move proj,
                             previous: move prev_proj,
                             current_index,
                             previous_index: current_index,
                         })
                     } else {
-                        st.scratch.push(.Add { key: key.clone(), current: move proj, current_index })
+                        st.scratch.push(.Add { key: move kc, current: move proj, current_index })
                     }
-                } else if st.projected.get_cloned(key) is .Some(existing) {
-                    st.scratch.push(.Refresh { key: key.clone(), current: move existing, current_index })
+                } else if st.projected.get_cloned(kc) is .Some(existing) {
+                    st.scratch.push(.Refresh { key: move kc, current: move existing, current_index })
                 }
             }
             .Move { key, current, current_index, previous_index } => {
-                st.source_items.insert(key.clone(), current.clone())
-                op_tx_move_key(mut st.order, key, current_index)
-                if st.projected.get_cloned(key) is .Some(existing) {
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                st.source_items.insert(kc.clone(), move cur)
+                op_tx_move_key(mut st.order, kc, current_index)
+                if st.projected.get_cloned(kc) is .Some(existing) {
                     st.scratch.push(.Move {
-                        key: key.clone(),
+                        key: move kc,
                         current: move existing,
                         current_index,
                         previous_index,
@@ -840,7 +853,7 @@ pub fn CacheTransform.force_transform<K: std.Clone + std.Eq + std.Hash + std.Sto
     mut st: CacheTransform<K, T, U>,
     should_force: (T, K) -> bool,
     tx: (T, Option<T>, K) -> U,
-) -> Option<ChangeSet<CacheChange<K, U>>> {
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
     let out: Vec<CacheChange<K, U>> = []
     let n: u64 = st.order.len()
     for i in 0..n {
@@ -848,7 +861,7 @@ pub fn CacheTransform.force_transform<K: std.Clone + std.Eq + std.Hash + std.Sto
             let kc: K = clone_detached(kv)
             if st.source_items.get_view(kc) is .Some(src) {
                 if should_force(src, kc) {
-                    let proj: U = tx(src, .None, kc)
+                    let proj: U = clone_detached(tx(src, .None, kc))
                     if st.projected.replace(kc.clone(), proj.clone()) is .Some(prev_proj) {
                         out.push(.Update {
                             key: move kc,
@@ -869,7 +882,7 @@ pub fn CacheTransform.force_transform<K: std.Clone + std.Eq + std.Hash + std.Sto
         }
     }
     st.version = op_tx_next_version(st.version, .None, !out.is_empty())
-    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(clone_detached(out), st.version)) }
 }
 
 /// Incremental cache transform that updates existing projection values in place on Update/Refresh.
@@ -894,62 +907,66 @@ pub fn CacheTransformInline.apply<K: std.Clone + std.Eq + std.Hash + std.Storabl
     batch: ChangeSet<CacheChange<K, T>>,
     create: T -> U,
     update_inline: (mut U, T) -> (),
-) -> Option<ChangeSet<CacheChange<K, U>>> {
+) -> Option<ChangeSet<CacheChange<K, U>>> from {} {
     let out: Vec<CacheChange<K, U>> = []
     for ch in batch.changes {
         match ch {
             .Add { key, current, current_index } => {
-                let proj: U = create(current)
-                op_tx_insert_key(mut st.order, key.clone(), current_index)
-                st.projected.insert(key.clone(), proj.clone())
-                out.push(.Add { key: key.clone(), current: move proj, current_index })
+                let kc: K = clone_detached(key)
+                let proj: U = clone_detached(create(current))
+                op_tx_insert_key(mut st.order, kc.clone(), current_index)
+                st.projected.insert(kc.clone(), proj.clone())
+                out.push(.Add { key: move kc, current: move proj, current_index })
             }
             .Update { key, current, current_index, previous_index, .. } => {
-                op_tx_insert_key(mut st.order, key.clone(), current_index)
-                if st.projected.remove(key) is .Some(existing) {
-                    let prev_copy: U = existing.clone()
+                let kc: K = clone_detached(key)
+                op_tx_insert_key(mut st.order, kc.clone(), current_index)
+                if st.projected.remove(kc) is .Some(existing) {
+                    if previous_index is .Some(from_idx) {
+                        if current_index is .Some(to_idx) {
+                            if from_idx != to_idx {
+                                out.push(.Move {
+                                    key: kc.clone(),
+                                    current: existing.clone(),
+                                    current_index: to_idx,
+                                    previous_index: from_idx,
+                                })
+                            }
+                        }
+                    }
                     update_inline(mut existing, current)
-                    let next_copy: U = existing.clone()
-                    st.projected.insert(key.clone(), move existing)
-                    out.push(.Update {
-                        key: key.clone(),
+                    let next_copy: U = clone_detached(existing)
+                    st.projected.insert(kc.clone(), next_copy.clone())
+                    out.push(.Refresh {
+                        key: move kc,
                         current: move next_copy,
-                        previous: move prev_copy,
                         current_index,
-                        previous_index,
                     })
                 } else {
-                    let proj: U = create(current)
-                    st.projected.insert(key.clone(), proj.clone())
-                    out.push(.Add { key: key.clone(), current: move proj, current_index })
+                    let proj: U = clone_detached(create(current))
+                    st.projected.insert(kc.clone(), proj.clone())
+                    out.push(.Add { key: move kc, current: move proj, current_index })
                 }
             }
             .Refresh { key, current, current_index } => {
+                let kc: K = clone_detached(key)
                 if current_index is .Some(idx) {
-                    op_tx_move_key(mut st.order, key, idx)
+                    op_tx_move_key(mut st.order, kc, idx)
                 }
-                if st.transform_on_refresh {
-                    if st.projected.remove(key) is .Some(existing) {
-                        let prev_copy: U = existing.clone()
+                if st.projected.remove(kc) is .Some(existing) {
+                    if st.transform_on_refresh {
                         update_inline(mut existing, current)
-                        let next_copy: U = existing.clone()
-                        st.projected.insert(key.clone(), move existing)
-                        out.push(.Update {
-                            key: key.clone(),
-                            current: move next_copy,
-                            previous: move prev_copy,
-                            current_index,
-                            previous_index: current_index,
-                        })
                     }
-                } else if st.projected.get_cloned(key) is .Some(existing) {
-                    out.push(.Refresh { key: key.clone(), current: move existing, current_index })
+                    let next_copy: U = clone_detached(existing)
+                    st.projected.insert(kc.clone(), next_copy.clone())
+                    out.push(.Refresh { key: move kc, current: move next_copy, current_index })
                 }
             }
             .Move { key, current_index, previous_index, .. } => {
-                op_tx_move_key(mut st.order, key, current_index)
-                if st.projected.get_cloned(key) is .Some(existing) {
-                    out.push(.Move { key: key.clone(), current: move existing, current_index, previous_index })
+                let kc: K = clone_detached(key)
+                op_tx_move_key(mut st.order, kc, current_index)
+                if st.projected.get_cloned(kc) is .Some(existing) {
+                    out.push(.Move { key: move kc, current: move existing, current_index, previous_index })
                 }
             }
             .Remove { key, previous_index, .. } => {
@@ -987,7 +1004,7 @@ pub fn CacheTransformInline.apply<K: std.Clone + std.Eq + std.Hash + std.Storabl
         }
     }
     st.version = op_tx_next_version(st.version, .Some(batch.version), !out.is_empty())
-    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(clone_detached(out), st.version)) }
 }
 
 /// Fallible incremental cache transform keeping compact visible indexes among succeeded keys.
@@ -1269,38 +1286,38 @@ pub fn try_transform_cache_batch<K: std.Clone + std.Eq + std.Hash + std.Storable
 }
 
 /// Stateless immutable cache transform mapping every change directly.
-pub fn transform_immutable_cache_batch<K: std.Clone, T, U: std.Clone>(
+pub fn transform_immutable_cache_batch<K: std.Clone + std.Storable, T, U: std.Clone + std.Storable>(
     batch: ChangeSet<CacheChange<K, T>>,
     tx: T -> U,
-) -> ChangeSet<CacheChange<K, U>> {
+) -> ChangeSet<CacheChange<K, U>> from {} {
     let out: Vec<CacheChange<K, U>> = Vec.with_capacity<CacheChange<K, U>>(batch.changes.len())
     for ch in batch.changes {
         match ch {
             .Add { key, current, current_index } => {
-                out.push(.Add { key: key.clone(), current: tx(current), current_index })
+                out.push(.Add { key: clone_detached(key), current: clone_detached(tx(current)), current_index })
             }
             .Update { key, current, previous, current_index, previous_index } => {
                 out.push(.Update {
-                    key: key.clone(),
-                    current: tx(current),
-                    previous: tx(previous),
+                    key: clone_detached(key),
+                    current: clone_detached(tx(current)),
+                    previous: clone_detached(tx(previous)),
                     current_index,
                     previous_index,
                 })
             }
             .Refresh { key, current, current_index } => {
-                out.push(.Refresh { key: key.clone(), current: tx(current), current_index })
+                out.push(.Refresh { key: clone_detached(key), current: clone_detached(tx(current)), current_index })
             }
             .Move { key, current, current_index, previous_index } => {
-                out.push(.Move { key: key.clone(), current: tx(current), current_index, previous_index })
+                out.push(.Move { key: clone_detached(key), current: clone_detached(tx(current)), current_index, previous_index })
             }
             .Remove { key, previous, previous_index } => {
-                out.push(.Remove { key: key.clone(), previous: tx(previous), previous_index })
+                out.push(.Remove { key: clone_detached(key), previous: clone_detached(tx(previous)), previous_index })
             }
             .Clear { previous } => {
                 let mapped: Vec<CacheEntry<K, U>> = Vec.with_capacity<CacheEntry<K, U>>(previous.len())
                 for entry in previous {
-                    mapped.push(CacheEntry.new(entry.key.clone(), tx(entry.value)))
+                    mapped.push(CacheEntry.new(clone_detached(entry.key), clone_detached(tx(entry.value))))
                 }
                 out.push(.Clear { previous: move mapped })
             }
@@ -1672,24 +1689,24 @@ pub fn ListAutoRefresh.new<T>() -> ListAutoRefresh<T> {
     ListAutoRefresh { items: [], version: 0 }
 }
 
-pub fn ListAutoRefresh.apply_source<T: std.Clone>(
+pub fn ListAutoRefresh.apply_source<T: std.Clone + std.Storable>(
     mut st: ListAutoRefresh<T>,
     move batch: ChangeSet<ListChange<T>>,
-) -> ChangeSet<ListChange<T>> {
+) -> ChangeSet<ListChange<T>> from {} {
     apply_list_changes(mut st.items, batch.changes.view_of())
     if batch.version > st.version {
         st.version = batch.version
     }
-    move batch
+    ChangeSet.new(clone_detached(batch.changes), batch.version)
 }
 
-pub fn ListAutoRefresh.refresh_all<T: std.Clone>(mut st: ListAutoRefresh<T>) -> Option<ChangeSet<ListChange<T>>> {
+pub fn ListAutoRefresh.refresh_all<T: std.Clone + std.Storable>(mut st: ListAutoRefresh<T>) -> Option<ChangeSet<ListChange<T>>> from {} {
     if st.items.is_empty() {
         return .None
     }
     let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(st.items.len())
     for i in 0..st.items.len() {
-        out.push(.Refresh { index: i, item: st.items[i].clone() })
+        out.push(.Refresh { index: i, item: clone_detached(st.items[i]) })
     }
     st.version = std.u64.saturating_add(st.version, 1)
     .Some(ChangeSet.new(move out, st.version))
@@ -2387,6 +2404,11 @@ impl<P: ?Discard + ChangePipe<ListChange<T>>, T, U: std.Clone + std.Storable, M:
     }
 }
 
+pub fn ListTransformPipe.into_upstream<P: ?Discard, T, U, M>(move s: ListTransformPipe<P, T, U, M>) -> P {
+    let ListTransformPipe { upstream, state: _st, mapper: _m } = s
+    move upstream
+}
+
 /// Generic ChangePipe wrapper applying CacheTransform with an OwnedMapper.
 pub linear struct CacheTransformPipe<P, K, T, U, M> {
     priv upstream: P
@@ -2460,6 +2482,11 @@ impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Ha
     }
 }
 
+pub fn CacheTransformPipe.into_upstream<P: ?Discard, K, T, U, M>(move s: CacheTransformPipe<P, K, T, U, M>) -> P {
+    let CacheTransformPipe { upstream, state: _st, mapper: _m } = s
+    move upstream
+}
+
 /// Generic ChangePipe wrapper applying CacheTransformSafe with a FallibleMapper.
 pub linear struct CacheTransformSafePipe<P, K, T, U, E, M> {
     priv upstream: P
@@ -2513,6 +2540,29 @@ pub fn CacheTransformSafePipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, 
     out
 }
 
+pub fn CacheTransformSafePipe.into_upstream<P: ?Discard, K, T, U, E, M>(
+    move s: CacheTransformSafePipe<P, K, T, U, E, M>,
+) -> P {
+    let CacheTransformSafePipe { upstream, state: _st, mapper: _m, errors: _e } = s
+    move upstream
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    E: std.Clone + std.Storable,
+    M: std.Clone + FallibleMapper<T, U, E>,
+> ChangePipe<CacheChange<K, U>> for CacheTransformSafePipe<P, K, T, U, E, M> {
+    fn has_pending(s: CacheTransformSafePipe<P, K, T, U, E, M>) -> bool {
+        CacheTransformSafePipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformSafePipe<P, K, T, U, E, M>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        CacheTransformSafePipe.poll(mut s)?
+    }
+}
+
 /// Generic ChangePipe wrapper applying ListTransformMany with an OwnedMapper<T, Vec<U>>.
 pub linear struct ListTransformManyPipe<P, T, U, M> {
     priv upstream: P
@@ -2548,6 +2598,27 @@ pub fn ListTransformManyPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T, U:
         }
     }
     out
+}
+
+pub fn ListTransformManyPipe.into_upstream<P: ?Discard, T, U, M>(
+    move s: ListTransformManyPipe<P, T, U, M>,
+) -> P {
+    let ListTransformManyPipe { upstream, state: _st, mapper: _m } = s
+    move upstream
+}
+
+impl<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    T,
+    U: std.Clone + std.Eq + std.Storable,
+    M: std.Clone + OwnedMapper<T, Vec<U>>,
+> ChangePipe<ListChange<U>> for ListTransformManyPipe<P, T, U, M> {
+    fn has_pending(s: ListTransformManyPipe<P, T, U, M>) -> bool {
+        ListTransformManyPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListTransformManyPipe<P, T, U, M>) -> Vec<ChangeSet<ListChange<U>>> fails { CollectionError } {
+        ListTransformManyPipe.poll(mut s)?
+    }
 }
 
 /// Generic ChangePipe wrapper emitting Refresh batches whenever trigger_pipe yields a value.
@@ -2602,6 +2673,35 @@ pub fn CacheAutoRefreshPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, TP
     out
 }
 
+pub fn CacheAutoRefreshPipe.into_parts<P: ?Discard, TP: ?Discard, K, T, Trig>(
+    move s: CacheAutoRefreshPipe<P, TP, K, T, Trig>,
+) -> (P, TP) {
+    let CacheAutoRefreshPipe { upstream, trigger, state: _st, _marker: _m } = s
+    (move upstream, move trigger)
+}
+
+pub fn CacheAutoRefreshPipe.into_upstream<P: ?Discard, TP, K, T, Trig>(
+    move s: CacheAutoRefreshPipe<P, TP, K, T, Trig>,
+) -> P {
+    let CacheAutoRefreshPipe { upstream, trigger: _t, state: _st, _marker: _m } = s
+    move upstream
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    TP: ?Discard + ValuePipe<Trig>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    Trig,
+> ChangePipe<CacheChange<K, T>> for CacheAutoRefreshPipe<P, TP, K, T, Trig> {
+    fn has_pending(s: CacheAutoRefreshPipe<P, TP, K, T, Trig>) -> bool {
+        CacheAutoRefreshPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheAutoRefreshPipe<P, TP, K, T, Trig>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheAutoRefreshPipe.poll(mut s)?
+    }
+}
+
 /// Generic ChangePipe wrapper emitting list Refresh batches whenever trigger_pipe yields a value.
 pub linear struct ListAutoRefreshPipe<P, TP, T, Trig> {
     priv upstream: P
@@ -2628,9 +2728,9 @@ pub fn ListAutoRefreshPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, 
     ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.trigger)
 }
 
-pub fn ListAutoRefreshPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, TP: ?Discard + ValuePipe<Trig>, T: std.Clone, Trig>(
+pub fn ListAutoRefreshPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, TP: ?Discard + ValuePipe<Trig>, T: std.Clone + std.Storable, Trig>(
     mut s: ListAutoRefreshPipe<P, TP, T, Trig>,
-) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+) -> Vec<ChangeSet<ListChange<T>>> from {} fails { CollectionError } {
     let out: Vec<ChangeSet<ListChange<T>>> = []
     if ChangePipe.has_pending(s.upstream) {
         let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
@@ -2652,4 +2752,2801 @@ pub fn ListAutoRefreshPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, TP: ?Di
         }
     }
     out
+}
+
+pub fn ListAutoRefreshPipe.into_parts<P: ?Discard, TP: ?Discard, T, Trig>(
+    move s: ListAutoRefreshPipe<P, TP, T, Trig>,
+) -> (P, TP) {
+    let ListAutoRefreshPipe { upstream, trigger, state: _st, _marker: _m } = s
+    (move upstream, move trigger)
+}
+
+pub fn ListAutoRefreshPipe.into_upstream<P: ?Discard, TP, T, Trig>(
+    move s: ListAutoRefreshPipe<P, TP, T, Trig>,
+) -> P {
+    let ListAutoRefreshPipe { upstream, trigger: _t, state: _st, _marker: _m } = s
+    move upstream
+}
+
+impl<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    TP: ?Discard + ValuePipe<Trig>,
+    T: std.Clone + std.Storable,
+    Trig,
+> ChangePipe<ListChange<T>> for ListAutoRefreshPipe<P, TP, T, Trig> {
+    fn has_pending(s: ListAutoRefreshPipe<P, TP, T, Trig>) -> bool {
+        ListAutoRefreshPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListAutoRefreshPipe<P, TP, T, Trig>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListAutoRefreshPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// ChangeKeyState & ChangeKeyPipe (exact parity with change_key_state.rs)
+// ============================================================================
+
+/// Functor trait selecting a destination key from (source_key, item).
+pub trait SourceKeyMapper<K, T, DK> {
+    fn select_dest_key(s: Self, key: K, item: T) -> DK from {}
+}
+
+/// Stateless fn-pointer wrapper implementing SourceKeyMapper<K, T, DK>.
+@derive(Copy)
+pub struct FnSourceKeyMapper<K, T, DK> {
+    pub func: fn(K, T) -> DK
+}
+
+pub fn FnSourceKeyMapper.new<K, T, DK>(func: fn(K, T) -> DK) -> FnSourceKeyMapper<K, T, DK> {
+    FnSourceKeyMapper { func }
+}
+
+impl<K, T, DK: std.Clone + std.Storable> SourceKeyMapper<K, T, DK> for FnSourceKeyMapper<K, T, DK> {
+    fn select_dest_key(s: FnSourceKeyMapper<K, T, DK>, key: K, item: T) -> DK {
+        let f: fn(K, T) -> DK = s.func
+        clone_detached(f(key, item))
+    }
+}
+
+/// Adapts any KeySelector<T, DK> to SourceKeyMapper<K, T, DK> (ignoring source key).
+@derive(Copy)
+pub struct ItemKeyToSourceKey<K, T, DK, KS> {
+    pub selector: KS
+    priv _k: Option<K>
+    priv _t: Option<T>
+    priv _dk: Option<DK>
+}
+
+pub fn ItemKeyToSourceKey.new<K, T, DK, KS>(move selector: KS) -> ItemKeyToSourceKey<K, T, DK, KS> {
+    ItemKeyToSourceKey { selector, _k: .None, _t: .None, _dk: .None }
+}
+
+impl<K, T, DK: std.Clone + std.Storable, KS: KeySelector<T, DK>> SourceKeyMapper<K, T, DK>
+    for ItemKeyToSourceKey<K, T, DK, KS>
+{
+    fn select_dest_key(s: ItemKeyToSourceKey<K, T, DK, KS>, _key: K, item: T) -> DK {
+        clone_detached(KeySelector.key(s.selector, item))
+    }
+}
+
+/// Layer A state machine for change_key / change_key_with_source_key.
+/// Latest written source key wins destination key collisions; removing it falls back to latest remaining holder.
+pub struct ChangeKeyState<K, DK, T> {
+    priv sources: Map<K, (DK, T)>
+    priv holders: Map<DK, Vec<K>>
+    priv output: Map<DK, (u64, T)>
+    priv next_seq: u64
+    priv version: u64
+}
+
+pub fn ChangeKeyState.new<K, DK, T>() -> ChangeKeyState<K, DK, T> {
+    ChangeKeyState {
+        sources: Map.new<K, (DK, T)>(),
+        holders: Map.new<DK, Vec<K>>(),
+        output: Map.new<DK, (u64, T)>(),
+        next_seq: 0,
+        version: 0,
+    }
+}
+
+priv fn op_tx_ck_show_provider<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut st: ChangeKeyState<K, DK, T>,
+    dest: DK,
+    holder: K,
+    mut emitted: Vec<CacheChange<DK, T>>,
+) {
+    let item_opt: Option<T> = match st.sources.get_cloned(holder) {
+        .Some((_dk, item)) => .Some(move item)
+        .None => .None
+    }
+    let .Some(item) = item_opt else {
+        return
+    }
+    if st.output.remove(dest) is .Some((seq, prev)) {
+        st.output.insert(dest.clone(), (seq, item.clone()))
+        emitted.push(.Update {
+            key: dest.clone(),
+            current: move item,
+            previous: move prev,
+            current_index: .None,
+            previous_index: .None,
+        })
+    }
+}
+
+priv fn op_tx_ck_release<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut st: ChangeKeyState<K, DK, T>,
+    key: K,
+    dest: DK,
+    mut emitted: Vec<CacheChange<DK, T>>,
+) {
+    let .Some(hs) = st.holders.remove(dest) else {
+        return
+    }
+    let provided: bool = !hs.is_empty() && hs[hs.len() - 1] == key
+    let kept: Vec<K> = []
+    for h in move hs {
+        if h != key {
+            kept.push(move h)
+        }
+    }
+    if kept.is_empty() {
+        if st.output.remove(dest) is .Some((_seq, prev)) {
+            emitted.push(.Remove {
+                key: dest.clone(),
+                previous: move prev,
+                previous_index: .None,
+            })
+        }
+    } else {
+        let last_holder: K = kept[kept.len() - 1].clone()
+        st.holders.insert(dest.clone(), move kept)
+        if provided {
+            op_tx_ck_show_provider(mut st, dest, last_holder, mut emitted)
+        }
+    }
+}
+
+priv fn op_tx_ck_write<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut st: ChangeKeyState<K, DK, T>,
+    key: K,
+    current: T,
+    dest: DK,
+    mut emitted: Vec<CacheChange<DK, T>>,
+) {
+    let prev_src: Option<(DK, T)> = st.sources.replace(key.clone(), (dest.clone(), current.clone()))
+    if prev_src is .Some((prev_dest, _old_item)) {
+        if prev_dest != dest {
+            op_tx_ck_release(mut st, key.clone(), prev_dest, mut emitted)
+        }
+    }
+    let hs: Vec<K> = match st.holders.remove(dest) {
+        .Some(existing) => {
+            let kept: Vec<K> = []
+            for h in move existing {
+                if h != key {
+                    kept.push(move h)
+                }
+            }
+            move kept
+        }
+        .None => []
+    }
+    hs.push(key.clone())
+    st.holders.insert(dest.clone(), move hs)
+    match st.output.remove(dest) {
+        .None => {
+            st.next_seq = std.u64.saturating_add(st.next_seq, 1)
+            st.output.insert(dest.clone(), (st.next_seq, current.clone()))
+            emitted.push(.Add {
+                key: dest.clone(),
+                current: current.clone(),
+                current_index: .None,
+            })
+        }
+        .Some((seq, prev)) => {
+            st.output.insert(dest.clone(), (seq, current.clone()))
+            emitted.push(.Update {
+                key: dest.clone(),
+                current: current.clone(),
+                previous: move prev,
+                current_index: .None,
+                previous_index: .None,
+            })
+        }
+    }
+}
+
+priv fn op_tx_ck_clear<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut st: ChangeKeyState<K, DK, T>,
+    keys: [K],
+    mut emitted: Vec<CacheChange<DK, T>>,
+) {
+    let affected: Vec<(DK, Option<K>)> = []
+    let seen: Set<DK> = Set.new<DK>()
+    for key in keys {
+        let .Some((dest, _val)) = st.sources.remove(key) else {
+            continue
+        }
+        let .Some(hs) = st.holders.remove(dest) else {
+            continue
+        }
+        if seen.insert(dest.clone()) {
+            let prov: Option<K> = if hs.is_empty() { .None } else { .Some(hs[hs.len() - 1].clone()) }
+            affected.push((dest.clone(), move prov))
+        }
+        let kept: Vec<K> = []
+        for h in move hs {
+            if h != key {
+                kept.push(move h)
+            }
+        }
+        if !kept.is_empty() {
+            st.holders.insert(dest.clone(), move kept)
+        }
+    }
+    // Sort affected destinations by addition sequence number.
+    let n: u64 = affected.len()
+    let seqs: Vec<(u64, DK, Option<K>)> = Vec.with_capacity<(u64, DK, Option<K>)>(n)
+    for (dest, prov) in move affected {
+        let sq: u64 = match st.output.get_view(dest) {
+            .Some(pair) => pair.0
+            .None => std.u64.MAX
+        }
+        seqs.push((sq, move dest, move prov))
+    }
+    seqs.sort_by { a, b => a.0.cmp(b.0) }
+    let cleared: Vec<CacheEntry<DK, T>> = []
+    for (_sq, dest, prov) in move seqs {
+        let last_opt: Option<K> = match st.holders.get_view(dest) {
+            .Some(hs) if !hs.is_empty() => .Some(clone_detached(hs[hs.len() - 1]))
+            _ => .None
+        }
+        match move last_opt {
+            .None => {
+                let _rm_h: Option<Vec<K>> = st.holders.remove(dest)
+                if st.output.remove(dest) is .Some((_s, prev)) {
+                    cleared.push(CacheEntry.new(move dest, move prev))
+                }
+            }
+            .Some(holder) => {
+                let same: bool = match prov {
+                    .Some(p) => p == holder
+                    .None => false
+                }
+                if !same {
+                    op_tx_ck_show_provider(mut st, dest, holder, mut emitted)
+                }
+            }
+        }
+    }
+    if !cleared.is_empty() {
+        emitted.push(.Clear { previous: move cleared })
+    }
+}
+
+pub fn ChangeKeyState.apply<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut st: ChangeKeyState<K, DK, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+    key_selector: (K, T) -> DK,
+) -> Option<ChangeSet<CacheChange<DK, T>>> from {} {
+    let emitted: Vec<CacheChange<DK, T>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, .. } | .Update { key, current, .. } => {
+                let dest: DK = clone_detached(key_selector(key, current))
+                op_tx_ck_write(mut st, key.clone(), current.clone(), dest, mut emitted)
+            }
+            .Refresh { key, current, .. } => {
+                let dest: DK = clone_detached(key_selector(key, current))
+                let same: bool = match st.sources.get_view(key) {
+                    .Some(pair) => pair.0 == dest
+                    .None => false
+                }
+                if !same {
+                    op_tx_ck_write(mut st, key.clone(), current.clone(), dest, mut emitted)
+                } else {
+                    st.sources.insert(key.clone(), (dest.clone(), current.clone()))
+                    let provides: bool = match st.holders.get_view(dest) {
+                        .Some(hs) if !hs.is_empty() => hs[hs.len() - 1] == key
+                        _ => false
+                    }
+                    if provides {
+                        if st.output.remove(dest) is .Some((seq, _old)) {
+                            st.output.insert(dest.clone(), (seq, current.clone()))
+                            emitted.push(.Refresh {
+                                key: move dest,
+                                current: current.clone(),
+                                current_index: .None,
+                            })
+                        }
+                    }
+                }
+            }
+            .Move { .. } => {}
+            .Remove { key, .. } => {
+                if st.sources.remove(key) is .Some((dest, _val)) {
+                    op_tx_ck_release(mut st, key.clone(), dest, mut emitted)
+                }
+            }
+            .Clear { previous } => {
+                let keys: Vec<K> = []
+                if previous.is_empty() {
+                    st.sources.for_each { k, _v => keys.push(clone_detached(k)) }
+                } else {
+                    for e in previous {
+                        keys.push(clone_detached(e.key))
+                    }
+                }
+                op_tx_ck_clear(mut st, keys.view_of(), mut emitted)
+            }
+        }
+    }
+    st.version = op_tx_next_version(st.version, .Some(batch.version), !emitted.is_empty())
+    if emitted.is_empty() { .None } else { .Some(ChangeSet.new(clone_detached(emitted), st.version)) }
+}
+
+/// Layer B ChangePipe for change_key / change_key_with_source_key.
+pub linear struct ChangeKeyPipe<P, K, DK, T, S> {
+    priv upstream: P
+    priv selector: S
+    priv state: ChangeKeyState<K, DK, T>
+}
+
+pub fn change_key_with_source_key<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    DK,
+    T,
+    S: SourceKeyMapper<K, T, DK>,
+>(
+    move upstream: P,
+    move selector: S,
+) -> ChangeKeyPipe<P, K, DK, T, S> {
+    ChangeKeyPipe { upstream, selector, state: ChangeKeyState.new<K, DK, T>() }
+}
+
+pub fn change_key<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    DK: std.Clone + std.Storable,
+    T,
+    KS: KeySelector<T, DK>,
+>(
+    move upstream: P,
+    move selector: KS,
+) -> ChangeKeyPipe<P, K, DK, T, ItemKeyToSourceKey<K, T, DK, KS>> {
+    change_key_with_source_key(move upstream, ItemKeyToSourceKey.new<K, T, DK, KS>(move selector))
+}
+
+pub fn ChangeKeyPipe.into_upstream<P: ?Discard, K, DK, T, S>(move s: ChangeKeyPipe<P, K, DK, T, S>) -> P {
+    let ChangeKeyPipe { upstream, selector: _sel, state: _st } = s
+    move upstream
+}
+
+pub fn ChangeKeyPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, DK, T, S>(
+    s: ChangeKeyPipe<P, K, DK, T, S>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ChangeKeyPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    S: SourceKeyMapper<K, T, DK>,
+>(
+    mut s: ChangeKeyPipe<P, K, DK, T, S>,
+) -> Vec<ChangeSet<CacheChange<DK, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<DK, T>>> = []
+    let st: ChangeKeyState<K, DK, T> = std.mem.replace(mut s.state, ChangeKeyState.new<K, DK, T>())
+    for batch in move incoming {
+        if st.apply(batch, { k, item => SourceKeyMapper.select_dest_key(s.selector, k, item) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    DK: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    S: SourceKeyMapper<K, T, DK>,
+> ChangePipe<CacheChange<DK, T>> for ChangeKeyPipe<P, K, DK, T, S> {
+    fn has_pending(s: ChangeKeyPipe<P, K, DK, T, S>) -> bool {
+        ChangeKeyPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ChangeKeyPipe<P, K, DK, T, S>) -> Vec<ChangeSet<CacheChange<DK, T>>> fails { CollectionError } {
+        ChangeKeyPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// CacheRemoveKeyState & CacheRemoveKeyPipe (remove_key: CacheChange -> ListChange)
+// ============================================================================
+
+/// Layer A bridge translating CacheChange<K, T> into ListChange<T> preserving cache order.
+pub struct CacheRemoveKeyState<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+}
+
+pub fn CacheRemoveKeyState.new<K, T>() -> CacheRemoveKeyState<K, T> {
+    CacheRemoveKeyState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+    }
+}
+
+priv fn op_tx_rmk_insert<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut st: CacheRemoveKeyState<K, T>,
+    index: u64,
+    key: K,
+    item: T,
+    mut out: Vec<ListChange<T>>,
+) {
+    let clamped: u64 = if index <= st.order.len() { index } else { st.order.len() }
+    let _p: u64 = st.order.insert(clamped, key.clone())
+    st.items.insert(key.clone(), item.clone())
+    out.push(.Add { index: clamped, item: item.clone() })
+}
+
+priv fn op_tx_rmk_move_to<K: std.Eq + std.Hash, T: std.Clone>(
+    mut st: CacheRemoveKeyState<K, T>,
+    key: K,
+    existing: u64,
+    target_opt: Option<u64>,
+    mut out: Vec<ListChange<T>>,
+) -> u64 {
+    let .Some(target) = target_opt else {
+        return existing
+    }
+    let last: u64 = std.u64.saturating_sub(st.order.len(), 1)
+    let to: u64 = if target < last { target } else { last }
+    if to == existing {
+        return existing
+    }
+    let _m: u64 = st.order.move_to(existing, to)
+    if st.items.get_cloned(key) is .Some(item) {
+        out.push(.Move { from: existing, to, item: move item })
+    }
+    to
+}
+
+pub fn CacheRemoveKeyState.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut st: CacheRemoveKeyState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> Option<ChangeSet<ListChange<T>>> from {} {
+    let out: Vec<ListChange<T>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, current_index } | .Update { key, current, current_index, .. } => {
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                let existing_opt: Option<u64> = st.order.index_of(kc)
+                let last: u64 = std.u64.saturating_sub(st.order.len(), 1)
+                let unmoved: Option<u64> = match existing_opt {
+                    .Some(ex) => {
+                        let raw_t: u64 = current_index ?? ex
+                        let clamped_t: u64 = if raw_t < last { raw_t } else { last }
+                        if clamped_t == ex { .Some(ex) } else { .None }
+                    }
+                    .None => .None
+                }
+                if unmoved is .Some(ex) {
+                    if st.items.replace(kc.clone(), cur.clone()) is .Some(old) {
+                        out.push(.Remove { index: ex, old: move old })
+                    }
+                    out.push(.Add { index: ex, item: move cur })
+                } else if st.order.remove(kc) is .Some(ex) {
+                    if st.items.remove(kc) is .Some(old) {
+                        out.push(.Remove { index: ex, old: move old })
+                    }
+                    let raw_idx: u64 = current_index ?? ex
+                    let idx: u64 = if raw_idx < st.order.len() { raw_idx } else { st.order.len() }
+                    op_tx_rmk_insert(mut st, idx, kc, cur, mut out)
+                } else {
+                    let raw_idx: u64 = current_index ?? st.order.len()
+                    let idx: u64 = if raw_idx < st.order.len() { raw_idx } else { st.order.len() }
+                    op_tx_rmk_insert(mut st, idx, kc, cur, mut out)
+                }
+            }
+            .Remove { key, .. } => {
+                if st.order.remove(key) is .Some(ex) {
+                    if st.items.remove(key) is .Some(old) {
+                        out.push(.Remove { index: ex, old: move old })
+                    }
+                }
+            }
+            .Refresh { key, current, current_index } => {
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                match st.order.index_of(kc) {
+                    .Some(ex) => {
+                        let idx: u64 = op_tx_rmk_move_to(mut st, kc, ex, current_index, mut out)
+                        st.items.insert(kc.clone(), cur.clone())
+                        out.push(.Refresh { index: idx, item: move cur })
+                    }
+                    .None => {
+                        let idx: u64 = st.order.len()
+                        op_tx_rmk_insert(mut st, idx, kc, cur, mut out)
+                    }
+                }
+            }
+            .Move { key, current, current_index, .. } => {
+                let kc: K = clone_detached(key)
+                let cur: T = clone_detached(current)
+                match st.order.index_of(kc) {
+                    .Some(ex) => {
+                        let _idx: u64 = op_tx_rmk_move_to(mut st, kc, ex, .Some(current_index), mut out)
+                    }
+                    .None => {
+                        let idx: u64 = if current_index < st.order.len() { current_index } else { st.order.len() }
+                        op_tx_rmk_insert(mut st, idx, kc, cur, mut out)
+                    }
+                }
+            }
+            .Clear { previous } => {
+                if st.items.is_empty() && previous.is_empty() {
+                    continue
+                }
+                let clears_all: bool = if previous.is_empty() {
+                    true
+                } else if previous.len() == st.items.len() {
+                    for e in previous {
+                        if !st.items.contains(e.key) {
+                            break false
+                        }
+                    } else { true }
+                } else {
+                    false
+                }
+                if clears_all {
+                    let old: Vec<T> = []
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            if st.items.get_cloned(kv) is .Some(v) {
+                                old.push(move v)
+                            }
+                        }
+                    }
+                    st.items.clear()
+                    st.order.clear()
+                    if !old.is_empty() {
+                        out.push(.Clear { old: move old })
+                    }
+                } else {
+                    let removals: Vec<(u64, K)> = []
+                    for e in previous {
+                        if st.order.index_of(e.key) is .Some(idx) {
+                            removals.push((idx, clone_detached(e.key)))
+                        }
+                    }
+                    removals.sort_by { a, b => b.0.cmp(a.0) }
+                    for (idx, k) in move removals {
+                        let _ro: Option<u64> = st.order.remove(k)
+                        if st.items.remove(k) is .Some(old) {
+                            out.push(.Remove { index: idx, old: move old })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(clone_detached(out), batch.version)) }
+}
+
+/// Layer B ChangePipe for remove_key (CacheChange<K, T> -> ListChange<T>).
+pub linear struct CacheRemoveKeyPipe<P, K, T> {
+    priv upstream: P
+    priv state: CacheRemoveKeyState<K, T>
+}
+
+pub fn remove_key<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheRemoveKeyPipe<P, K, T> {
+    CacheRemoveKeyPipe { upstream, state: CacheRemoveKeyState.new<K, T>() }
+}
+
+pub fn CacheRemoveKeyPipe.into_upstream<P: ?Discard, K, T>(move s: CacheRemoveKeyPipe<P, K, T>) -> P {
+    let CacheRemoveKeyPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn CacheRemoveKeyPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheRemoveKeyPipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheRemoveKeyPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut s: CacheRemoveKeyPipe<P, K, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move incoming {
+        if s.state.apply(batch) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+> ChangePipe<ListChange<T>> for CacheRemoveKeyPipe<P, K, T> {
+    fn has_pending(s: CacheRemoveKeyPipe<P, K, T>) -> bool {
+        CacheRemoveKeyPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheRemoveKeyPipe<P, K, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        CacheRemoveKeyPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// ListAddKeyState & ListAddKeyPipe (add_key: ListChange -> CacheChange)
+// ============================================================================
+
+/// Layer A bridge translating ListChange<T> into CacheChange<K, T>.
+@derive(Copy, Eq)
+pub struct ListAddKeyState {}
+
+pub fn ListAddKeyState.new() -> ListAddKeyState {
+    ListAddKeyState {}
+}
+
+pub fn ListAddKeyState.apply<K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Storable>(
+    _st: ListAddKeyState,
+    batch: ChangeSet<ListChange<T>>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<CacheChange<K, T>>> from {} {
+    let out: Vec<CacheChange<K, T>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                out.push(.Add { key: clone_detached(key_fn(item)), current: clone_detached(item), current_index: .Some(index) })
+            }
+            .AddRange { index, items } => {
+                let off: u64 = 0
+                for item in items {
+                    out.push(.Add { key: clone_detached(key_fn(item)), current: clone_detached(item), current_index: .Some(index + off) })
+                    off += 1
+                }
+            }
+            .Replace { index, old, new } => {
+                let pk: K = clone_detached(key_fn(old))
+                let ck: K = clone_detached(key_fn(new))
+                if pk == ck {
+                    out.push(.Update {
+                        key: move ck,
+                        current: clone_detached(new),
+                        previous: clone_detached(old),
+                        current_index: .Some(index),
+                        previous_index: .Some(index),
+                    })
+                } else {
+                    out.push(.Remove { key: move pk, previous: clone_detached(old), previous_index: .Some(index) })
+                    out.push(.Add { key: move ck, current: clone_detached(new), current_index: .Some(index) })
+                }
+            }
+            .Move { from, to, item } => {
+                out.push(.Move { key: clone_detached(key_fn(item)), current: clone_detached(item), current_index: to, previous_index: from })
+            }
+            .Remove { index, old } => {
+                out.push(.Remove { key: clone_detached(key_fn(old)), previous: clone_detached(old), previous_index: .Some(index) })
+            }
+            .RemoveRange { index, old } => {
+                for item in old {
+                    out.push(.Remove { key: clone_detached(key_fn(item)), previous: clone_detached(item), previous_index: .Some(index) })
+                }
+            }
+            .Refresh { index, item } => {
+                out.push(.Refresh { key: clone_detached(key_fn(item)), current: clone_detached(item), current_index: .Some(index) })
+            }
+            .Clear { old } => {
+                if !old.is_empty() {
+                    let prev: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(old.len())
+                    for item in old {
+                        prev.push(CacheEntry.new(clone_detached(key_fn(item)), clone_detached(item)))
+                    }
+                    out.push(.Clear { previous: move prev })
+                }
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, batch.version)) }
+}
+
+/// Layer B ChangePipe for add_key (ListChange<T> -> CacheChange<K, T>).
+pub linear struct ListAddKeyPipe<P, K, T, KS> {
+    priv upstream: P
+    priv selector: KS
+    priv state: ListAddKeyState
+    priv _k: Option<K>
+    priv _t: Option<T>
+}
+
+pub fn add_key<P: ?Discard + ChangePipe<ListChange<T>>, K, T, KS: KeySelector<T, K>>(
+    move upstream: P,
+    move selector: KS,
+) -> ListAddKeyPipe<P, K, T, KS> {
+    ListAddKeyPipe { upstream, selector, state: ListAddKeyState.new(), _k: .None, _t: .None }
+}
+
+pub fn add_key_fn<P: ?Discard + ChangePipe<ListChange<T>>, K, T>(
+    move upstream: P,
+    func: fn(T) -> K,
+) -> ListAddKeyPipe<P, K, T, FnKeySelector<T, K>> {
+    add_key(move upstream, FnKeySelector.new(func))
+}
+
+pub fn ListAddKeyPipe.into_upstream<P: ?Discard, K, T, KS>(move s: ListAddKeyPipe<P, K, T, KS>) -> P {
+    let ListAddKeyPipe { upstream, selector: _sel, state: _st, _k: _k, _t: _t } = s
+    move upstream
+}
+
+pub fn ListAddKeyPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, K, T, KS>(
+    s: ListAddKeyPipe<P, K, T, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListAddKeyPipe.poll<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    K: std.Clone + std.Eq + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: KeySelector<T, K>,
+>(
+    mut s: ListAddKeyPipe<P, K, T, KS>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move incoming {
+        if s.state.apply(batch, { item => clone_detached(KeySelector.key(s.selector, item)) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    K: std.Clone + std.Eq + std.Storable,
+    T: std.Clone + std.Storable,
+    KS: KeySelector<T, K>,
+> ChangePipe<CacheChange<K, T>> for ListAddKeyPipe<P, K, T, KS> {
+    fn has_pending(s: ListAddKeyPipe<P, K, T, KS>) -> bool {
+        ListAddKeyPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListAddKeyPipe<P, K, T, KS>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        ListAddKeyPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// ListReverseState & ListReversePipe (zero-copy index-reversing ListChange<T>)
+// ============================================================================
+
+/// Layer A incremental list reversal state machine (tracks only current length).
+@derive(Copy, Eq)
+pub struct ListReverseState {
+    priv length: u64
+}
+
+pub fn ListReverseState.new() -> ListReverseState {
+    ListReverseState { length: 0 }
+}
+
+pub fn ListReverseState.len(st: ListReverseState) -> u64 {
+    st.length
+}
+
+pub fn ListReverseState.apply<T: std.Clone>(
+    mut st: ListReverseState,
+    batch: ChangeSet<ListChange<T>>,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(batch.changes.len())
+    for ch in batch.changes {
+        match ch {
+            .Add { index, item } => {
+                let raw: u64 = std.u64.saturating_sub(st.length, index)
+                let rev_idx: u64 = if raw < st.length { raw } else { st.length }
+                out.push(.Add { index: rev_idx, item: item.clone() })
+                st.length = std.u64.saturating_add(st.length, 1)
+            }
+            .AddRange { index, items } => {
+                let count: u64 = items.len()
+                if count > 0 {
+                    let raw: u64 = std.u64.saturating_sub(st.length, index)
+                    let rev_idx: u64 = if raw < st.length { raw } else { st.length }
+                    let rev_items: Vec<T> = items.clone()
+                    rev_items.reverse()
+                    out.push(.AddRange { index: rev_idx, items: move rev_items })
+                    st.length = std.u64.saturating_add(st.length, count)
+                }
+            }
+            .Replace { index, old, new } => {
+                if index < st.length {
+                    let rev_idx: u64 = std.u64.saturating_sub(st.length, std.u64.saturating_add(index, 1))
+                    out.push(.Replace { index: rev_idx, old: old.clone(), new: new.clone() })
+                }
+            }
+            .Move { from, to, item } => {
+                if from < st.length && to < st.length {
+                    let r_from: u64 = std.u64.saturating_sub(st.length, std.u64.saturating_add(from, 1))
+                    let r_to: u64 = std.u64.saturating_sub(st.length, std.u64.saturating_add(to, 1))
+                    out.push(.Move { from: r_from, to: r_to, item: item.clone() })
+                }
+            }
+            .Remove { index, old } => {
+                if index < st.length {
+                    let rev_idx: u64 = std.u64.saturating_sub(st.length, std.u64.saturating_add(index, 1))
+                    out.push(.Remove { index: rev_idx, old: old.clone() })
+                    st.length = std.u64.saturating_sub(st.length, 1)
+                }
+            }
+            .RemoveRange { index, old } => {
+                let count: u64 = old.len()
+                if count > 0 && std.u64.saturating_add(index, count) <= st.length {
+                    let rev_idx: u64 = std.u64.saturating_sub(st.length, std.u64.saturating_add(index, count))
+                    let rev_old: Vec<T> = old.clone()
+                    rev_old.reverse()
+                    out.push(.RemoveRange { index: rev_idx, old: move rev_old })
+                    st.length = std.u64.saturating_sub(st.length, count)
+                }
+            }
+            .Refresh { index, item } => {
+                if index < st.length {
+                    let rev_idx: u64 = std.u64.saturating_sub(st.length, std.u64.saturating_add(index, 1))
+                    out.push(.Refresh { index: rev_idx, item: item.clone() })
+                }
+            }
+            .Clear { old } => {
+                let rev_old: Vec<T> = old.clone()
+                rev_old.reverse()
+                out.push(.Clear { old: move rev_old })
+                st.length = 0
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, batch.version)) }
+}
+
+/// Layer B ChangePipe reversing any list change stream incrementally.
+pub linear struct ListReversePipe<P, T> {
+    priv upstream: P
+    priv state: ListReverseState
+    priv _t: Option<T>
+}
+
+pub fn reverse_list<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    move upstream: P,
+) -> ListReversePipe<P, T> {
+    ListReversePipe { upstream, state: ListReverseState.new(), _t: .None }
+}
+
+pub fn ListReversePipe.into_upstream<P: ?Discard, T>(move s: ListReversePipe<P, T>) -> P {
+    let ListReversePipe { upstream, state: _st, _t: _t } = s
+    move upstream
+}
+
+pub fn ListReversePipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    s: ListReversePipe<P, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListReversePipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone>(
+    mut s: ListReversePipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move incoming {
+        if s.state.apply(batch) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone> ChangePipe<ListChange<T>>
+    for ListReversePipe<P, T>
+{
+    fn has_pending(s: ListReversePipe<P, T>) -> bool {
+        ListReversePipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListReversePipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListReversePipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// Bind-to-Vec helpers & pipes (ListBindToVec / CacheBindToVec)
+// ============================================================================
+
+/// Applies a list ChangeSet directly to target Vec<T> in order.
+pub fn apply_list_change_set_to_vec<T: std.Clone>(
+    mut target: Vec<T>,
+    batch: ChangeSet<ListChange<T>>,
+) {
+    apply_list_changes(mut target, batch.changes.view_of())
+}
+
+/// Applies a cache ChangeSet directly to target Vec<T> via a CacheRemoveKeyState bridge.
+pub fn apply_cache_change_set_to_vec<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut bridge: CacheRemoveKeyState<K, T>,
+    mut target: Vec<T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) {
+    if bridge.apply(batch) is .Some(list_cs) {
+        apply_list_changes(mut target, list_cs.changes.view_of())
+    }
+}
+
+/// Pull-driven binding that keeps a materialized Vec<T> synchronized with a list ChangePipe.
+pub linear struct ListBindToVec<P, T> {
+    priv upstream: P
+    priv items: Vec<T>
+}
+
+pub fn bind_list_to_vec<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    move upstream: P,
+) -> ListBindToVec<P, T> {
+    ListBindToVec { upstream, items: [] }
+}
+
+pub fn ListBindToVec.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    s: ListBindToVec<P, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListBindToVec.poll<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone>(
+    mut s: ListBindToVec<P, T>,
+) -> u64 fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return 0
+    }
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let n: u64 = incoming.len()
+    for batch in move incoming {
+        apply_list_change_set_to_vec(mut s.items, batch)
+    }
+    n
+}
+
+pub fn ListBindToVec.items<P: ?Discard, T>(s: ListBindToVec<P, T>) -> [T] from { s } {
+    s.items.view_of()
+}
+
+pub fn ListBindToVec.snapshot<P: ?Discard, T: std.Clone>(s: ListBindToVec<P, T>) -> Vec<T> {
+    s.items.clone()
+}
+
+pub fn ListBindToVec.into_upstream<P: ?Discard, T>(move s: ListBindToVec<P, T>) -> P {
+    let ListBindToVec { upstream, items: _it } = s
+    move upstream
+}
+
+/// Pull-driven binding that keeps a materialized Vec<T> synchronized with a cache ChangePipe.
+pub linear struct CacheBindToVec<P, K, T> {
+    priv upstream: P
+    priv bridge: CacheRemoveKeyState<K, T>
+    priv items: Vec<T>
+}
+
+pub fn bind_cache_to_vec<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheBindToVec<P, K, T> {
+    CacheBindToVec {
+        upstream,
+        bridge: CacheRemoveKeyState.new<K, T>(),
+        items: [],
+    }
+}
+
+pub fn CacheBindToVec.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheBindToVec<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheBindToVec.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut s: CacheBindToVec<P, K, T>,
+) -> u64 fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return 0
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let n: u64 = incoming.len()
+    for batch in move incoming {
+        apply_cache_change_set_to_vec(mut s.bridge, mut s.items, batch)
+    }
+    n
+}
+
+pub fn CacheBindToVec.items<P: ?Discard, K, T>(s: CacheBindToVec<P, K, T>) -> [T] from { s } {
+    s.items.view_of()
+}
+
+pub fn CacheBindToVec.snapshot<P: ?Discard, K, T: std.Clone>(s: CacheBindToVec<P, K, T>) -> Vec<T> {
+    s.items.clone()
+}
+
+pub fn CacheBindToVec.into_upstream<P: ?Discard, K, T>(move s: CacheBindToVec<P, K, T>) -> P {
+    let CacheBindToVec { upstream, bridge: _b, items: _it } = s
+    move upstream
+}
+
+// ============================================================================
+// CacheStartWithItemPipe (start_with_item)
+// ============================================================================
+
+/// Prepends an initial single-item Add batch before forwarding upstream cache changes.
+pub linear struct CacheStartWithItemPipe<P, K, T> {
+    priv upstream: P
+    priv initial: Option<CacheEntry<K, T>>
+}
+
+pub fn start_with_item<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+    move key: K,
+    move item: T,
+) -> CacheStartWithItemPipe<P, K, T> {
+    CacheStartWithItemPipe {
+        upstream,
+        initial: .Some(CacheEntry.new(move key, move item)),
+    }
+}
+
+pub fn CacheStartWithItemPipe.into_upstream<P: ?Discard, K, T>(
+    move s: CacheStartWithItemPipe<P, K, T>,
+) -> P {
+    let CacheStartWithItemPipe { upstream, initial: _i } = s
+    move upstream
+}
+
+pub fn CacheStartWithItemPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheStartWithItemPipe<P, K, T>,
+) -> bool {
+    s.initial is .Some(_) || ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheStartWithItemPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Storable,
+    T: std.Storable,
+>(
+    mut s: CacheStartWithItemPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    if std.mem.take(mut s.initial) is .Some(entry) {
+        out.push(ChangeSet.new([.Add { key: move entry.key, current: move entry.value, current_index: .Some(0) }], 0))
+    }
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        Vec.append_move(mut out, move incoming)
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Storable,
+    T: std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheStartWithItemPipe<P, K, T> {
+    fn has_pending(s: CacheStartWithItemPipe<P, K, T>) -> bool {
+        CacheStartWithItemPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheStartWithItemPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheStartWithItemPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// Downstream stream-operator watch / watch_value / watch_optional*
+// ============================================================================
+
+priv fn op_tx_filter_watch_batch<K: std.Clone + std.Eq, T: std.Clone>(
+    batch: ChangeSet<CacheChange<K, T>>,
+    watch_key: K,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let out: Vec<CacheChange<K, T>> = []
+    for ch in batch.changes {
+        match ch {
+            .Add { key, .. } | .Update { key, .. } | .Remove { key, .. } | .Refresh { key, .. } | .Move { key, .. } => {
+                if key == watch_key {
+                    out.push(ch.clone())
+                }
+            }
+            .Clear { previous } => {
+                let matched: Vec<CacheEntry<K, T>> = []
+                for e in previous {
+                    if e.key == watch_key {
+                        matched.push(e.clone())
+                    }
+                }
+                if !matched.is_empty() {
+                    out.push(.Clear { previous: move matched })
+                }
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, batch.version)) }
+}
+
+priv fn op_tx_last_value_for_key<K: std.Eq, T: std.Clone>(
+    changes: [CacheChange<K, T>],
+    watch_key: K,
+) -> Option<T> {
+    let n: u64 = changes.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let idx: u64 = i - 1
+        match changes[idx] {
+            .Add { key, current, .. }
+            | .Update { key, current, .. }
+            | .Refresh { key, current, .. }
+            | .Move { key, current, .. } => {
+                if key == watch_key {
+                    break .Some(current.clone())
+                }
+            }
+            .Remove { key, previous, .. } => {
+                if key == watch_key {
+                    break .Some(previous.clone())
+                }
+            }
+            .Clear { previous } => {
+                for e in previous {
+                    if e.key == watch_key {
+                        return .Some(e.value.clone())
+                    }
+                }
+            }
+        }
+        continue(idx)
+    }
+}
+
+priv fn op_tx_last_optional_for_key<K: std.Eq, T: std.Clone>(
+    changes: [CacheChange<K, T>],
+    watch_key: K,
+) -> Option<Option<T>> {
+    let n: u64 = changes.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let idx: u64 = i - 1
+        match changes[idx] {
+            .Add { key, current, .. }
+            | .Update { key, current, .. }
+            | .Refresh { key, current, .. }
+            | .Move { key, current, .. } => {
+                if key == watch_key {
+                    break .Some(.Some(current.clone()))
+                }
+            }
+            .Remove { key, .. } => {
+                if key == watch_key {
+                    break .Some(.None)
+                }
+            }
+            .Clear { previous } => {
+                for e in previous {
+                    if e.key == watch_key {
+                        return .Some(.None)
+                    }
+                }
+            }
+        }
+        continue(idx)
+    }
+}
+
+/// Downstream watch ChangePipe filtering any cache ChangePipe to changes affecting watch_key.
+pub linear struct CacheStreamWatchPipe<P, K, T> {
+    priv upstream: P
+    priv watch_key: K
+    priv _t: Option<T>
+}
+
+pub fn stream_watch<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+    move watch_key: K,
+) -> CacheStreamWatchPipe<P, K, T> {
+    CacheStreamWatchPipe { upstream, watch_key, _t: .None }
+}
+
+pub fn CacheStreamWatchPipe.into_upstream<P: ?Discard, K, T>(move s: CacheStreamWatchPipe<P, K, T>) -> P {
+    let CacheStreamWatchPipe { upstream, watch_key: _k, _t: _t } = s
+    move upstream
+}
+
+pub fn CacheStreamWatchPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheStreamWatchPipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheStreamWatchPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq,
+    T: std.Clone,
+>(
+    mut s: CacheStreamWatchPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move incoming {
+        if op_tx_filter_watch_batch(batch, s.watch_key) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq,
+    T: std.Clone,
+> ChangePipe<CacheChange<K, T>> for CacheStreamWatchPipe<P, K, T> {
+    fn has_pending(s: CacheStreamWatchPipe<P, K, T>) -> bool {
+        CacheStreamWatchPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheStreamWatchPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheStreamWatchPipe.poll(mut s)?
+    }
+}
+
+/// Downstream watch_value ValuePipe emitting the last value carried for watch_key per batch.
+pub linear struct CacheStreamWatchValuePipe<P, K, T> {
+    priv upstream: P
+    priv watch_key: K
+    priv _t: Option<T>
+}
+
+pub fn stream_watch_value<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+    move watch_key: K,
+) -> CacheStreamWatchValuePipe<P, K, T> {
+    CacheStreamWatchValuePipe { upstream, watch_key, _t: .None }
+}
+
+pub fn CacheStreamWatchValuePipe.into_upstream<P: ?Discard, K, T>(
+    move s: CacheStreamWatchValuePipe<P, K, T>,
+) -> P {
+    let CacheStreamWatchValuePipe { upstream, watch_key: _k, _t: _t } = s
+    move upstream
+}
+
+pub fn CacheStreamWatchValuePipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheStreamWatchValuePipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheStreamWatchValuePipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Eq,
+    T: std.Clone,
+>(
+    mut s: CacheStreamWatchValuePipe<P, K, T>,
+) -> Vec<T> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<T> = []
+    for batch in move incoming {
+        if op_tx_last_value_for_key(batch.changes.view_of(), s.watch_key) is .Some(val) {
+            out.push(move val)
+        }
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Eq,
+    T: std.Clone,
+> ValuePipe<T> for CacheStreamWatchValuePipe<P, K, T> {
+    fn has_pending(s: CacheStreamWatchValuePipe<P, K, T>) -> bool {
+        CacheStreamWatchValuePipe.has_pending(s)
+    }
+    fn poll_values(mut s: CacheStreamWatchValuePipe<P, K, T>) -> Vec<T> fails { ReactiveError } {
+        CacheStreamWatchValuePipe.poll(mut s) catch { err => fail reactive_error_from_collection(err) }
+    }
+}
+
+/// Downstream watch_optional / watch_optional_with_initial ValuePipe with deduplication.
+pub linear struct CacheStreamWatchOptionalPipe<P, K, T> {
+    priv upstream: P
+    priv watch_key: K
+    priv last_value: Option<Option<T>>
+    priv initial_none_pending: bool
+}
+
+pub fn stream_watch_optional<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+    move watch_key: K,
+) -> CacheStreamWatchOptionalPipe<P, K, T> {
+    CacheStreamWatchOptionalPipe {
+        upstream,
+        watch_key,
+        last_value: .None,
+        initial_none_pending: false,
+    }
+}
+
+pub fn stream_watch_optional_with_initial<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+    move watch_key: K,
+    initial_none_when_missing: bool,
+) -> CacheStreamWatchOptionalPipe<P, K, T> {
+    CacheStreamWatchOptionalPipe {
+        upstream,
+        watch_key,
+        last_value: .None,
+        initial_none_pending: initial_none_when_missing,
+    }
+}
+
+pub fn CacheStreamWatchOptionalPipe.into_upstream<P: ?Discard, K, T>(
+    move s: CacheStreamWatchOptionalPipe<P, K, T>,
+) -> P {
+    let CacheStreamWatchOptionalPipe { upstream, watch_key: _k, last_value: _lv, initial_none_pending: _i } = s
+    move upstream
+}
+
+pub fn CacheStreamWatchOptionalPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheStreamWatchOptionalPipe<P, K, T>,
+) -> bool {
+    s.initial_none_pending || ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheStreamWatchOptionalPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Eq,
+    T: std.Clone + std.Eq,
+>(
+    mut s: CacheStreamWatchOptionalPipe<P, K, T>,
+) -> Vec<Option<T>> fails { CollectionError } {
+    let out: Vec<Option<T>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        for batch in move incoming {
+            if op_tx_last_optional_for_key(batch.changes.view_of(), s.watch_key) is .Some(next) {
+                s.initial_none_pending = false
+                let same: bool = match s.last_value {
+                    .Some(prev) => prev == next
+                    .None => false
+                }
+                if !same {
+                    s.last_value = .Some(next.clone())
+                    out.push(move next)
+                }
+            }
+        }
+    }
+    if s.initial_none_pending && s.last_value is .None {
+        s.initial_none_pending = false
+        s.last_value = .Some(.None)
+        out.push(.None)
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Eq,
+    T: std.Clone + std.Eq,
+> ValuePipe<Option<T>> for CacheStreamWatchOptionalPipe<P, K, T> {
+    fn has_pending(s: CacheStreamWatchOptionalPipe<P, K, T>) -> bool {
+        CacheStreamWatchOptionalPipe.has_pending(s)
+    }
+    fn poll_values(mut s: CacheStreamWatchOptionalPipe<P, K, T>) -> Vec<Option<T>> fails { ReactiveError } {
+        CacheStreamWatchOptionalPipe.poll(mut s) catch { err => fail reactive_error_from_collection(err) }
+    }
+}
+
+// ============================================================================
+// IndexAware & CacheUpdateIndexState / CacheUpdateIndexPipe (update_index)
+// ============================================================================
+
+/// Trait for items that store their current zero-based index in an ordered cache.
+pub trait IndexAware {
+    fn set_index(mut s: Self, index: u64)
+}
+
+/// Layer A state machine maintaining ordered cache items and updating each item's index via IndexAware.
+pub struct CacheUpdateIndexState<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+}
+
+pub fn CacheUpdateIndexState.new<K, T>() -> CacheUpdateIndexState<K, T> {
+    CacheUpdateIndexState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+    }
+}
+
+pub fn CacheUpdateIndexState.items_in_order<K: std.Eq + std.Hash, T: std.Clone>(
+    st: CacheUpdateIndexState<K, T>,
+) -> Vec<T> {
+    let n: u64 = st.order.len()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    for i in 0..n {
+        if st.order.get_view(i) is .Some(kv) {
+            if st.items.get_cloned(kv) is .Some(val) {
+                out.push(move val)
+            }
+        }
+    }
+    out
+}
+
+pub fn CacheUpdateIndexState.apply<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable + IndexAware,
+>(
+    mut st: CacheUpdateIndexState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> ChangeSet<CacheChange<K, T>> from {} {
+    apply_cache_changes(mut st.items, mut st.order, batch.changes.view_of())
+    let n: u64 = st.order.len()
+    for i in 0..n {
+        if st.order.get_view(i) is .Some(kv) {
+            let kc: K = clone_detached(kv)
+            if st.items.remove(kc) is .Some(val) {
+                let owned: T = clone_detached(val)
+                IndexAware.set_index(mut owned, i)
+                st.items.insert(move kc, move owned)
+            }
+        }
+    }
+    let out: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len())
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                let updated: T = st.items.get_cloned(key) ?? current.clone()
+                out.push(.Add { key: key.clone(), current: move updated, current_index })
+            }
+            .Update { key, current, previous, current_index, previous_index } => {
+                let updated: T = st.items.get_cloned(key) ?? current.clone()
+                out.push(.Update {
+                    key: key.clone(),
+                    current: move updated,
+                    previous: previous.clone(),
+                    current_index,
+                    previous_index,
+                })
+            }
+            .Refresh { key, current, current_index } => {
+                let updated: T = st.items.get_cloned(key) ?? current.clone()
+                out.push(.Refresh { key: key.clone(), current: move updated, current_index })
+            }
+            .Move { key, current, current_index, previous_index } => {
+                let updated: T = st.items.get_cloned(key) ?? current.clone()
+                out.push(.Move { key: key.clone(), current: move updated, current_index, previous_index })
+            }
+            .Remove { key, previous, previous_index } => {
+                out.push(.Remove { key: key.clone(), previous: previous.clone(), previous_index })
+            }
+            .Clear { previous } => {
+                out.push(.Clear { previous: previous.clone() })
+            }
+        }
+    }
+    ChangeSet.new(clone_detached(out), batch.version)
+}
+
+/// Layer B ChangePipe updating IndexAware items with their current ordered position.
+pub linear struct CacheUpdateIndexPipe<P, K, T> {
+    priv upstream: P
+    priv state: CacheUpdateIndexState<K, T>
+}
+
+pub fn update_index<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheUpdateIndexPipe<P, K, T> {
+    CacheUpdateIndexPipe { upstream, state: CacheUpdateIndexState.new<K, T>() }
+}
+
+pub fn CacheUpdateIndexPipe.into_upstream<P: ?Discard, K, T>(move s: CacheUpdateIndexPipe<P, K, T>) -> P {
+    let CacheUpdateIndexPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn CacheUpdateIndexPipe.items_in_order<P: ?Discard, K: std.Eq + std.Hash, T: std.Clone>(
+    s: CacheUpdateIndexPipe<P, K, T>,
+) -> Vec<T> {
+    s.state.items_in_order()
+}
+
+pub fn CacheUpdateIndexPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheUpdateIndexPipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheUpdateIndexPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable + IndexAware,
+>(
+    mut s: CacheUpdateIndexPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(incoming.len())
+    for batch in move incoming {
+        out.push(s.state.apply(batch))
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable + IndexAware,
+> ChangePipe<CacheChange<K, T>> for CacheUpdateIndexPipe<P, K, T> {
+    fn has_pending(s: CacheUpdateIndexPipe<P, K, T>) -> bool {
+        CacheUpdateIndexPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheUpdateIndexPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheUpdateIndexPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// treat_moves_as_remove_add (List & Cache)
+// ============================================================================
+
+/// Rewrites each ListChange.Move into Remove(from) + Add(to).
+pub fn treat_list_moves_as_remove_add_batch<T: std.Clone>(
+    batch: ChangeSet<ListChange<T>>,
+) -> ChangeSet<ListChange<T>> {
+    let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(batch.changes.len())
+    for ch in batch.changes {
+        match ch {
+            .Move { from, to, item } => {
+                out.push(.Remove { index: from, old: item.clone() })
+                out.push(.Add { index: to, item: item.clone() })
+            }
+            _ => out.push(ch.clone())
+        }
+    }
+    ChangeSet.new(move out, batch.version)
+}
+
+/// Rewrites each CacheChange.Move into Remove(previous_index) + Add(current_index).
+pub fn treat_cache_moves_as_remove_add_batch<K: std.Clone, T: std.Clone>(
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> ChangeSet<CacheChange<K, T>> {
+    let out: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len())
+    for ch in batch.changes {
+        match ch {
+            .Move { key, current, current_index, previous_index } => {
+                out.push(.Remove { key: key.clone(), previous: current.clone(), previous_index: .Some(previous_index) })
+                out.push(.Add { key: key.clone(), current: current.clone(), current_index: .Some(current_index) })
+            }
+            _ => out.push(ch.clone())
+        }
+    }
+    ChangeSet.new(move out, batch.version)
+}
+
+/// Layer B ChangePipe rewriting list Move changes into Remove + Add.
+pub linear struct ListTreatMovesAsRemoveAddPipe<P, T> {
+    priv upstream: P
+    priv _t: Option<T>
+}
+
+pub fn treat_list_moves_as_remove_add<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    move upstream: P,
+) -> ListTreatMovesAsRemoveAddPipe<P, T> {
+    ListTreatMovesAsRemoveAddPipe { upstream, _t: .None }
+}
+
+pub fn ListTreatMovesAsRemoveAddPipe.into_upstream<P: ?Discard, T>(
+    move s: ListTreatMovesAsRemoveAddPipe<P, T>,
+) -> P {
+    let ListTreatMovesAsRemoveAddPipe { upstream, _t: _t } = s
+    move upstream
+}
+
+pub fn ListTreatMovesAsRemoveAddPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    s: ListTreatMovesAsRemoveAddPipe<P, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListTreatMovesAsRemoveAddPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone>(
+    mut s: ListTreatMovesAsRemoveAddPipe<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<ListChange<T>>> = Vec.with_capacity<ChangeSet<ListChange<T>>>(incoming.len())
+    for batch in move incoming {
+        out.push(treat_list_moves_as_remove_add_batch(batch))
+    }
+    out
+}
+
+impl<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone> ChangePipe<ListChange<T>>
+    for ListTreatMovesAsRemoveAddPipe<P, T>
+{
+    fn has_pending(s: ListTreatMovesAsRemoveAddPipe<P, T>) -> bool {
+        ListTreatMovesAsRemoveAddPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListTreatMovesAsRemoveAddPipe<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListTreatMovesAsRemoveAddPipe.poll(mut s)?
+    }
+}
+
+/// Layer B ChangePipe rewriting cache Move changes into Remove + Add.
+pub linear struct CacheTreatMovesAsRemoveAddPipe<P, K, T> {
+    priv upstream: P
+    priv _k: Option<K>
+    priv _t: Option<T>
+}
+
+pub fn treat_cache_moves_as_remove_add<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheTreatMovesAsRemoveAddPipe<P, K, T> {
+    CacheTreatMovesAsRemoveAddPipe { upstream, _k: .None, _t: .None }
+}
+
+pub fn CacheTreatMovesAsRemoveAddPipe.into_upstream<P: ?Discard, K, T>(
+    move s: CacheTreatMovesAsRemoveAddPipe<P, K, T>,
+) -> P {
+    let CacheTreatMovesAsRemoveAddPipe { upstream, _k: _k, _t: _t } = s
+    move upstream
+}
+
+pub fn CacheTreatMovesAsRemoveAddPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheTreatMovesAsRemoveAddPipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheTreatMovesAsRemoveAddPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone,
+    T: std.Clone,
+>(
+    mut s: CacheTreatMovesAsRemoveAddPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(incoming.len())
+    for batch in move incoming {
+        out.push(treat_cache_moves_as_remove_add_batch(batch))
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone,
+    T: std.Clone,
+> ChangePipe<CacheChange<K, T>> for CacheTreatMovesAsRemoveAddPipe<P, K, T> {
+    fn has_pending(s: CacheTreatMovesAsRemoveAddPipe<P, K, T>) -> bool {
+        CacheTreatMovesAsRemoveAddPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTreatMovesAsRemoveAddPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheTreatMovesAsRemoveAddPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// CacheEnsureUniqueKeysState & CacheEnsureUniqueKeysPipe (ensure_unique_keys)
+// ============================================================================
+
+/// Layer A state machine collapsing multiple changes per key in a batch into one net change per key.
+pub struct CacheEnsureUniqueKeysState<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv move_ws: CacheDiffWorkspace<K>
+}
+
+pub fn CacheEnsureUniqueKeysState.new<K, T>() -> CacheEnsureUniqueKeysState<K, T> {
+    CacheEnsureUniqueKeysState {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        move_ws: CacheDiffWorkspace.new<K>(),
+    }
+}
+
+priv fn op_tx_euk_find_pos<K: std.Eq>(keys: [K], target: K) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn CacheEnsureUniqueKeysState.apply<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+>(
+    mut st: CacheEnsureUniqueKeysState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> ChangeSet<CacheChange<K, T>> {
+    // Fast path: batch of unique new keys appended at end.
+    let fast_ok: bool = true
+    let seen_fast: Set<K> = Set.new<K>()
+    let base_len: u64 = st.order.len()
+    let ci_off: u64 = 0
+    for ch in batch.changes {
+        match ch {
+            .Add { key, current_index, .. } => {
+                let too_early: bool = match current_index {
+                    .Some(idx) => idx < base_len + ci_off
+                    .None => false
+                }
+                if st.items.contains(key) || !seen_fast.insert(key.clone()) || too_early {
+                    fast_ok = false
+                    break
+                }
+            }
+            _ => {
+                fast_ok = false
+                break
+            }
+        }
+        ci_off += 1
+    }
+    if fast_ok {
+        let added: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len())
+        for ch in batch.changes {
+            if ch is .Add { key, current, .. } {
+                st.items.insert(key.clone(), current.clone())
+                let idx: u64 = st.order.push(key.clone())
+                added.push(.Add { key: key.clone(), current: current.clone(), current_index: .Some(idx) })
+            }
+        }
+        return ChangeSet.new(move added, batch.version)
+    }
+
+    let touched: Vec<K> = []
+    let previous: Map<K, Option<T>> = Map.new<K, Option<T>>()
+    let refreshed: Set<K> = Set.new<K>()
+    let prev_order: Vec<K> = st.order.to_vec()
+    for ch in batch.changes {
+        match ch {
+            .Add { key, .. } | .Update { key, .. } | .Remove { key, .. } | .Move { key, .. } => {
+                if !previous.contains(key) {
+                    previous.insert(key.clone(), st.items.get_cloned(key))
+                    touched.push(key.clone())
+                }
+            }
+            .Refresh { key, .. } => {
+                if !previous.contains(key) {
+                    previous.insert(key.clone(), st.items.get_cloned(key))
+                    touched.push(key.clone())
+                }
+                let _ins: bool = refreshed.insert(key.clone())
+            }
+            .Clear { previous: cleared } => {
+                if cleared.is_empty() {
+                    let n: u64 = st.order.len()
+                    for i in 0..n {
+                        if st.order.get_view(i) is .Some(kv) {
+                            let kc: K = clone_detached(kv)
+                            if !previous.contains(kc) {
+                                previous.insert(kc.clone(), st.items.get_cloned(kc))
+                                touched.push(move kc)
+                            }
+                        }
+                    }
+                } else {
+                    for e in cleared {
+                        if !previous.contains(e.key) {
+                            previous.insert(e.key.clone(), st.items.get_cloned(e.key))
+                            touched.push(e.key.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let single: Vec<CacheChange<K, T>> = [ch.clone()]
+        apply_cache_changes(mut st.items, mut st.order, single.view_of())
+    }
+
+    let working: Vec<K> = move prev_order
+    let emitted: Vec<CacheChange<K, T>> = []
+    for k in touched {
+        if previous.get_cloned(k) is .Some(.Some(old)) {
+            if !st.items.contains(k) {
+                if op_tx_euk_find_pos(working.view_of(), k) is .Some(idx) {
+                    let _rm: Option<K> = working.try_remove(idx)
+                    emitted.push(.Remove { key: k.clone(), previous: move old, previous_index: .Some(idx) })
+                }
+            }
+        }
+    }
+    let repositioned: Set<K> = Set.new<K>()
+    let existing: Vec<K> = []
+    let ord_len: u64 = st.order.len()
+    for i in 0..ord_len {
+        if st.order.get_view(i) is .Some(kv) {
+            let is_new: bool = match previous.get_view(kv) {
+                .Some(.None) => true
+                _ => false
+            }
+            if !is_new {
+                existing.push(clone_detached(kv))
+            }
+        }
+    }
+    if minimal_moves_within(mut working, existing.view_of(), std.u64.MAX, mut st.move_ws) is .Some(moves) {
+        for mv in move moves {
+            if st.items.get_cloned(mv.key) is .Some(cur) {
+                match previous.get_cloned(mv.key) {
+                    .Some(.Some(old)) => {
+                        if old != cur {
+                            let _ins: bool = repositioned.insert(mv.key.clone())
+                            emitted.push(.Update {
+                                key: move mv.key,
+                                current: move cur,
+                                previous: move old,
+                                current_index: .Some(mv.to),
+                                previous_index: .Some(mv.from),
+                            })
+                        } else {
+                            emitted.push(.Move {
+                                key: move mv.key,
+                                current: move cur,
+                                current_index: mv.to,
+                                previous_index: mv.from,
+                            })
+                        }
+                    }
+                    _ => {
+                        emitted.push(.Move {
+                            key: move mv.key,
+                            current: move cur,
+                            current_index: mv.to,
+                            previous_index: mv.from,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..ord_len {
+        if st.order.get_view(i) is .Some(kv) {
+            let kc: K = clone_detached(kv)
+            let was_none: bool = match previous.get_view(kc) {
+                .Some(.None) => true
+                _ => false
+            }
+            if was_none {
+                if st.items.get_cloned(kc) is .Some(cur) {
+                    let ins_at: u64 = if i < working.len() { i } else { working.len() }
+                    let _ok: bool = try { working.insert(ins_at, kc.clone())?; true } catch { NotFound { .. } => false }
+                    emitted.push(.Add { key: move kc, current: move cur, current_index: .Some(i) })
+                }
+            }
+        }
+    }
+    for k in touched {
+        if repositioned.contains(k) {
+            continue
+        }
+        if previous.get_cloned(k) is .Some(.Some(old)) {
+            if st.items.get_cloned(k) is .Some(cur) {
+                let pos: Option<u64> = op_tx_euk_find_pos(working.view_of(), k)
+                if old != cur {
+                    emitted.push(.Update {
+                        key: k.clone(),
+                        current: move cur,
+                        previous: move old,
+                        current_index: pos,
+                        previous_index: pos,
+                    })
+                } else if refreshed.contains(k) {
+                    emitted.push(.Refresh {
+                        key: k.clone(),
+                        current: move cur,
+                        current_index: pos,
+                    })
+                }
+            }
+        }
+    }
+    ChangeSet.new(clone_detached(emitted), batch.version)
+}
+
+/// Layer B ChangePipe collapsing duplicate key changes per batch into one net change per key.
+pub linear struct CacheEnsureUniqueKeysPipe<P, K, T> {
+    priv upstream: P
+    priv state: CacheEnsureUniqueKeysState<K, T>
+}
+
+pub fn ensure_unique_keys<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheEnsureUniqueKeysPipe<P, K, T> {
+    CacheEnsureUniqueKeysPipe { upstream, state: CacheEnsureUniqueKeysState.new<K, T>() }
+}
+
+pub fn CacheEnsureUniqueKeysPipe.into_upstream<P: ?Discard, K, T>(
+    move s: CacheEnsureUniqueKeysPipe<P, K, T>,
+) -> P {
+    let CacheEnsureUniqueKeysPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn CacheEnsureUniqueKeysPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheEnsureUniqueKeysPipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheEnsureUniqueKeysPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+>(
+    mut s: CacheEnsureUniqueKeysPipe<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(incoming.len())
+    for batch in move incoming {
+        out.push(s.state.apply(batch))
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheEnsureUniqueKeysPipe<P, K, T> {
+    fn has_pending(s: CacheEnsureUniqueKeysPipe<P, K, T>) -> bool {
+        CacheEnsureUniqueKeysPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheEnsureUniqueKeysPipe<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheEnsureUniqueKeysPipe.poll(mut s)?
+    }
+}
+
+// ============================================================================
+// Additional Layer B Transform ChangePipes
+// ============================================================================
+
+/// Functor trait computing an updated projection U from existing projection U and new source item T (for CacheTransformInlinePipe).
+pub trait InlineUpdater<U, T> {
+    fn update_inline(s: Self, target: U, item: T) -> U from {}
+}
+
+@derive(Copy)
+pub struct FnInlineUpdater<U, T> {
+    pub func: fn(U, T) -> U
+}
+
+pub fn FnInlineUpdater.new<U, T>(func: fn(U, T) -> U) -> FnInlineUpdater<U, T> {
+    FnInlineUpdater { func }
+}
+
+impl<U: std.Clone + std.Storable, T> InlineUpdater<U, T> for FnInlineUpdater<U, T> {
+    fn update_inline(s: FnInlineUpdater<U, T>, target: U, item: T) -> U {
+        let f: fn(U, T) -> U = s.func
+        clone_detached(f(target, item))
+    }
+}
+
+/// Functor trait mapping (item, key) -> U (for CacheTransformWithKeyPipe).
+pub trait KeyedMapper<T, K, U> {
+    fn map_with_key(s: Self, item: T, key: K) -> U from {}
+}
+
+@derive(Copy)
+pub struct FnKeyedMapper<T, K, U> {
+    pub func: fn(T, K) -> U
+}
+
+pub fn FnKeyedMapper.new<T, K, U>(func: fn(T, K) -> U) -> FnKeyedMapper<T, K, U> {
+    FnKeyedMapper { func }
+}
+
+impl<T, K, U: std.Clone + std.Storable> KeyedMapper<T, K, U> for FnKeyedMapper<T, K, U> {
+    fn map_with_key(s: FnKeyedMapper<T, K, U>, item: T, key: K) -> U {
+        let f: fn(T, K) -> U = s.func
+        clone_detached(f(item, key))
+    }
+}
+
+/// Functor trait mapping (item, previous, key) -> U (for CacheTransformWithPreviousPipe / ForcePipe).
+pub trait PreviousMapper<T, K, U> {
+    fn map_with_previous(s: Self, item: T, previous: Option<T>, key: K) -> U from {}
+}
+
+@derive(Copy)
+pub struct FnPreviousMapper<T, K, U> {
+    pub func: fn(T, Option<T>, K) -> U
+}
+
+pub fn FnPreviousMapper.new<T, K, U>(func: fn(T, Option<T>, K) -> U) -> FnPreviousMapper<T, K, U> {
+    FnPreviousMapper { func }
+}
+
+impl<T, K, U: std.Clone + std.Storable> PreviousMapper<T, K, U> for FnPreviousMapper<T, K, U> {
+    fn map_with_previous(s: FnPreviousMapper<T, K, U>, item: T, previous: Option<T>, key: K) -> U {
+        let f: fn(T, Option<T>, K) -> U = s.func
+        clone_detached(f(item, previous, key))
+    }
+}
+
+/// Functor trait testing (item, key) -> bool (for CacheTransformForcePipe).
+pub trait KeyedPredicate<T, K> {
+    fn matches_keyed(s: Self, item: T, key: K) -> bool
+}
+
+@derive(Copy)
+pub struct FnKeyedPredicate<T, K> {
+    pub func: fn(T, K) -> bool
+}
+
+pub fn FnKeyedPredicate.new<T, K>(func: fn(T, K) -> bool) -> FnKeyedPredicate<T, K> {
+    FnKeyedPredicate { func }
+}
+
+impl<T, K> KeyedPredicate<T, K> for FnKeyedPredicate<T, K> {
+    fn matches_keyed(s: FnKeyedPredicate<T, K>, item: T, key: K) -> bool {
+        let f: fn(T, K) -> bool = s.func
+        f(item, key)
+    }
+}
+
+/// Layer B ChangePipe wrapping CacheTransformMany.
+pub linear struct CacheTransformManyPipe<P, K, T, CK, C, M, KS> {
+    priv upstream: P
+    priv state: CacheTransformMany<K, CK, C>
+    priv mapper: M
+    priv child_key: KS
+    priv _t: Option<T>
+}
+
+pub fn CacheTransformManyPipe.new<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    T,
+    CK,
+    C,
+    M: OwnedMapper<T, Vec<C>>,
+    KS: KeySelector<C, CK>,
+>(
+    move upstream: P,
+    move mapper: M,
+    move child_key: KS,
+) -> CacheTransformManyPipe<P, K, T, CK, C, M, KS> {
+    CacheTransformManyPipe {
+        upstream,
+        state: CacheTransformMany.new<K, CK, C>(),
+        mapper,
+        child_key,
+        _t: .None,
+    }
+}
+
+pub fn CacheTransformManyPipe.into_upstream<P: ?Discard, K, T, CK, C, M, KS>(
+    move s: CacheTransformManyPipe<P, K, T, CK, C, M, KS>,
+) -> P {
+    let CacheTransformManyPipe { upstream, state: _st, mapper: _m, child_key: _ck, _t: _t } = s
+    move upstream
+}
+
+pub fn CacheTransformManyPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, CK, C, M, KS>(
+    s: CacheTransformManyPipe<P, K, T, CK, C, M, KS>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheTransformManyPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T,
+    CK: std.Clone + std.Eq + std.Hash + std.Storable,
+    C: std.Clone + std.Eq + std.Storable,
+    M: OwnedMapper<T, Vec<C>>,
+    KS: KeySelector<C, CK>,
+>(
+    mut s: CacheTransformManyPipe<P, K, T, CK, C, M, KS>,
+) -> Vec<ChangeSet<CacheChange<CK, C>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<CK, C>>> = []
+    let st: CacheTransformMany<K, CK, C> = std.mem.replace(mut s.state, CacheTransformMany.new<K, CK, C>())
+    for batch in move incoming {
+        if st.apply(
+            move batch,
+            { item => clone_detached(s.mapper.map_owned(item)) },
+            { c => clone_detached(KeySelector.key(s.child_key, c)) },
+        ) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    s.state = move st
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T,
+    CK: std.Clone + std.Eq + std.Hash + std.Storable,
+    C: std.Clone + std.Eq + std.Storable,
+    M: OwnedMapper<T, Vec<C>>,
+    KS: KeySelector<C, CK>,
+> ChangePipe<CacheChange<CK, C>> for CacheTransformManyPipe<P, K, T, CK, C, M, KS> {
+    fn has_pending(s: CacheTransformManyPipe<P, K, T, CK, C, M, KS>) -> bool {
+        CacheTransformManyPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformManyPipe<P, K, T, CK, C, M, KS>) -> Vec<ChangeSet<CacheChange<CK, C>>> fails { CollectionError } {
+        CacheTransformManyPipe.poll(mut s)?
+    }
+}
+
+/// Layer B ChangePipe wrapping CacheTransformInline.
+pub linear struct CacheTransformInlinePipe<P, K, T, U, M, Upd> {
+    priv upstream: P
+    priv state: CacheTransformInline<K, T, U>
+    priv creator: M
+    priv updater: Upd
+}
+
+pub fn CacheTransformInlinePipe.new<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+    Upd: InlineUpdater<U, T>,
+>(
+    move upstream: P,
+    move creator: M,
+    move updater: Upd,
+    transform_on_refresh: bool,
+) -> CacheTransformInlinePipe<P, K, T, U, M, Upd> {
+    CacheTransformInlinePipe {
+        upstream,
+        state: CacheTransformInline.new<K, T, U>(transform_on_refresh),
+        creator,
+        updater,
+    }
+}
+
+pub fn CacheTransformInlinePipe.into_upstream<P: ?Discard, K, T, U, M, Upd>(
+    move s: CacheTransformInlinePipe<P, K, T, U, M, Upd>,
+) -> P {
+    let CacheTransformInlinePipe { upstream, state: _st, creator: _c, updater: _u } = s
+    move upstream
+}
+
+pub fn CacheTransformInlinePipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M, Upd>(
+    s: CacheTransformInlinePipe<P, K, T, U, M, Upd>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+priv fn op_tx_inline_poll_batches<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: OwnedMapper<T, U>,
+    Upd: InlineUpdater<U, T>,
+>(
+    mut st: CacheTransformInline<K, T, U>,
+    creator: M,
+    updater: Upd,
+    move incoming: Vec<ChangeSet<CacheChange<K, T>>>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} {
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    for batch in move incoming {
+        if st.apply(
+            batch,
+            { item => clone_detached(creator.map_owned(item)) },
+            { mut target, item => target = InlineUpdater.update_inline(updater, target, item) },
+        ) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+pub fn CacheTransformInlinePipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: OwnedMapper<T, U>,
+    Upd: InlineUpdater<U, T>,
+>(
+    mut s: CacheTransformInlinePipe<P, K, T, U, M, Upd>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    op_tx_inline_poll_batches(mut s.state, s.creator, s.updater, move incoming)
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: OwnedMapper<T, U>,
+    Upd: InlineUpdater<U, T>,
+> ChangePipe<CacheChange<K, U>> for CacheTransformInlinePipe<P, K, T, U, M, Upd> {
+    fn has_pending(s: CacheTransformInlinePipe<P, K, T, U, M, Upd>) -> bool {
+        CacheTransformInlinePipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformInlinePipe<P, K, T, U, M, Upd>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        CacheTransformInlinePipe.poll(mut s)?
+    }
+}
+
+/// Layer B ChangePipe wrapping ListTransformSafe with a FallibleMapper.
+pub linear struct ListTransformSafePipe<P, T, U, E, M> {
+    priv upstream: P
+    priv state: ListTransformSafe<U>
+    priv mapper: M
+    priv errors: Vec<ListTransformError<T, E>>
+}
+
+pub fn ListTransformSafePipe.new<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    T,
+    U,
+    E,
+    M: FallibleMapper<T, U, E>,
+>(
+    move upstream: P,
+    move mapper: M,
+    transform_on_refresh: bool,
+) -> ListTransformSafePipe<P, T, U, E, M> {
+    ListTransformSafePipe {
+        upstream,
+        state: ListTransformSafe.new<U>(transform_on_refresh),
+        mapper,
+        errors: [],
+    }
+}
+
+pub fn ListTransformSafePipe.take_errors<P: ?Discard, T: std.Storable, U, E: std.Storable, M>(
+    mut s: ListTransformSafePipe<P, T, U, E, M>,
+) -> Vec<ListTransformError<T, E>> {
+    std.mem.take(mut s.errors)
+}
+
+pub fn ListTransformSafePipe.into_upstream<P: ?Discard, T, U, E, M>(
+    move s: ListTransformSafePipe<P, T, U, E, M>,
+) -> P {
+    let ListTransformSafePipe { upstream, state: _st, mapper: _m, errors: _e } = s
+    move upstream
+}
+
+pub fn ListTransformSafePipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T, U, E, M>(
+    s: ListTransformSafePipe<P, T, U, E, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+priv fn op_tx_list_safe_poll_batches<
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    E: std.Clone + std.Storable,
+    M: FallibleMapper<T, U, E>,
+>(
+    mut st: ListTransformSafe<U>,
+    mapper: M,
+    mut errors: Vec<ListTransformError<T, E>>,
+    move incoming: Vec<ChangeSet<ListChange<T>>>,
+) -> Vec<ChangeSet<ListChange<U>>> from {} {
+    let out: Vec<ChangeSet<ListChange<U>>> = []
+    for batch in move incoming {
+        if st.apply(
+            batch,
+            { item => match mapper.try_map(item) {
+                .Ok(u) => .Ok(clone_detached(u))
+                .Err(e) => .Err(clone_detached(e))
+            } },
+            { move err => errors.push(ListTransformError.new(clone_detached(err.error), err.index, clone_detached(err.value))) },
+        ) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+pub fn ListTransformSafePipe.poll<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    E: std.Clone + std.Storable,
+    M: FallibleMapper<T, U, E>,
+>(
+    mut s: ListTransformSafePipe<P, T, U, E, M>,
+) -> Vec<ChangeSet<ListChange<U>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    op_tx_list_safe_poll_batches(mut s.state, s.mapper, mut s.errors, move incoming)
+}
+
+impl<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    E: std.Clone + std.Storable,
+    M: FallibleMapper<T, U, E>,
+> ChangePipe<ListChange<U>> for ListTransformSafePipe<P, T, U, E, M> {
+    fn has_pending(s: ListTransformSafePipe<P, T, U, E, M>) -> bool {
+        ListTransformSafePipe.has_pending(s)
+    }
+    fn poll_changes(mut s: ListTransformSafePipe<P, T, U, E, M>) -> Vec<ChangeSet<ListChange<U>>> fails { CollectionError } {
+        ListTransformSafePipe.poll(mut s)?
+    }
+}
+
+/// Layer B ChangePipe wrapping CacheTransform with force_transform triggers from a ValuePipe<FP>.
+pub linear struct CacheTransformForcePipe<P, TP, K, T, U, M, FP> {
+    priv upstream: P
+    priv force_triggers: TP
+    priv state: CacheTransform<K, T, U>
+    priv mapper: M
+    priv _fp: Option<FP>
+}
+
+pub fn CacheTransformForcePipe.new<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    TP: ?Discard + ValuePipe<FP>,
+    K,
+    T,
+    U,
+    M: PreviousMapper<T, K, U>,
+    FP: KeyedPredicate<T, K>,
+>(
+    move upstream: P,
+    move force_triggers: TP,
+    move mapper: M,
+    transform_on_refresh: bool,
+) -> CacheTransformForcePipe<P, TP, K, T, U, M, FP> {
+    CacheTransformForcePipe {
+        upstream,
+        force_triggers,
+        state: CacheTransform.with_refresh<K, T, U>(transform_on_refresh),
+        mapper,
+        _fp: .None,
+    }
+}
+
+pub fn CacheTransformForcePipe.into_parts<P: ?Discard, TP: ?Discard, K, T, U, M, FP>(
+    move s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>,
+) -> (P, TP) {
+    let CacheTransformForcePipe { upstream, force_triggers, state: _st, mapper: _m, _fp: _f } = s
+    (move upstream, move force_triggers)
+}
+
+pub fn CacheTransformForcePipe.into_upstream<P: ?Discard, TP, K, T, U, M, FP>(
+    move s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>,
+) -> P {
+    let CacheTransformForcePipe { upstream, force_triggers: _ft, state: _st, mapper: _m, _fp: _f } = s
+    move upstream
+}
+
+pub fn CacheTransformForcePipe.has_pending<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    TP: ?Discard + ValuePipe<FP>,
+    K,
+    T,
+    U,
+    M,
+    FP,
+>(
+    s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.force_triggers)
+}
+
+priv fn op_tx_force_apply_batches<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: PreviousMapper<T, K, U>,
+>(
+    mut st: CacheTransform<K, T, U>,
+    mapper: M,
+    move incoming: Vec<ChangeSet<CacheChange<K, T>>>,
+    mut out: Vec<ChangeSet<CacheChange<K, U>>>,
+) {
+    for batch in move incoming {
+        if st.apply_with_previous(
+            batch,
+            { cur, prev, k => clone_detached(PreviousMapper.map_with_previous(mapper, cur, prev, k)) },
+        ) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+}
+
+priv fn op_tx_force_apply_triggers<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: PreviousMapper<T, K, U>,
+    FP: KeyedPredicate<T, K>,
+>(
+    mut st: CacheTransform<K, T, U>,
+    mapper: M,
+    move preds: Vec<FP>,
+    mut out: Vec<ChangeSet<CacheChange<K, U>>>,
+) {
+    for pred in move preds {
+        if st.force_transform(
+            { item, k => KeyedPredicate.matches_keyed(pred, item, k) },
+            { cur, prev, k => clone_detached(PreviousMapper.map_with_previous(mapper, cur, prev, k)) },
+        ) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+}
+
+pub fn CacheTransformForcePipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    TP: ?Discard + ValuePipe<FP>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: PreviousMapper<T, K, U>,
+    FP: KeyedPredicate<T, K>,
+>(
+    mut s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    if ChangePipe.has_pending(s.upstream) {
+        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+        op_tx_force_apply_batches(mut s.state, s.mapper, move incoming, mut out)
+    }
+    if ValuePipe.has_pending(s.force_triggers) {
+        let preds: Vec<FP> = ValuePipe.poll_values(mut s.force_triggers) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        op_tx_force_apply_triggers(mut s.state, s.mapper, move preds, mut out)
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    TP: ?Discard + ValuePipe<FP>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: PreviousMapper<T, K, U>,
+    FP: KeyedPredicate<T, K>,
+> ChangePipe<CacheChange<K, U>> for CacheTransformForcePipe<P, TP, K, T, U, M, FP> {
+    fn has_pending(s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>) -> bool {
+        CacheTransformForcePipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformForcePipe<P, TP, K, T, U, M, FP>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        CacheTransformForcePipe.poll(mut s)?
+    }
+}
+
+/// Layer B ChangePipe applying CacheTransform with a KeyedMapper<T, K, U>.
+pub linear struct CacheTransformWithKeyPipe<P, K, T, U, M> {
+    priv upstream: P
+    priv state: CacheTransform<K, T, U>
+    priv mapper: M
+}
+
+pub fn CacheTransformWithKeyPipe.new<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    T,
+    U,
+    M: KeyedMapper<T, K, U>,
+>(
+    move upstream: P,
+    move mapper: M,
+    transform_on_refresh: bool,
+) -> CacheTransformWithKeyPipe<P, K, T, U, M> {
+    CacheTransformWithKeyPipe {
+        upstream,
+        state: CacheTransform.with_refresh<K, T, U>(transform_on_refresh),
+        mapper,
+    }
+}
+
+pub fn CacheTransformWithKeyPipe.into_upstream<P: ?Discard, K, T, U, M>(
+    move s: CacheTransformWithKeyPipe<P, K, T, U, M>,
+) -> P {
+    let CacheTransformWithKeyPipe { upstream, state: _st, mapper: _m } = s
+    move upstream
+}
+
+pub fn CacheTransformWithKeyPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M>(
+    s: CacheTransformWithKeyPipe<P, K, T, U, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+priv fn op_tx_with_key_poll_batches<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: KeyedMapper<T, K, U>,
+>(
+    mut st: CacheTransform<K, T, U>,
+    mapper: M,
+    move incoming: Vec<ChangeSet<CacheChange<K, T>>>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} {
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    for batch in move incoming {
+        if st.apply_with_key(batch, { item, k => clone_detached(KeyedMapper.map_with_key(mapper, item, k)) }) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+pub fn CacheTransformWithKeyPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: KeyedMapper<T, K, U>,
+>(
+    mut s: CacheTransformWithKeyPipe<P, K, T, U, M>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    op_tx_with_key_poll_batches(mut s.state, s.mapper, move incoming)
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: KeyedMapper<T, K, U>,
+> ChangePipe<CacheChange<K, U>> for CacheTransformWithKeyPipe<P, K, T, U, M> {
+    fn has_pending(s: CacheTransformWithKeyPipe<P, K, T, U, M>) -> bool {
+        CacheTransformWithKeyPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformWithKeyPipe<P, K, T, U, M>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        CacheTransformWithKeyPipe.poll(mut s)?
+    }
+}
+
+/// Layer B ChangePipe applying CacheTransform with a PreviousMapper<T, K, U>.
+pub linear struct CacheTransformWithPreviousPipe<P, K, T, U, M> {
+    priv upstream: P
+    priv state: CacheTransform<K, T, U>
+    priv mapper: M
+}
+
+pub fn CacheTransformWithPreviousPipe.new<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    T,
+    U,
+    M: PreviousMapper<T, K, U>,
+>(
+    move upstream: P,
+    move mapper: M,
+    transform_on_refresh: bool,
+) -> CacheTransformWithPreviousPipe<P, K, T, U, M> {
+    CacheTransformWithPreviousPipe {
+        upstream,
+        state: CacheTransform.with_refresh<K, T, U>(transform_on_refresh),
+        mapper,
+    }
+}
+
+pub fn CacheTransformWithPreviousPipe.into_upstream<P: ?Discard, K, T, U, M>(
+    move s: CacheTransformWithPreviousPipe<P, K, T, U, M>,
+) -> P {
+    let CacheTransformWithPreviousPipe { upstream, state: _st, mapper: _m } = s
+    move upstream
+}
+
+pub fn CacheTransformWithPreviousPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M>(
+    s: CacheTransformWithPreviousPipe<P, K, T, U, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheTransformWithPreviousPipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: PreviousMapper<T, K, U>,
+>(
+    mut s: CacheTransformWithPreviousPipe<P, K, T, U, M>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = []
+    op_tx_force_apply_batches(mut s.state, s.mapper, move incoming, mut out)
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U: std.Clone + std.Storable,
+    M: PreviousMapper<T, K, U>,
+> ChangePipe<CacheChange<K, U>> for CacheTransformWithPreviousPipe<P, K, T, U, M> {
+    fn has_pending(s: CacheTransformWithPreviousPipe<P, K, T, U, M>) -> bool {
+        CacheTransformWithPreviousPipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformWithPreviousPipe<P, K, T, U, M>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        CacheTransformWithPreviousPipe.poll(mut s)?
+    }
+}
+
+/// Layer B stateless ChangePipe applying transform_immutable_cache_batch directly.
+pub linear struct CacheTransformImmutablePipe<P, K, T, U, M> {
+    priv upstream: P
+    priv mapper: M
+    priv _k: Option<K>
+    priv _t: Option<T>
+    priv _u: Option<U>
+}
+
+pub fn CacheTransformImmutablePipe.new<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+>(
+    move upstream: P,
+    move mapper: M,
+) -> CacheTransformImmutablePipe<P, K, T, U, M> {
+    CacheTransformImmutablePipe { upstream, mapper, _k: .None, _t: .None, _u: .None }
+}
+
+pub fn transform_immutable_cache<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+>(
+    move upstream: P,
+    move mapper: M,
+) -> CacheTransformImmutablePipe<P, K, T, U, M> {
+    CacheTransformImmutablePipe.new(move upstream, move mapper)
+}
+
+pub fn CacheTransformImmutablePipe.into_upstream<P: ?Discard, K, T, U, M>(
+    move s: CacheTransformImmutablePipe<P, K, T, U, M>,
+) -> P {
+    let CacheTransformImmutablePipe { upstream, mapper: _m, _k: _k, _t: _t, _u: _u } = s
+    move upstream
+}
+
+pub fn CacheTransformImmutablePipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T, U, M>(
+    s: CacheTransformImmutablePipe<P, K, T, U, M>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheTransformImmutablePipe.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Storable,
+    T,
+    U: std.Clone + std.Storable,
+    M: OwnedMapper<T, U>,
+>(
+    mut s: CacheTransformImmutablePipe<P, K, T, U, M>,
+) -> Vec<ChangeSet<CacheChange<K, U>>> from {} fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, U>>> = Vec.with_capacity<ChangeSet<CacheChange<K, U>>>(incoming.len())
+    for batch in move incoming {
+        out.push(transform_immutable_cache_batch(batch, { item => clone_detached(s.mapper.map_owned(item)) }))
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Storable,
+    T,
+    U: std.Clone + std.Storable,
+    M: OwnedMapper<T, U>,
+> ChangePipe<CacheChange<K, U>> for CacheTransformImmutablePipe<P, K, T, U, M> {
+    fn has_pending(s: CacheTransformImmutablePipe<P, K, T, U, M>) -> bool {
+        CacheTransformImmutablePipe.has_pending(s)
+    }
+    fn poll_changes(mut s: CacheTransformImmutablePipe<P, K, T, U, M>) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
+        CacheTransformImmutablePipe.poll(mut s)?
+    }
 }

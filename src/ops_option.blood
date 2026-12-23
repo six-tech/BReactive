@@ -219,6 +219,157 @@ pub fn value_or_result_batch<T, E>(move batch: Vec<Option<T>>, error: () -> E) -
     out
 }
 
+pub fn convert_or_batch<T, U>(
+    move batch: Vec<Option<T>>,
+    converter: (move T) -> U,
+    fallback: () -> U,
+) -> Vec<U> {
+    let out: Vec<U> = Vec.with_capacity<U>(batch.len())
+    for opt in move batch {
+        out.push(option_convert_or(move opt, converter, fallback))
+    }
+    out
+}
+
+pub fn or_else_option_batch<T>(
+    move batch: Vec<Option<T>>,
+    fallback: () -> Option<T>,
+) -> Vec<Option<T>> {
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(batch.len())
+    for opt in move batch {
+        out.push(option_or_else(move opt, fallback))
+    }
+    out
+}
+
+pub fn on_some_batch<T>(
+    move batch: Vec<Option<T>>,
+    action: T -> (),
+    none_action: () -> (),
+) -> Vec<Option<T>> {
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(batch.len())
+    for opt in move batch {
+        match opt {
+            .Some(v) => action(v)
+            .None => none_action()
+        }
+        out.push(move opt)
+    }
+    out
+}
+
+pub fn on_none_batch<T>(
+    move batch: Vec<Option<T>>,
+    action: () -> (),
+    some_action: T -> (),
+) -> Vec<Option<T>> {
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(batch.len())
+    for opt in move batch {
+        match opt {
+            .Some(v) => some_action(v)
+            .None => action()
+        }
+        out.push(move opt)
+    }
+    out
+}
+
+// ============================================================================
+// Option stream functor traits (lazy fallbacks & side-effect callbacks)
+// ============================================================================
+
+/// Lazy value supplier functor trait for convert_or / or_else_option / unwrap_or_else / value_or_else_result.
+pub trait ValueSupplier<U> {
+    fn supply(s: Self) -> U from {}
+}
+
+/// Stateless fn-pointer wrapper implementing ValueSupplier<U>.
+@derive(Copy)
+pub struct FnSupplier<U> {
+    pub func: fn() -> U
+}
+
+pub fn FnSupplier.new<U>(func: fn() -> U) -> FnSupplier<U> {
+    FnSupplier { func }
+}
+
+impl<U: std.Clone + std.Storable> ValueSupplier<U> for FnSupplier<U> {
+    fn supply(s: FnSupplier<U>) -> U {
+        let f: fn() -> U = s.func
+        clone_detached(f())
+    }
+}
+
+/// Side-effect action functor invoked on a borrowed value (for on_some / on_none).
+pub trait ValueAction<T> {
+    fn call_value(mut s: Self, item: T)
+}
+
+/// Stateless fn-pointer wrapper implementing ValueAction<T>.
+@derive(Copy)
+pub struct FnValueAction<T> {
+    pub func: fn(T) -> ()
+}
+
+pub fn FnValueAction.new<T>(func: fn(T) -> ()) -> FnValueAction<T> {
+    FnValueAction { func }
+}
+
+impl<T> ValueAction<T> for FnValueAction<T> {
+    fn call_value(mut _s: FnValueAction<T>, item: T) {
+        let f: fn(T) -> () = _s.func
+        f(item)
+    }
+}
+
+/// No-op ValueAction for when only one branch of on_some/on_none needs a side effect.
+@derive(Copy)
+pub struct NoopValueAction<T> {
+    priv _t: Option<T>
+}
+
+pub fn NoopValueAction.new<T>() -> NoopValueAction<T> {
+    NoopValueAction { _t: .None }
+}
+
+impl<T> ValueAction<T> for NoopValueAction<T> {
+    fn call_value(mut _s: NoopValueAction<T>, _item: T) {}
+}
+
+/// Side-effect action functor invoked with no argument (for None branches of on_some / on_none).
+pub trait EmptyAction {
+    fn call_empty(mut s: Self)
+}
+
+/// Stateless fn-pointer wrapper implementing EmptyAction.
+@derive(Copy)
+pub struct FnEmptyAction {
+    pub func: fn() -> ()
+}
+
+pub fn FnEmptyAction.new(func: fn() -> ()) -> FnEmptyAction {
+    FnEmptyAction { func }
+}
+
+impl EmptyAction for FnEmptyAction {
+    fn call_empty(mut _s: FnEmptyAction) {
+        let f: fn() -> () = _s.func
+        f()
+    }
+}
+
+/// No-op EmptyAction for when only the Some branch needs a side effect.
+@derive(Copy, Eq)
+pub struct NoopEmptyAction {}
+
+pub fn NoopEmptyAction.new() -> NoopEmptyAction {
+    NoopEmptyAction {}
+}
+
+impl EmptyAction for NoopEmptyAction {
+    fn call_empty(mut _s: NoopEmptyAction) {}
+}
+
 // ============================================================================
 // Layer B: ValuePipe<Option<T>> adapters
 // ============================================================================
@@ -230,6 +381,11 @@ pub linear struct FilterSomePipe<P, T> {
 
 pub fn FilterSomePipe.new<P: ?Discard + ValuePipe<Option<T>>, T>(move upstream: P) -> FilterSomePipe<P, T> {
     FilterSomePipe { upstream }
+}
+
+pub fn FilterSomePipe.into_upstream<P: ?Discard, T>(move s: FilterSomePipe<P, T>) -> P {
+    let FilterSomePipe { upstream } = s
+    move upstream
 }
 
 pub fn FilterSomePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T>(s: FilterSomePipe<P, T>) -> bool {
@@ -273,6 +429,11 @@ pub fn MapSomePipe.new<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<
     MapSomePipe { upstream, mapper }
 }
 
+pub fn MapSomePipe.into_upstream<P: ?Discard, T, U, M>(move s: MapSomePipe<P, T, U, M>) -> P {
+    let MapSomePipe { upstream, mapper: _m } = s
+    move upstream
+}
+
 pub fn MapSomePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, U, M>(
     s: MapSomePipe<P, T, U, M>,
 ) -> bool {
@@ -296,6 +457,16 @@ pub fn MapSomePipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper
     out
 }
 
+impl<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<T, U>> ValuePipe<Option<U>> for MapSomePipe<P, T, U, M> {
+    fn has_pending(s: MapSomePipe<P, T, U, M>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: MapSomePipe<P, T, U, M>) -> Vec<Option<U>> fails { ReactiveError } {
+        MapSomePipe.poll(mut s)?
+    }
+}
+
 /// Maps Some values to Option<U> through OwnedMapper<T, Option<U>>, flattening Nones.
 pub linear struct MapSomeOptionalPipe<P, T, U, M> {
     priv upstream: P
@@ -307,6 +478,11 @@ pub fn MapSomeOptionalPipe.new<P: ?Discard + ValuePipe<Option<T>>, T, U, M: Owne
     move mapper: M,
 ) -> MapSomeOptionalPipe<P, T, U, M> {
     MapSomeOptionalPipe { upstream, mapper }
+}
+
+pub fn MapSomeOptionalPipe.into_upstream<P: ?Discard, T, U, M>(move s: MapSomeOptionalPipe<P, T, U, M>) -> P {
+    let MapSomeOptionalPipe { upstream, mapper: _m } = s
+    move upstream
 }
 
 pub fn MapSomeOptionalPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, U, M>(
@@ -332,6 +508,16 @@ pub fn MapSomeOptionalPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, U, M: Own
     out
 }
 
+impl<P: ?Discard + ValuePipe<Option<T>>, T, U, M: OwnedMapper<T, Option<U>>> ValuePipe<Option<U>> for MapSomeOptionalPipe<P, T, U, M> {
+    fn has_pending(s: MapSomeOptionalPipe<P, T, U, M>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: MapSomeOptionalPipe<P, T, U, M>) -> Vec<Option<U>> fails { ReactiveError } {
+        MapSomeOptionalPipe.poll(mut s)?
+    }
+}
+
 /// Replaces Nones with a cloned fallback value.
 pub linear struct UnwrapOrPipe<P, T> {
     priv upstream: P
@@ -345,12 +531,75 @@ pub fn UnwrapOrPipe.new<P: ?Discard + ValuePipe<Option<T>>, T>(
     UnwrapOrPipe { upstream, fallback }
 }
 
+pub fn UnwrapOrPipe.into_upstream<P: ?Discard, T>(move s: UnwrapOrPipe<P, T>) -> P {
+    let UnwrapOrPipe { upstream, fallback: _fb } = s
+    move upstream
+}
+
 pub fn UnwrapOrPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T>(s: UnwrapOrPipe<P, T>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn UnwrapOrPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T: std.Clone>(
+pub fn UnwrapOrPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T: std.Clone + std.Storable>(
     mut s: UnwrapOrPipe<P, T>,
+) -> Vec<T> from {} fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<T> = Vec.with_capacity<T>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(move v)
+            .None => out.push(clone_detached(s.fallback))
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, T: std.Clone + std.Storable> ValuePipe<T> for UnwrapOrPipe<P, T> {
+    fn has_pending(s: UnwrapOrPipe<P, T>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: UnwrapOrPipe<P, T>) -> Vec<T> fails { ReactiveError } {
+        UnwrapOrPipe.poll(mut s)?
+    }
+}
+
+/// Replaces Nones lazily by invoking a ValueSupplier<T> functor.
+pub linear struct UnwrapOrElsePipe<P, T, F> {
+    priv upstream: P
+    priv fallback: F
+}
+
+pub fn UnwrapOrElsePipe.new<P: ?Discard + ValuePipe<Option<T>>, T, F: ValueSupplier<T>>(
+    move upstream: P,
+    move fallback: F,
+) -> UnwrapOrElsePipe<P, T, F> {
+    UnwrapOrElsePipe { upstream, fallback }
+}
+
+pub fn unwrap_or_else<P: ?Discard + ValuePipe<Option<T>>, T, F: ValueSupplier<T>>(
+    move upstream: P,
+    move fallback: F,
+) -> UnwrapOrElsePipe<P, T, F> {
+    UnwrapOrElsePipe.new(move upstream, move fallback)
+}
+
+pub fn UnwrapOrElsePipe.into_upstream<P: ?Discard, T, F>(move s: UnwrapOrElsePipe<P, T, F>) -> P {
+    let UnwrapOrElsePipe { upstream, fallback: _fb } = s
+    move upstream
+}
+
+pub fn UnwrapOrElsePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, F>(
+    s: UnwrapOrElsePipe<P, T, F>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn UnwrapOrElsePipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, F: ValueSupplier<T>>(
+    mut s: UnwrapOrElsePipe<P, T, F>,
 ) -> Vec<T> fails { ReactiveError } {
     if !ValuePipe.has_pending(s.upstream) {
         return []
@@ -360,10 +609,20 @@ pub fn UnwrapOrPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T: std.Clone>(
     for opt in move raw {
         match move opt {
             .Some(v) => out.push(move v)
-            .None => out.push(s.fallback.clone())
+            .None => out.push(ValueSupplier.supply(s.fallback))
         }
     }
     out
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, T, F: ValueSupplier<T>> ValuePipe<T> for UnwrapOrElsePipe<P, T, F> {
+    fn has_pending(s: UnwrapOrElsePipe<P, T, F>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: UnwrapOrElsePipe<P, T, F>) -> Vec<T> fails { ReactiveError } {
+        UnwrapOrElsePipe.poll(mut s)?
+    }
 }
 
 /// Replaces Nones with T.default().
@@ -373,6 +632,11 @@ pub linear struct UnwrapOrDefaultPipe<P, T> {
 
 pub fn UnwrapOrDefaultPipe.new<P: ?Discard + ValuePipe<Option<T>>, T>(move upstream: P) -> UnwrapOrDefaultPipe<P, T> {
     UnwrapOrDefaultPipe { upstream }
+}
+
+pub fn UnwrapOrDefaultPipe.into_upstream<P: ?Discard, T>(move s: UnwrapOrDefaultPipe<P, T>) -> P {
+    let UnwrapOrDefaultPipe { upstream } = s
+    move upstream
 }
 
 pub fn UnwrapOrDefaultPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T>(s: UnwrapOrDefaultPipe<P, T>) -> bool {
@@ -389,6 +653,16 @@ pub fn UnwrapOrDefaultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T: std.Defau
     unwrap_or_default_batch(move raw)
 }
 
+impl<P: ?Discard + ValuePipe<Option<T>>, T: std.Default> ValuePipe<T> for UnwrapOrDefaultPipe<P, T> {
+    fn has_pending(s: UnwrapOrDefaultPipe<P, T>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: UnwrapOrDefaultPipe<P, T>) -> Vec<T> fails { ReactiveError } {
+        UnwrapOrDefaultPipe.poll(mut s)?
+    }
+}
+
 /// Converts Some(v) -> Ok(v) and None -> Err(err.clone()).
 pub linear struct ValueOrResultPipe<P, T, E> {
     priv upstream: P
@@ -402,12 +676,77 @@ pub fn ValueOrResultPipe.new<P: ?Discard + ValuePipe<Option<T>>, T, E>(
     ValueOrResultPipe { upstream, error }
 }
 
+pub fn ValueOrResultPipe.into_upstream<P: ?Discard, T, E>(move s: ValueOrResultPipe<P, T, E>) -> P {
+    let ValueOrResultPipe { upstream, error: _e } = s
+    move upstream
+}
+
 pub fn ValueOrResultPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, E>(s: ValueOrResultPipe<P, T, E>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn ValueOrResultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, E: std.Clone>(
+pub fn ValueOrResultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, E: std.Clone + std.Storable>(
     mut s: ValueOrResultPipe<P, T, E>,
+) -> Vec<Result<T, E>> from {} fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Result<T, E>> = Vec.with_capacity<Result<T, E>>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(.Ok(move v))
+            .None => out.push(.Err(clone_detached(s.error)))
+        }
+    }
+    out
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, T, E: std.Clone + std.Storable> ValuePipe<Result<T, E>> for ValueOrResultPipe<P, T, E> {
+    fn has_pending(s: ValueOrResultPipe<P, T, E>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: ValueOrResultPipe<P, T, E>) -> Vec<Result<T, E>> fails { ReactiveError } {
+        ValueOrResultPipe.poll(mut s)?
+    }
+}
+
+/// Converts Some(v) -> Ok(v) and None -> Err(supplier.supply()).
+pub linear struct ValueOrElseResultPipe<P, T, E, F> {
+    priv upstream: P
+    priv error_supplier: F
+}
+
+pub fn ValueOrElseResultPipe.new<P: ?Discard + ValuePipe<Option<T>>, T, E, F: ValueSupplier<E>>(
+    move upstream: P,
+    move error_supplier: F,
+) -> ValueOrElseResultPipe<P, T, E, F> {
+    ValueOrElseResultPipe { upstream, error_supplier }
+}
+
+pub fn value_or_else_result<P: ?Discard + ValuePipe<Option<T>>, T, E, F: ValueSupplier<E>>(
+    move upstream: P,
+    move error_supplier: F,
+) -> ValueOrElseResultPipe<P, T, E, F> {
+    ValueOrElseResultPipe.new(move upstream, move error_supplier)
+}
+
+pub fn ValueOrElseResultPipe.into_upstream<P: ?Discard, T, E, F>(
+    move s: ValueOrElseResultPipe<P, T, E, F>,
+) -> P {
+    let ValueOrElseResultPipe { upstream, error_supplier: _e } = s
+    move upstream
+}
+
+pub fn ValueOrElseResultPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, E, F>(
+    s: ValueOrElseResultPipe<P, T, E, F>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ValueOrElseResultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, E, F: ValueSupplier<E>>(
+    mut s: ValueOrElseResultPipe<P, T, E, F>,
 ) -> Vec<Result<T, E>> fails { ReactiveError } {
     if !ValuePipe.has_pending(s.upstream) {
         return []
@@ -417,10 +756,359 @@ pub fn ValueOrResultPipe.poll<P: ?Discard + ValuePipe<Option<T>>, T, E: std.Clon
     for opt in move raw {
         match move opt {
             .Some(v) => out.push(.Ok(move v))
-            .None => out.push(.Err(s.error.clone()))
+            .None => out.push(.Err(ValueSupplier.supply(s.error_supplier)))
         }
     }
     out
+}
+
+impl<P: ?Discard + ValuePipe<Option<T>>, T, E, F: ValueSupplier<E>> ValuePipe<Result<T, E>>
+    for ValueOrElseResultPipe<P, T, E, F>
+{
+    fn has_pending(s: ValueOrElseResultPipe<P, T, E, F>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: ValueOrElseResultPipe<P, T, E, F>) -> Vec<Result<T, E>> fails { ReactiveError } {
+        ValueOrElseResultPipe.poll(mut s)?
+    }
+}
+
+/// Maps every Some value with mapper, and every None with fallback supplier.
+pub linear struct ConvertOrPipe<P, T, U, M, F> {
+    priv upstream: P
+    priv mapper: M
+    priv fallback: F
+}
+
+pub fn ConvertOrPipe.new<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+    F: ValueSupplier<U>,
+>(
+    move upstream: P,
+    move mapper: M,
+    move fallback: F,
+) -> ConvertOrPipe<P, T, U, M, F> {
+    ConvertOrPipe { upstream, mapper, fallback }
+}
+
+pub fn convert_or<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+    F: ValueSupplier<U>,
+>(
+    move upstream: P,
+    move mapper: M,
+    move fallback: F,
+) -> ConvertOrPipe<P, T, U, M, F> {
+    ConvertOrPipe.new(move upstream, move mapper, move fallback)
+}
+
+pub fn ConvertOrPipe.into_upstream<P: ?Discard, T, U, M, F>(
+    move s: ConvertOrPipe<P, T, U, M, F>,
+) -> P {
+    let ConvertOrPipe { upstream, mapper: _m, fallback: _f } = s
+    move upstream
+}
+
+pub fn ConvertOrPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, U, M, F>(
+    s: ConvertOrPipe<P, T, U, M, F>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ConvertOrPipe.poll<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+    F: ValueSupplier<U>,
+>(
+    mut s: ConvertOrPipe<P, T, U, M, F>,
+) -> Vec<U> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<U> = Vec.with_capacity<U>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(s.mapper.map_owned(v))
+            .None => out.push(ValueSupplier.supply(s.fallback))
+        }
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    U,
+    M: OwnedMapper<T, U>,
+    F: ValueSupplier<U>,
+> ValuePipe<U> for ConvertOrPipe<P, T, U, M, F> {
+    fn has_pending(s: ConvertOrPipe<P, T, U, M, F>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: ConvertOrPipe<P, T, U, M, F>) -> Vec<U> fails { ReactiveError } {
+        ConvertOrPipe.poll(mut s)?
+    }
+}
+
+/// Replaces every None with fallback.supply(), forwarding Some values unchanged.
+pub linear struct OrElseOptionPipe<P, T, F> {
+    priv upstream: P
+    priv fallback: F
+}
+
+pub fn OrElseOptionPipe.new<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    F: ValueSupplier<Option<T>>,
+>(
+    move upstream: P,
+    move fallback: F,
+) -> OrElseOptionPipe<P, T, F> {
+    OrElseOptionPipe { upstream, fallback }
+}
+
+pub fn or_else_option<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    F: ValueSupplier<Option<T>>,
+>(
+    move upstream: P,
+    move fallback: F,
+) -> OrElseOptionPipe<P, T, F> {
+    OrElseOptionPipe.new(move upstream, move fallback)
+}
+
+pub fn OrElseOptionPipe.into_upstream<P: ?Discard, T, F>(
+    move s: OrElseOptionPipe<P, T, F>,
+) -> P {
+    let OrElseOptionPipe { upstream, fallback: _f } = s
+    move upstream
+}
+
+pub fn OrElseOptionPipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, F>(
+    s: OrElseOptionPipe<P, T, F>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn OrElseOptionPipe.poll<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    F: ValueSupplier<Option<T>>,
+>(
+    mut s: OrElseOptionPipe<P, T, F>,
+) -> Vec<Option<T>> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(raw.len())
+    for opt in move raw {
+        match move opt {
+            .Some(v) => out.push(.Some(move v))
+            .None => out.push(ValueSupplier.supply(s.fallback))
+        }
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    F: ValueSupplier<Option<T>>,
+> ValuePipe<Option<T>> for OrElseOptionPipe<P, T, F> {
+    fn has_pending(s: OrElseOptionPipe<P, T, F>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: OrElseOptionPipe<P, T, F>) -> Vec<Option<T>> fails { ReactiveError } {
+        OrElseOptionPipe.poll(mut s)?
+    }
+}
+
+/// Runs action on every Some value and none_action on every None, forwarding each Option unchanged.
+pub linear struct OnSomePipe<P, T, A, NA> {
+    priv upstream: P
+    priv action: A
+    priv none_action: NA
+}
+
+pub fn OnSomePipe.new<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: ValueAction<T>,
+    NA: EmptyAction,
+>(
+    move upstream: P,
+    move action: A,
+    move none_action: NA,
+) -> OnSomePipe<P, T, A, NA> {
+    OnSomePipe { upstream, action, none_action }
+}
+
+pub fn on_some<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: ValueAction<T>,
+    NA: EmptyAction,
+>(
+    move upstream: P,
+    move action: A,
+    move none_action: NA,
+) -> OnSomePipe<P, T, A, NA> {
+    OnSomePipe.new(move upstream, move action, move none_action)
+}
+
+pub fn OnSomePipe.into_upstream<P: ?Discard, T, A, NA>(move s: OnSomePipe<P, T, A, NA>) -> P {
+    let OnSomePipe { upstream, action: _a, none_action: _na } = s
+    move upstream
+}
+
+pub fn OnSomePipe.into_parts<P: ?Discard, T, A, NA>(move s: OnSomePipe<P, T, A, NA>) -> (P, A, NA) {
+    let OnSomePipe { upstream, action, none_action } = s
+    (move upstream, move action, move none_action)
+}
+
+pub fn OnSomePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, A, NA>(
+    s: OnSomePipe<P, T, A, NA>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn OnSomePipe.poll<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: ValueAction<T>,
+    NA: EmptyAction,
+>(
+    mut s: OnSomePipe<P, T, A, NA>,
+) -> Vec<Option<T>> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(raw.len())
+    for opt in move raw {
+        match opt {
+            .Some(v) => ValueAction.call_value(mut s.action, v)
+            .None => EmptyAction.call_empty(mut s.none_action)
+        }
+        out.push(move opt)
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: ValueAction<T>,
+    NA: EmptyAction,
+> ValuePipe<Option<T>> for OnSomePipe<P, T, A, NA> {
+    fn has_pending(s: OnSomePipe<P, T, A, NA>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: OnSomePipe<P, T, A, NA>) -> Vec<Option<T>> fails { ReactiveError } {
+        OnSomePipe.poll(mut s)?
+    }
+}
+
+/// Runs action on every None and some_action on every Some value, forwarding each Option unchanged.
+pub linear struct OnNonePipe<P, T, A, SA> {
+    priv upstream: P
+    priv action: A
+    priv some_action: SA
+}
+
+pub fn OnNonePipe.new<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: EmptyAction,
+    SA: ValueAction<T>,
+>(
+    move upstream: P,
+    move action: A,
+    move some_action: SA,
+) -> OnNonePipe<P, T, A, SA> {
+    OnNonePipe { upstream, action, some_action }
+}
+
+pub fn on_none<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: EmptyAction,
+    SA: ValueAction<T>,
+>(
+    move upstream: P,
+    move action: A,
+    move some_action: SA,
+) -> OnNonePipe<P, T, A, SA> {
+    OnNonePipe.new(move upstream, move action, move some_action)
+}
+
+pub fn OnNonePipe.into_upstream<P: ?Discard, T, A, SA>(move s: OnNonePipe<P, T, A, SA>) -> P {
+    let OnNonePipe { upstream, action: _a, some_action: _sa } = s
+    move upstream
+}
+
+pub fn OnNonePipe.into_parts<P: ?Discard, T, A, SA>(move s: OnNonePipe<P, T, A, SA>) -> (P, A, SA) {
+    let OnNonePipe { upstream, action, some_action } = s
+    (move upstream, move action, move some_action)
+}
+
+pub fn OnNonePipe.has_pending<P: ?Discard + ValuePipe<Option<T>>, T, A, SA>(
+    s: OnNonePipe<P, T, A, SA>,
+) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn OnNonePipe.poll<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: EmptyAction,
+    SA: ValueAction<T>,
+>(
+    mut s: OnNonePipe<P, T, A, SA>,
+) -> Vec<Option<T>> fails { ReactiveError } {
+    if !ValuePipe.has_pending(s.upstream) {
+        return []
+    }
+    let raw: Vec<Option<T>> = ValuePipe.poll_values(mut s.upstream)?
+    let out: Vec<Option<T>> = Vec.with_capacity<Option<T>>(raw.len())
+    for opt in move raw {
+        match opt {
+            .Some(v) => ValueAction.call_value(mut s.some_action, v)
+            .None => EmptyAction.call_empty(mut s.action)
+        }
+        out.push(move opt)
+    }
+    out
+}
+
+impl<
+    P: ?Discard + ValuePipe<Option<T>>,
+    T,
+    A: EmptyAction,
+    SA: ValueAction<T>,
+> ValuePipe<Option<T>> for OnNonePipe<P, T, A, SA> {
+    fn has_pending(s: OnNonePipe<P, T, A, SA>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: OnNonePipe<P, T, A, SA>) -> Vec<Option<T>> fails { ReactiveError } {
+        OnNonePipe.poll(mut s)?
+    }
 }
 
 /// Converts ChangeSet<CacheChange<K, Option<T>>> into ChangeSet<CacheChange<K, T>> keeping only Some entries.

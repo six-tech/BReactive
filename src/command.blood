@@ -465,3 +465,286 @@ pub fn CommandExecutionTicket.cancel(move t: CommandExecutionTicket) {
     std.tasks.CancelSource.close(move cancel_source)
     CommandCore.close(move core)
 }
+
+/// Synchronous command gated by any Readable<bool> (such as Computed1, Computed2, Computed3,
+/// or AtomicComputed*). Re-evaluates Readable.read_versioned on every can_execute()/execute() call.
+pub linear struct CommandWith<R> {
+    priv gate: R
+    priv core: CommandCore
+}
+
+/// Creates a CommandWith gated by any Readable<bool> (always evaluates fresh on check/execute).
+pub fn Command.with_can_execute_readable<R: ?Discard + Readable<bool>>(move gate: R) -> CommandWith<R> {
+    CommandWith {
+        gate: move gate,
+        core: CommandCore.new(.Concurrent),
+    }
+}
+
+pub fn CommandWith.with_policy<R: ?Discard>(move cmd: CommandWith<R>, policy: ExecutionPolicy) -> CommandWith<R> {
+    cmd.core.policy = policy
+    cmd
+}
+
+pub fn CommandWith.execution_policy<R: ?Discard>(cmd: CommandWith<R>) -> ExecutionPolicy {
+    cmd.core.policy
+}
+
+pub fn CommandWith.can_execute<R: ?Discard + Readable<bool>>(cmd: CommandWith<R>) -> bool fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<bool> = cmd.gate.read_versioned(mut stack)?
+    vv.value
+}
+
+pub fn CommandWith.state<R: ?Discard>(cmd: CommandWith<R>) -> ReadSignal<CommandState> {
+    cmd.core.state.read_only()
+}
+
+pub fn CommandWith.is_executing<R: ?Discard>(cmd: CommandWith<R>) -> ReadSignal<bool> {
+    cmd.core.executing.read_only()
+}
+
+pub fn CommandWith.execute<R: ?Discard + Readable<bool>>(
+    cmd: CommandWith<R>,
+    action: () -> Result<(), CommandError>,
+) -> () fails { CommandError } {
+    let allowed: bool = try {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<bool> = cmd.gate.read_versioned(mut stack)?
+        vv.value
+    } catch {
+        err => fail .Reactive(err)
+    }
+    if !allowed {
+        fail .Disabled
+    }
+    let gen: u64 = match try_claim_slot(cmd.core) {
+        .Some(g) => g
+        .None => fail .Disabled
+    }
+    let res: Result<(), CommandError> = action()
+    let term: CommandState = terminal_from_result(res.clone())
+    finish_slot(cmd.core, gen, move term)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+}
+
+pub fn CommandWith.into_gate<R: ?Discard>(move cmd: CommandWith<R>) -> R {
+    let CommandWith { gate, core } = cmd
+    CommandCore.close(move core)
+    move gate
+}
+
+pub fn CommandWith.close<R: ?Discard + Closeable>(move cmd: CommandWith<R>) {
+    let gate: R = CommandWith.into_gate(move cmd)
+    Closeable.close_handle(move gate)
+}
+
+/// Asynchronous command gated by any Readable<bool> (such as Computed1/2/3 or AtomicComputed*).
+/// Re-evaluates Readable.read_versioned on every can_execute(), execute(), and begin() call.
+pub linear struct AsyncCommandWith<R> {
+    priv gate: R
+    priv core: CommandCore
+}
+
+/// Creates an AsyncCommandWith gated by any Readable<bool> (always evaluates fresh on check/execute).
+pub fn AsyncCommand.with_can_execute_readable<R: ?Discard + Readable<bool>>(move gate: R) -> AsyncCommandWith<R> {
+    AsyncCommandWith {
+        gate: move gate,
+        core: CommandCore.new(.Concurrent),
+    }
+}
+
+pub fn AsyncCommandWith.with_policy<R: ?Discard>(move cmd: AsyncCommandWith<R>, policy: ExecutionPolicy) -> AsyncCommandWith<R> {
+    cmd.core.policy = policy
+    cmd
+}
+
+pub fn AsyncCommandWith.execution_policy<R: ?Discard>(cmd: AsyncCommandWith<R>) -> ExecutionPolicy {
+    cmd.core.policy
+}
+
+pub fn AsyncCommandWith.can_execute<R: ?Discard + Readable<bool>>(cmd: AsyncCommandWith<R>) -> bool fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<bool> = cmd.gate.read_versioned(mut stack)?
+    vv.value
+}
+
+pub fn AsyncCommandWith.state<R: ?Discard>(cmd: AsyncCommandWith<R>) -> ReadSignal<CommandState> {
+    cmd.core.state.read_only()
+}
+
+pub fn AsyncCommandWith.is_executing<R: ?Discard>(cmd: AsyncCommandWith<R>) -> ReadSignal<bool> {
+    cmd.core.executing.read_only()
+}
+
+pub fn AsyncCommandWith.cancel_active<R: ?Discard>(cmd: AsyncCommandWith<R>) {
+    let ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    let sink: std.sync.Sink<std.tasks.CancelSource> = ch.sink()
+    let _moved: bool = Shared.with_mutex(cmd.core.cancel_slot) { mut slot =>
+        match std.mem.replace(mut slot.active, .None) {
+            .Some(prev) => {
+                match sink.try_send(move prev) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close_drain(move ch) { move src =>
+        src.cancel()
+        std.tasks.CancelSource.close(move src)
+    }
+}
+
+pub fn AsyncCommandWith.execute<R: ?Discard + Readable<bool>>(
+    cmd: AsyncCommandWith<R>,
+    action: std.tasks.CancelToken -> Result<(), CommandError>,
+) -> () needs { std.tasks.Tasks } fails { CommandError } {
+    let allowed: bool = try {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<bool> = cmd.gate.read_versioned(mut stack)?
+        vv.value
+    } catch {
+        err => fail .Reactive(err)
+    }
+    if !allowed {
+        fail .Disabled
+    }
+    if cmd.core.policy is .CancelPrevious {
+        cmd.cancel_active()
+    }
+    let gen: u64 = match try_claim_slot(cmd.core) {
+        .Some(g) => g
+        .None => fail .Disabled
+    }
+    let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let tok_cs: std.tasks.CancelSource = cs.share()
+    let tok: std.tasks.CancelToken = tok_cs.token()
+    let old_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    let old_sink: std.sync.Sink<std.tasks.CancelSource> = old_ch.sink()
+    let _swapped: bool = Shared.with_mutex(cmd.core.cancel_slot) { mut slot =>
+        match std.mem.replace(mut slot.active, .Some(move cs)) {
+            .Some(prev) => {
+                match old_sink.try_send(move prev) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move old_sink)
+    std.sync.Channel.close_drain(move old_ch) { move prev =>
+        if cmd.core.policy is .CancelPrevious {
+            prev.cancel()
+        }
+        std.tasks.CancelSource.close(move prev)
+    }
+    let res: Result<(), CommandError> = action(tok)
+    let cancelled: bool = tok.is_cancelled()
+    std.tasks.CancelSource.close(move tok_cs)
+    let term: CommandState = if cancelled {
+        .Cancelled
+    } else {
+        terminal_from_result(res.clone())
+    }
+    finish_slot(cmd.core, gen, move term)
+    if cancelled {
+        fail .Cancelled
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+}
+
+pub fn AsyncCommandWith.begin<R: ?Discard + Readable<bool>>(cmd: AsyncCommandWith<R>) -> CommandExecutionTicket fails { CommandError } {
+    let allowed: bool = try {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<bool> = cmd.gate.read_versioned(mut stack)?
+        vv.value
+    } catch {
+        err => fail .Reactive(err)
+    }
+    if !allowed {
+        fail .Disabled
+    }
+    if cmd.core.policy is .CancelPrevious {
+        cmd.cancel_active()
+    }
+    let gen: u64 = match try_claim_slot(cmd.core) {
+        .Some(g) => g
+        .None => fail .Disabled
+    }
+    let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let slot_cs: std.tasks.CancelSource = cs.share()
+    let old_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    let old_sink: std.sync.Sink<std.tasks.CancelSource> = old_ch.sink()
+    let _swapped: bool = Shared.with_mutex(cmd.core.cancel_slot) { mut slot =>
+        match std.mem.replace(mut slot.active, .Some(move slot_cs)) {
+            .Some(prev) => {
+                match old_sink.try_send(move prev) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move old_sink)
+    std.sync.Channel.close_drain(move old_ch) { move prev =>
+        if cmd.core.policy is .CancelPrevious {
+            prev.cancel()
+        }
+        std.tasks.CancelSource.close(move prev)
+    }
+    CommandExecutionTicket {
+        core: cmd.core.share(),
+        generation: gen,
+        cancel_source: move cs,
+        finished: false,
+    }
+}
+
+pub fn AsyncCommandWith.into_gate<R: ?Discard>(move cmd: AsyncCommandWith<R>) -> R {
+    let AsyncCommandWith { gate, core } = cmd
+    CommandCore.close(move core)
+    move gate
+}
+
+pub fn AsyncCommandWith.close<R: ?Discard + Closeable>(move cmd: AsyncCommandWith<R>) {
+    let gate: R = AsyncCommandWith.into_gate(move cmd)
+    Closeable.close_handle(move gate)
+}

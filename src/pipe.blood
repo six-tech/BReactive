@@ -185,7 +185,7 @@ impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ChangePipe<
 }
 
 /// Drains all currently queued batches from any ChangePipe into out (Trap 3 fast path).
-pub fn drain_pipe<C, P: ChangePipe<C>>(mut pipe: P, mut out: Vec<ChangeSet<C>>) -> u64 fails { CollectionError } {
+pub fn drain_pipe<C, P: ?Discard + ChangePipe<C>>(mut pipe: P, mut out: Vec<ChangeSet<C>>) -> u64 fails { CollectionError } {
     if !ChangePipe.has_pending(pipe) {
         return 0
     }
@@ -196,7 +196,7 @@ pub fn drain_pipe<C, P: ChangePipe<C>>(mut pipe: P, mut out: Vec<ChangeSet<C>>) 
 }
 
 /// Polls all currently queued batches from any ChangePipe.
-pub fn poll_all_changes<C, P: ChangePipe<C>>(mut pipe: P) -> Vec<ChangeSet<C>> fails { CollectionError } {
+pub fn poll_all_changes<C, P: ?Discard + ChangePipe<C>>(mut pipe: P) -> Vec<ChangeSet<C>> fails { CollectionError } {
     if !ChangePipe.has_pending(pipe) {
         return []
     }

@@ -1,36 +1,64 @@
 namespace breactive
 
+/// Contention policy controlling whether SourceLock waits or fails Contended under cross-thread contention.
+@derive(Copy, Eq, Show)
+pub enum LockPolicy {
+    Blocking
+    NonBlocking
+}
+
 /// Re-entrancy-safe mutex wrapper for SourceList and SourceCache.
 /// Detects same-thread re-entry via Mutex.is_held_by_current_task (zero thread_local!).
 pub linear struct SourceLock<S> {
     priv state: Shared<Mutex<S>>
+    priv policy: LockPolicy
+    priv nb_gate: Shared<std.sync.CachePadded<Atomic<u8>>>
     priv release_requested: Shared<std.sync.CachePadded<Atomic<u8>>>
+    priv release_waiters: Shared<std.sync.CachePadded<Atomic<u64>>>
 }
 
 pub fn SourceLock.new<S: std.Portable>(move value: S) -> SourceLock<S> {
+    SourceLock.new_with_policy(move value, .Blocking)
+}
+
+pub fn SourceLock.new_with_policy<S: std.Portable>(move value: S, policy: LockPolicy) -> SourceLock<S> {
     SourceLock {
         state: Shared.new_mutex<S>(move value),
+        policy,
+        nb_gate: Shared.new(std.sync.CachePadded.new(Atomic.new(0u8))),
         release_requested: Shared.new(std.sync.CachePadded.new(Atomic.new(0u8))),
+        release_waiters: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
     }
+}
+
+pub fn SourceLock.policy<S: std.Portable>(lock: SourceLock<S>) -> LockPolicy {
+    lock.policy
 }
 
 pub fn SourceLock.share<S: std.Portable>(lock: SourceLock<S>) -> SourceLock<S> {
     SourceLock {
         state: lock.state.share(),
+        policy: lock.policy,
+        nb_gate: lock.nb_gate.share(),
         release_requested: lock.release_requested.share(),
+        release_waiters: lock.release_waiters.share(),
     }
 }
 
 pub fn SourceLock.close<S: std.Portable>(move lock: SourceLock<S>) {
-    let SourceLock { state, release_requested } = lock
+    let SourceLock { state, policy: _p, nb_gate, release_requested, release_waiters } = lock
     Shared.release_mutex(move state)
+    Shared.release(move nb_gate)
     Shared.release(move release_requested)
+    Shared.release(move release_waiters)
 }
 
 pub fn SourceLock.close_with<S: ?Discard + std.Portable>(move lock: SourceLock<S>, drop_fn: (move S) -> ()) {
-    let SourceLock { state, release_requested } = lock
+    let SourceLock { state, policy: _p, nb_gate, release_requested, release_waiters } = lock
     Shared.release_mutex_with(move state, drop_fn)
+    Shared.release(move nb_gate)
     Shared.release(move release_requested)
+    Shared.release(move release_waiters)
 }
 
 /// True when the calling task/thread currently holds this lock (zero thread_local!).
@@ -49,15 +77,60 @@ pub fn SourceLock.request_release<S: std.Portable>(lock: SourceLock<S>) {
     std.sync.fence(.SeqCst)
 }
 
-/// Consumes any pending release request flag.
-pub fn SourceLock.take_release_request<S: std.Portable>(lock: SourceLock<S>) -> bool {
-    if lock.release_requested.with({ p => p.value.load(.Acquire) }) == 0u8 {
-        return false
-    }
-    lock.release_requested.with { p => p.value.swap(0u8, .AcqRel) != 0u8 }
+/// Increments the release waiter counter and arms the release request flag.
+/// Returns the updated pending waiter count.
+pub fn SourceLock.request_on_release<S: std.Portable>(lock: SourceLock<S>) -> u64 {
+    let prev: u64 = lock.release_waiters.with { p => p.value.fetch_add(1, .SeqCst) }
+    lock.release_requested.with { p => p.value.store(1u8, .SeqCst) }
+    std.sync.fence(.SeqCst)
+    prev + 1
 }
 
-/// Runs body under the lock, failing NestedUpdate on same-thread re-entry and Poisoned if poisoned.
+/// True when a release request or release waiter is pending.
+pub fn SourceLock.has_release_request<S: std.Portable>(lock: SourceLock<S>) -> bool {
+    if lock.release_requested.with({ p => p.value.load(.Acquire) }) != 0u8 {
+        return true
+    }
+    lock.release_waiters.with({ p => p.value.load(.Acquire) }) > 0
+}
+
+/// Returns the current pending release waiter count without consuming it.
+pub fn SourceLock.release_waiter_count<S: std.Portable>(lock: SourceLock<S>) -> u64 {
+    lock.release_waiters.with { p => p.value.load(.Acquire) }
+}
+
+/// Consumes any pending release request flag and release waiter count.
+pub fn SourceLock.take_release_request<S: std.Portable>(lock: SourceLock<S>) -> bool {
+    let has_flag: bool = lock.release_requested.with({ p => p.value.load(.Acquire) }) != 0u8
+    let has_waiters: bool = lock.release_waiters.with({ p => p.value.load(.Acquire) }) > 0
+    if !has_flag && !has_waiters {
+        return false
+    }
+    let took_flag: bool = lock.release_requested.with { p => p.value.swap(0u8, .AcqRel) != 0u8 }
+    let took_waiters: u64 = lock.release_waiters.with { p => p.value.swap(0u64, .AcqRel) }
+    took_flag || took_waiters > 0
+}
+
+/// Runs notify immediately if the lock is currently free; otherwise arms a release waiter so
+/// the active holder observes take_release_request() == true upon unlock.
+/// Returns true if notify ran immediately, false if deferred to the current holder's unlock.
+pub fn SourceLock.on_next_release_notify<S: std.Portable>(
+    lock: SourceLock<S>,
+    notify: () -> (),
+) -> bool {
+    let _w: u64 = lock.request_on_release()
+    let acquired: Option<()> = lock.try_with_lock { mut _st => () }
+    if acquired is .Some(_) {
+        if lock.take_release_request() {
+            notify()
+            return true
+        }
+    }
+    false
+}
+
+/// Runs body under the lock, respecting lock.policy, failing NestedUpdate on same-thread re-entry
+/// and Poisoned if poisoned.
 @inline
 pub fn SourceLock.with_lock<S: std.Portable, R: ?Discard>(
     lock: SourceLock<S>,
@@ -69,10 +142,31 @@ pub fn SourceLock.with_lock<S: std.Portable, R: ?Discard>(
     if lock.is_held_by_current_task() {
         fail .NestedUpdate
     }
+    let acquired_nb: bool = if lock.policy is .NonBlocking {
+        if Shared.with(lock.state, { m => m.is_locked() }) {
+            fail .Contended
+        }
+        let (_prev, won) = lock.nb_gate.with { p =>
+            p.value.compare_exchange(0u8, 1u8, .AcqRel, .Acquire)
+        }
+        if !won {
+            fail .Contended
+        }
+        if Shared.with(lock.state, { m => m.is_locked() }) {
+            lock.nb_gate.with { p => p.value.store(0u8, .Release) }
+            fail .Contended
+        }
+        true
+    } else {
+        false
+    }
+    defer if acquired_nb {
+        lock.nb_gate.with { p => p.value.store(0u8, .Release) }
+    }
     Shared.with_mutex(lock.state, body)
 }
 
-/// Runs body under the lock with optional non-blocking contention policy.
+/// Runs body under the lock with explicit non-blocking contention policy override.
 @inline
 pub fn SourceLock.with_lock_policy<S: std.Portable, R: ?Discard>(
     lock: SourceLock<S>,
@@ -85,14 +179,28 @@ pub fn SourceLock.with_lock_policy<S: std.Portable, R: ?Discard>(
     if lock.is_held_by_current_task() {
         fail .NestedUpdate
     }
-    if non_blocking {
-        match Shared.try_with_mutex(lock.state, body) {
-            .Some(val) => move val
-            .None => fail .Contended
+    let acquired_nb: bool = if non_blocking {
+        if Shared.with(lock.state, { m => m.is_locked() }) {
+            fail .Contended
         }
+        let (_prev, won) = lock.nb_gate.with { p =>
+            p.value.compare_exchange(0u8, 1u8, .AcqRel, .Acquire)
+        }
+        if !won {
+            fail .Contended
+        }
+        if Shared.with(lock.state, { m => m.is_locked() }) {
+            lock.nb_gate.with { p => p.value.store(0u8, .Release) }
+            fail .Contended
+        }
+        true
     } else {
-        Shared.with_mutex(lock.state, body)
+        false
     }
+    defer if acquired_nb {
+        lock.nb_gate.with { p => p.value.store(0u8, .Release) }
+    }
+    Shared.with_mutex(lock.state, body)
 }
 
 /// Non-blocking lock attempt: returns None if held by this task, another task, or poisoned.
@@ -118,6 +226,7 @@ pub fn SourceLock.with_lock_blocking<S: std.Portable, R: ?Discard>(
     }
     Shared.with_mutex(lock.state, body)
 }
+
 /// Helper returning an owned clone decoupled from the source's borrow region (zero heap allocs).
 pub fn clone_detached<T: std.Clone + std.Storable>(x: T) -> T from {} {
     let tmp: Option<T> = .Some(x.clone())

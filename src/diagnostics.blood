@@ -174,3 +174,208 @@ pub layer Diagnostics.Live: Diagnostics {
         }
     }
 }
+
+/// Number of evaluated batches reflected in this ChangeSummary (0 before first batch).
+pub fn ChangeSummary.evals(summary: ChangeSummary) -> u64 {
+    if summary.index < 0 {
+        0
+    } else {
+        (summary.index + 1).to_u64()
+    }
+}
+
+priv fn compute_list_stats<T>(batch: ChangeSet<ListChange<T>>, timestamp_ns: u64) -> ChangeStatistics {
+    let adds: u64 = 0
+    let updates: u64 = 0
+    let removes: u64 = 0
+    let refreshes: u64 = 0
+    let moves: u64 = 0
+    for ch in batch.changes {
+        match ch {
+            .Add { .. } => adds += 1
+            .AddRange { items, .. } => adds += items.len()
+            .Replace { .. } => updates += 1
+            .Move { .. } => moves += 1
+            .Remove { .. } => removes += 1
+            .RemoveRange { old, .. } => removes += old.len()
+            .Clear { old } => removes += old.len()
+            .Refresh { .. } => refreshes += 1
+        }
+    }
+    ChangeStatistics.new(-1, adds, updates, removes, refreshes, moves, batch.changes.len(), timestamp_ns)
+}
+
+priv fn compute_cache_stats<K, T>(batch: ChangeSet<CacheChange<K, T>>, timestamp_ns: u64) -> ChangeStatistics {
+    let adds: u64 = 0
+    let updates: u64 = 0
+    let removes: u64 = 0
+    let refreshes: u64 = 0
+    let moves: u64 = 0
+    for ch in batch.changes {
+        match ch {
+            .Add { .. } => adds += 1
+            .Update { .. } => updates += 1
+            .Remove { .. } => removes += 1
+            .Refresh { .. } => refreshes += 1
+            .Move { .. } => moves += 1
+            .Clear { previous } => removes += previous.len()
+        }
+    }
+    ChangeStatistics.new(-1, adds, updates, removes, refreshes, moves, batch.changes.len(), timestamp_ns)
+}
+
+/// Layer B diagnostics pipe emitting one ChangeSummary per upstream list change batch.
+/// Matches upstream Rust diagnostics.rs semantics (index starts at -1 -> 0, 1, 2...; count = batch.changes.len()).
+pub linear struct ListDiagnosticsPipe<P, T> {
+    priv upstream: P
+    priv summary: ChangeSummary
+    priv _marker: Option<T>
+}
+
+pub fn ListDiagnosticsPipe.new<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    move upstream: P,
+) -> ListDiagnosticsPipe<P, T> {
+    ListDiagnosticsPipe {
+        upstream,
+        summary: ChangeSummary.empty(),
+        _marker: .None,
+    }
+}
+
+pub fn collect_list_update_stats<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    move upstream: P,
+) -> ListDiagnosticsPipe<P, T> {
+    ListDiagnosticsPipe.new(move upstream)
+}
+
+pub fn ListDiagnosticsPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    s: ListDiagnosticsPipe<P, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn ListDiagnosticsPipe.current_summary<P: ?Discard, T>(s: ListDiagnosticsPipe<P, T>) -> ChangeSummary {
+    s.summary.clone()
+}
+
+pub fn ListDiagnosticsPipe.evals<P: ?Discard, T>(s: ListDiagnosticsPipe<P, T>) -> u64 {
+    ChangeSummary.evals(s.summary)
+}
+
+pub fn ListDiagnosticsPipe.poll_summary_at<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    mut s: ListDiagnosticsPipe<P, T>,
+    timestamp_ns: u64,
+) -> Vec<ChangeSummary> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSummary> = Vec.with_capacity<ChangeSummary>(batches.len())
+    for batch in move batches {
+        let raw: ChangeStatistics = compute_list_stats(batch, timestamp_ns)
+        let next: ChangeSummary = ChangeSummary.combine(s.summary, raw, timestamp_ns)
+        s.summary = next.clone()
+        out.push(move next)
+    }
+    out
+}
+
+pub fn ListDiagnosticsPipe.poll_summary<P: ?Discard + ChangePipe<ListChange<T>>, T>(
+    mut s: ListDiagnosticsPipe<P, T>,
+) -> Vec<ChangeSummary> fails { CollectionError } {
+    s.poll_summary_at(0)?
+}
+
+pub fn ListDiagnosticsPipe.into_upstream<P: ?Discard, T>(move s: ListDiagnosticsPipe<P, T>) -> P {
+    let ListDiagnosticsPipe { upstream, summary: _sum, _marker: _m } = s
+    move upstream
+}
+
+impl<P: ?Discard + ChangePipe<ListChange<T>>, T> ValuePipe<ChangeSummary> for ListDiagnosticsPipe<P, T> {
+    fn has_pending(s: ListDiagnosticsPipe<P, T>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: ListDiagnosticsPipe<P, T>) -> Vec<ChangeSummary> fails { ReactiveError } {
+        s.poll_summary() catch { err => fail reactive_error_from_collection(err) }
+    }
+}
+
+/// Layer B diagnostics pipe emitting one ChangeSummary per upstream cache change batch.
+/// Matches upstream Rust diagnostics.rs semantics (index starts at -1 -> 0, 1, 2...; count = batch.changes.len()).
+pub linear struct CacheDiagnosticsPipe<P, K, T> {
+    priv upstream: P
+    priv summary: ChangeSummary
+    priv _marker_k: Option<K>
+    priv _marker_t: Option<T>
+}
+
+pub fn CacheDiagnosticsPipe.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheDiagnosticsPipe<P, K, T> {
+    CacheDiagnosticsPipe {
+        upstream,
+        summary: ChangeSummary.empty(),
+        _marker_k: .None,
+        _marker_t: .None,
+    }
+}
+
+pub fn collect_cache_update_stats<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    move upstream: P,
+) -> CacheDiagnosticsPipe<P, K, T> {
+    CacheDiagnosticsPipe.new(move upstream)
+}
+
+pub fn CacheDiagnosticsPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    s: CacheDiagnosticsPipe<P, K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.upstream)
+}
+
+pub fn CacheDiagnosticsPipe.current_summary<P: ?Discard, K, T>(s: CacheDiagnosticsPipe<P, K, T>) -> ChangeSummary {
+    s.summary.clone()
+}
+
+pub fn CacheDiagnosticsPipe.evals<P: ?Discard, K, T>(s: CacheDiagnosticsPipe<P, K, T>) -> u64 {
+    ChangeSummary.evals(s.summary)
+}
+
+pub fn CacheDiagnosticsPipe.poll_summary_at<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    mut s: CacheDiagnosticsPipe<P, K, T>,
+    timestamp_ns: u64,
+) -> Vec<ChangeSummary> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSummary> = Vec.with_capacity<ChangeSummary>(batches.len())
+    for batch in move batches {
+        let raw: ChangeStatistics = compute_cache_stats(batch, timestamp_ns)
+        let next: ChangeSummary = ChangeSummary.combine(s.summary, raw, timestamp_ns)
+        s.summary = next.clone()
+        out.push(move next)
+    }
+    out
+}
+
+pub fn CacheDiagnosticsPipe.poll_summary<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T>(
+    mut s: CacheDiagnosticsPipe<P, K, T>,
+) -> Vec<ChangeSummary> fails { CollectionError } {
+    s.poll_summary_at(0)?
+}
+
+pub fn CacheDiagnosticsPipe.into_upstream<P: ?Discard, K, T>(move s: CacheDiagnosticsPipe<P, K, T>) -> P {
+    let CacheDiagnosticsPipe { upstream, summary: _sum, _marker_k: _mk, _marker_t: _mt } = s
+    move upstream
+}
+
+impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K, T> ValuePipe<ChangeSummary> for CacheDiagnosticsPipe<P, K, T> {
+    fn has_pending(s: CacheDiagnosticsPipe<P, K, T>) -> bool {
+        ChangePipe.has_pending(s.upstream)
+    }
+
+    fn poll_values(mut s: CacheDiagnosticsPipe<P, K, T>) -> Vec<ChangeSummary> fails { ReactiveError } {
+        s.poll_summary() catch { err => fail reactive_error_from_collection(err) }
+    }
+}

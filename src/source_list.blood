@@ -317,14 +317,18 @@ pub linear struct SourceList<T> {
 }
 
 pub fn SourceList.new<T: std.Portable>(move items: Vec<T>) -> SourceList<T> {
+    SourceList.new_with_policy(move items, .Blocking)
+}
+
+pub fn SourceList.new_with_policy<T: std.Portable>(move items: Vec<T>, policy: LockPolicy) -> SourceList<T> {
     SourceList {
-        lock: SourceLock.new(ListState {
+        lock: SourceLock.new_with_policy(ListState {
             items,
             version: 0,
             editing: false,
             suspend_depth: 0,
             suspended: [],
-        }),
+        }, policy),
         changes: DeliveryQueue.new<VersionedChangeSet<ListChange<T>>>(),
         preview: DeliveryQueue.new<ChangeSet<ListChange<T>>>(),
         count_changed: DeliveryQueue.new<VersionedCount>(),
@@ -332,8 +336,20 @@ pub fn SourceList.new<T: std.Portable>(move items: Vec<T>) -> SourceList<T> {
     }
 }
 
+pub fn SourceList.with_lock_policy<T: std.Portable>(move items: Vec<T>, policy: LockPolicy) -> SourceList<T> {
+    SourceList.new_with_policy(move items, policy)
+}
+
 pub fn SourceList.empty<T: std.Portable>() -> SourceList<T> {
     SourceList.new<T>([])
+}
+
+pub fn SourceList.empty_with_policy<T: std.Portable>(policy: LockPolicy) -> SourceList<T> {
+    SourceList.new_with_policy<T>([], policy)
+}
+
+pub fn SourceList.lock_policy<T: std.Portable>(s: SourceList<T>) -> LockPolicy {
+    s.lock.policy()
 }
 
 pub fn SourceList.share<T: std.Portable>(s: SourceList<T>) -> SourceList<T> {
@@ -385,26 +401,44 @@ priv fn commit_list_changes<T: std.Clone + std.Portable + std.Storable>(
 }
 
 priv fn apply_list_deferred_resumes<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) {
-    if s.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
-        return
-    }
-    let _did: Option<()> = s.lock.try_with_lock { mut st =>
-        let resumes: u64 = s.pending_resumes.with { p => p.value.swap(0, .SeqCst) }
-        if resumes == 0 {
+    loop {
+        if s.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
             return
         }
-        st.suspend_depth = std.u64.saturating_sub(st.suspend_depth, resumes)
-        if st.suspend_depth == 0 && !st.suspended.is_empty() {
-            let ver: u64 = st.version
-            let segments: Vec<VersionSegment<ListChange<T>>> = std.mem.take(mut st.suspended)
-            let versioned: VersionedChangeSet<ListChange<T>> = VersionedChangeSet.segmented(move segments, ver)
-            if s.preview.has_subscribers() {
-                s.preview.push(versioned.change_set.clone())
+        let did: Option<()> = s.lock.try_with_lock { mut st =>
+            let resumes: u64 = s.pending_resumes.with { p => p.value.swap(0, .SeqCst) }
+            if resumes == 0 {
+                return
             }
-            if s.changes.has_subscribers() {
-                s.changes.push(move versioned)
+            st.suspend_depth = std.u64.saturating_sub(st.suspend_depth, resumes)
+            if st.suspend_depth == 0 && !st.suspended.is_empty() {
+                let ver: u64 = st.version
+                let segments: Vec<VersionSegment<ListChange<T>>> = std.mem.take(mut st.suspended)
+                let versioned: VersionedChangeSet<ListChange<T>> = VersionedChangeSet.segmented(move segments, ver)
+                if s.preview.has_subscribers() {
+                    s.preview.push(versioned.change_set.clone())
+                }
+                if s.changes.has_subscribers() {
+                    s.changes.push(move versioned)
+                }
             }
         }
+        if did is .None {
+            s.lock.request_release()
+            if s.lock.try_with_lock({ mut _st => () }) is .None {
+                return
+            }
+            continue
+        }
+        if s.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
+            return
+        }
+    }
+}
+
+priv fn flush_list_on_release<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) {
+    if s.lock.take_release_request() {
+        apply_list_deferred_resumes(s)
     }
 }
 
@@ -416,30 +450,36 @@ pub fn SourceList.debug_snapshot<T: std.Portable>(s: SourceList<T>) -> Option<(u
 }
 
 pub fn SourceList.items<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> Vec<T> fails { CollectionError } {
-    s.lock.with_lock { mut st =>
+    let out: Vec<T> = s.lock.with_lock { mut st =>
         let n: u64 = st.items.len()
-        let out: Vec<T> = Vec.with_capacity<T>(n)
+        let copy: Vec<T> = Vec.with_capacity<T>(n)
         for i in 0..n {
-            out.push(clone_detached(st.items[i]))
+            copy.push(clone_detached(st.items[i]))
         }
-        out
+        copy
     }?
+    flush_list_on_release(s)
+    out
 }
 
-pub fn SourceList.len<T: std.Portable>(s: SourceList<T>) -> u64 fails { CollectionError } {
-    s.lock.with_lock { mut st =>
+pub fn SourceList.len<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> u64 fails { CollectionError } {
+    let n: u64 = s.lock.with_lock { mut st =>
         st.items.len()
     }?
+    flush_list_on_release(s)
+    n
 }
 
-pub fn SourceList.is_empty<T: std.Portable>(s: SourceList<T>) -> bool fails { CollectionError } {
+pub fn SourceList.is_empty<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> bool fails { CollectionError } {
     s.len()? == 0
 }
 
-pub fn SourceList.version<T: std.Portable>(s: SourceList<T>) -> u64 fails { CollectionError } {
-    s.lock.with_lock { mut st =>
+pub fn SourceList.version<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> u64 fails { CollectionError } {
+    let ver: u64 = s.lock.with_lock { mut st =>
         st.version
     }?
+    flush_list_on_release(s)
+    ver
 }
 
 pub fn SourceList.get<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64) -> Option<T> fails { CollectionError } {
@@ -447,16 +487,19 @@ pub fn SourceList.get<T: std.Clone + std.Portable + std.Storable>(s: SourceList<
         let n: u64 = st.items.len()
         if index < n { .Some(clone_detached(st.items[index])) } else { .None }
     }?
+    flush_list_on_release(s)
     match found {
         .Some(v) => .Some(clone_detached(v))
         .None => .None
     }
 }
 
-pub fn SourceList.contains<T: std.Eq + std.Portable>(s: SourceList<T>, item: T) -> bool fails { CollectionError } {
-    s.lock.with_lock { mut st =>
+pub fn SourceList.contains<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: SourceList<T>, item: T) -> bool fails { CollectionError } {
+    let hit: bool = s.lock.with_lock { mut st =>
         st.items.contains(item)
     }?
+    flush_list_on_release(s)
+    hit
 }
 
 /// Runs reader against the backing slice without cloning. Re-entry fails NestedUpdate.
@@ -686,10 +729,11 @@ pub linear struct ListNotificationSuspension<T> {
     priv source: SourceList<T>
 }
 
-pub fn SourceList.suspend_notifications<T: std.Clone + std.Portable>(s: SourceList<T>) -> ListNotificationSuspension<T> fails { CollectionError } {
+pub fn SourceList.suspend_notifications<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> ListNotificationSuspension<T> fails { CollectionError } {
     s.lock.with_lock { mut st =>
         st.suspend_depth = std.u64.saturating_add(st.suspend_depth, 1)
     }?
+    flush_list_on_release(s)
     ListNotificationSuspension { source: s.share() }
 }
 
@@ -714,7 +758,7 @@ priv fn resume_list_source<T: std.Clone + std.Portable + std.Storable>(s: Source
         }?
     }
     match locked_res {
-        .Ok(_) => {}
+        .Ok(_) => flush_list_on_release(s)
         .Err(.NestedUpdate) | .Err(.Contended) => {
             let _p: u64 = s.pending_resumes.with { p => p.value.fetch_add(1, .SeqCst) }
             s.lock.request_release()
@@ -798,6 +842,7 @@ pub fn SourceList.connect<T: std.Clone + std.Portable + std.Storable>(s: SourceL
             fail err
         }
     }
+    flush_list_on_release(s)
     let snap_opt: Option<ChangeSet<ListChange<T>>> = if items.is_empty() {
         .None
     } else {
@@ -836,6 +881,7 @@ pub fn SourceList.connect_with_hooks<T: std.Clone + std.Portable + std.Storable>
             fail err
         }
     }
+    flush_list_on_release(s)
     after_snapshot()
     let snap_opt: Option<ChangeSet<ListChange<T>>> = if items.is_empty() {
         .None
@@ -850,15 +896,19 @@ pub fn SourceList.connect_with_hooks<T: std.Clone + std.Portable + std.Storable>
     }
 }
 
-pub fn SourceList.changes<T: std.Portable>(s: SourceList<T>) -> ListChangesPipe<T> {
-    ListChangesPipe { mailbox: s.changes.subscribe() }
+pub fn SourceList.changes<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> ListChangesPipe<T> {
+    let pipe: ListChangesPipe<T> = ListChangesPipe { mailbox: s.changes.subscribe() }
+    flush_list_on_release(s)
+    move pipe
 }
 
-pub fn SourceList.preview<T: std.Portable>(s: SourceList<T>) -> ListPreviewPipe<T> {
-    ListPreviewPipe { mailbox: s.preview.subscribe() }
+pub fn SourceList.preview<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> ListPreviewPipe<T> {
+    let pipe: ListPreviewPipe<T> = ListPreviewPipe { mailbox: s.preview.subscribe() }
+    flush_list_on_release(s)
+    move pipe
 }
 
-pub fn SourceList.count_changed<T: std.Portable>(s: SourceList<T>) -> CountChangedPipe fails { CollectionError } {
+pub fn SourceList.count_changed<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> CountChangedPipe fails { CollectionError } {
     let mailbox: DeliveryMailbox<VersionedCount> = s.count_changed.subscribe()
     let snap_res: Result<(u64, u64), CollectionError> = try {
         s.lock.with_lock { mut st =>
@@ -872,5 +922,6 @@ pub fn SourceList.count_changed<T: std.Portable>(s: SourceList<T>) -> CountChang
             fail err
         }
     }
+    flush_list_on_release(s)
     CountChangedPipe.new(move mailbox, ver, count)
 }

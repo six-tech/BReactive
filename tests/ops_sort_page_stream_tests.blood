@@ -622,7 +622,11 @@ test "cache_page_virtualize_and_sorted_windows" {
     let kv: CacheVirtualKeyedPipe<CacheConnection<u64, SortRow>, u64, SortRow> = top_keyed(
         move wc2,
         2,
-    )
+    ) catch { e => {
+        CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
+        SourceCache.close(move cache)
+        fail e
+    } }
     let p_res: Vec<KeyedPageChangeSet<u64, SortRow>> = kp.poll_responses() catch { e => {
         CacheConnection.close(CachePageKeyedPipe.into_upstream(move kp))
         CacheConnection.close(CacheVirtualKeyedPipe.into_upstream(move kv))

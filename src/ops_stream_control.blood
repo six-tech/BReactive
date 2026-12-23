@@ -563,6 +563,16 @@ pub fn MonitorStatusPipe.poll<P: ChangePipe<C> + ?Discard, C>(mut s: MonitorStat
     out
 }
 
+impl<P: ChangePipe<C> + ?Discard, C> ValuePipe<StreamStatus> for MonitorStatusPipe<P, C> {
+    fn has_pending(s: MonitorStatusPipe<P, C>) -> bool {
+        MonitorStatusPipe.has_pending(s)
+    }
+
+    fn poll_values(mut s: MonitorStatusPipe<P, C>) -> Vec<StreamStatus> fails { ReactiveError } {
+        MonitorStatusPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
 /// Generic ChangePipe suppressing batches until the first non-empty batch.
 @derive(Copy)
 pub struct DeferUntilLoadedPipe<P, C> {
@@ -573,6 +583,11 @@ pub struct DeferUntilLoadedPipe<P, C> {
 
 pub fn defer_until_loaded<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> DeferUntilLoadedPipe<P, C> {
     DeferUntilLoadedPipe { upstream: move upstream, state: DeferUntilLoaded.new(), _tag: 0 }
+}
+
+pub fn DeferUntilLoadedPipe.into_upstream<P: ?Discard, C>(move s: DeferUntilLoadedPipe<P, C>) -> P {
+    let DeferUntilLoadedPipe { upstream, state: _st, _tag: _t } = s
+    move upstream
 }
 
 pub fn DeferUntilLoadedPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: DeferUntilLoadedPipe<P, C>) -> bool {
@@ -612,6 +627,11 @@ pub struct SkipInitialPipe<P, C> {
 
 pub fn skip_initial<P: ChangePipe<C> + ?Discard, C>(move upstream: P) -> SkipInitialPipe<P, C> {
     SkipInitialPipe { upstream: move upstream, state: SkipInitial.new(), _tag: 0 }
+}
+
+pub fn SkipInitialPipe.into_upstream<P: ?Discard, C>(move s: SkipInitialPipe<P, C>) -> P {
+    let SkipInitialPipe { upstream, state: _st, _tag: _t } = s
+    move upstream
 }
 
 pub fn SkipInitialPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: SkipInitialPipe<P, C>) -> bool {
@@ -677,6 +697,17 @@ pub fn BufferInitialPipe.close<P: ?Discard, C>(mut s: BufferInitialPipe<P, C>) n
     s.state.close()
 }
 
+pub fn BufferInitialPipe.into_upstream<P: ?Discard, C>(move s: BufferInitialPipe<P, C>) -> P {
+    let BufferInitialPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn BufferInitialPipe.close_into_upstream<P: ?Discard, C>(move s: BufferInitialPipe<P, C>) -> P needs { Scheduler } {
+    let BufferInitialPipe { upstream, state } = s
+    state.close()
+    move upstream
+}
+
 /// Generic ChangePipe batching non-empty changes into window_ns windows on service Scheduler.
 pub struct BatchTimedPipe<P, C> {
     priv upstream: P
@@ -717,6 +748,17 @@ pub fn BatchTimedPipe.close<P: ?Discard, C>(mut s: BatchTimedPipe<P, C>) needs {
     s.state.close()
 }
 
+pub fn BatchTimedPipe.into_upstream<P: ?Discard, C>(move s: BatchTimedPipe<P, C>) -> P {
+    let BatchTimedPipe { upstream, state: _st } = s
+    move upstream
+}
+
+pub fn BatchTimedPipe.close_into_upstream<P: ?Discard, C>(move s: BatchTimedPipe<P, C>) -> P needs { Scheduler } {
+    let BatchTimedPipe { upstream, state } = s
+    state.close()
+    move upstream
+}
+
 /// Generic ChangePipe accumulating changes until at least threshold changes are buffered.
 pub struct BatchCountPipe<P, C> {
     priv upstream: P
@@ -725,6 +767,11 @@ pub struct BatchCountPipe<P, C> {
 
 pub fn batch_count<P: ChangePipe<C> + ?Discard, C>(move upstream: P, threshold: u64) -> BatchCountPipe<P, C> {
     BatchCountPipe { upstream: move upstream, state: BatchCount.new<C>(threshold) }
+}
+
+pub fn BatchCountPipe.into_upstream<P: ?Discard, C>(move s: BatchCountPipe<P, C>) -> P {
+    let BatchCountPipe { upstream, state: _st } = s
+    move upstream
 }
 
 pub fn BatchCountPipe.has_pending<P: ChangePipe<C> + ?Discard, C>(s: BatchCountPipe<P, C>) -> bool {
@@ -809,7 +856,14 @@ pub fn BatchIfPipe.poll<P: ChangePipe<C> + ?Discard, V: ValuePipe<bool> + ?Disca
 ) -> Vec<ChangeSet<C>> needs { Scheduler } fails { CollectionError } {
     let out: Vec<ChangeSet<C>> = []
     if ValuePipe.has_pending(s.pause_pipe) {
-        let flags: Vec<bool> = try { ValuePipe.poll_values(mut s.pause_pipe)? } catch { _ => fail .Disposed }
+        let flags: Vec<bool> = ValuePipe.poll_values(mut s.pause_pipe) catch {
+            err => match err {
+                .Poisoned => fail .Poisoned
+                .Cycle => fail .NestedUpdate
+                .Disposed => fail .Disposed
+                .External(_) => fail .Poisoned
+            }
+        }
         for flag in move flags {
             if s.state.set_paused(flag) is .Some(flushed) {
                 out.push(move flushed)

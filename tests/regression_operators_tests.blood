@@ -1,0 +1,1536 @@
+namespace breactive
+
+// ============================================================================
+// Regression & Feature Tests for Worker 1D Operators
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct RegOpItem {
+    id: u64
+    group: u64
+    score: u64
+    index: u64
+}
+
+impl IndexAware for RegOpItem {
+    fn set_index(mut s: RegOpItem, index: u64) {
+        s.index = index
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct RegInlineVm {
+    id: u64
+    score: u64
+    updates: u64
+}
+
+@derive(Copy)
+priv struct RegGroupMod {
+    divisor: u64
+}
+
+impl KeySelector<u64, u64> for RegGroupMod {
+    fn key(s: RegGroupMod, item: u64) -> u64 {
+        item / s.divisor
+    }
+}
+
+@derive(Copy)
+priv struct RegOpItemScoreSel {}
+
+impl KeySelector<RegOpItem, u64> for RegOpItemScoreSel {
+    fn key(_s: RegOpItemScoreSel, item: RegOpItem) -> u64 {
+        item.score
+    }
+}
+
+@derive(Copy)
+priv struct RegKeyedGroupSel {
+    use_key_parity: bool
+}
+
+impl CacheKeyedGroupSelector<u64, RegOpItem, u64> for RegKeyedGroupSel {
+    fn group_key(s: RegKeyedGroupSel, item: RegOpItem, key: u64) -> u64 {
+        if s.use_key_parity {
+            key % 2
+        } else {
+            item.group
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RegAscU64Cmp {}
+
+impl Comparer<u64> for RegAscU64Cmp {
+    fn cmp_items(_s: RegAscU64Cmp, a: u64, b: u64) -> Ordering {
+        a.cmp(b)
+    }
+}
+
+@derive(Copy)
+priv struct RegDescU64Cmp {}
+
+impl Comparer<u64> for RegDescU64Cmp {
+    fn cmp_items(_s: RegDescU64Cmp, a: u64, b: u64) -> Ordering {
+        b.cmp(a)
+    }
+}
+
+@derive(Copy)
+priv struct RegFlexItemCmp {
+    desc: bool
+}
+
+impl Comparer<RegOpItem> for RegFlexItemCmp {
+    fn cmp_items(s: RegFlexItemCmp, a: RegOpItem, b: RegOpItem) -> Ordering {
+        if s.desc { b.score.cmp(a.score) } else { a.score.cmp(b.score) }
+    }
+}
+
+@derive(Copy)
+priv struct RegMinPred {
+    min: u64
+}
+
+impl Predicate<u64> for RegMinPred {
+    fn matches(s: RegMinPred, item: u64) -> bool {
+        item >= s.min
+    }
+}
+
+@derive(Copy)
+priv struct RegStateMinPred {}
+
+impl StatePredicate<u64, u64> for RegStateMinPred {
+    fn matches_state(_s: RegStateMinPred, state: u64, item: u64) -> bool {
+        item >= state
+    }
+}
+
+@derive(Copy)
+priv struct RegEvenDoubleOptMapper {}
+
+impl OwnedMapper<u64, Option<u64>> for RegEvenDoubleOptMapper {
+    fn map_owned(_s: RegEvenDoubleOptMapper, item: u64) -> Option<u64> {
+        if item % 2 == 0 { .Some(item * 2) } else { .None }
+    }
+}
+
+@derive(Copy)
+priv struct RegInlineCreate {}
+
+impl OwnedMapper<RegOpItem, RegInlineVm> for RegInlineCreate {
+    fn map_owned(_s: RegInlineCreate, item: RegOpItem) -> RegInlineVm {
+        RegInlineVm { id: item.id, score: item.score, updates: 0 }
+    }
+}
+
+@derive(Copy)
+priv struct RegInlineUpdate {}
+
+impl InlineUpdater<RegInlineVm, RegOpItem> for RegInlineUpdate {
+    fn update_inline(_s: RegInlineUpdate, target: RegInlineVm, item: RegOpItem) -> RegInlineVm {
+        RegInlineVm { id: target.id, score: item.score, updates: target.updates + 1 }
+    }
+}
+
+@derive(Copy)
+priv struct RegNonZeroFallible {}
+
+impl FallibleMapper<u64, u64, str> for RegNonZeroFallible {
+    fn try_map(_s: RegNonZeroFallible, item: u64) -> Result<u64, str> {
+        if item == 0 { .Err("zero") } else { .Ok(item * 10) }
+    }
+}
+
+@derive(Copy)
+priv struct RegAddKeyMapper {}
+
+impl KeyedMapper<u64, u64, u64> for RegAddKeyMapper {
+    fn map_with_key(_s: RegAddKeyMapper, item: u64, key: u64) -> u64 {
+        key * 100 + item
+    }
+}
+
+@derive(Copy)
+priv struct RegPrevDeltaMapper {}
+
+impl PreviousMapper<u64, u64, u64> for RegPrevDeltaMapper {
+    fn map_with_previous(_s: RegPrevDeltaMapper, cur: u64, prev: Option<u64>, key: u64) -> u64 {
+        let p: u64 = prev ?? 0
+        key * 1000 + cur + p
+    }
+}
+
+@derive(Copy)
+priv struct RegAllKeyedPred {}
+
+impl KeyedPredicate<u64, u64> for RegAllKeyedPred {
+    fn matches_keyed(_s: RegAllKeyedPred, _item: u64, _key: u64) -> bool {
+        true
+    }
+}
+
+@derive(Copy)
+priv struct RegSmallDeltaPred {}
+
+impl UpdatePredicate<u64> for RegSmallDeltaPred {
+    fn matches_update(_s: RegSmallDeltaPred, cur: u64, prev: u64) -> bool {
+        let diff: u64 = if cur >= prev { cur - prev } else { prev - cur }
+        diff < 5
+    }
+}
+
+@derive(Copy)
+priv struct RegExpandTwo {}
+
+impl OwnedMapper<u64, Vec<u64>> for RegExpandTwo {
+    fn map_owned(_s: RegExpandTwo, item: u64) -> Vec<u64> {
+        [item, item + 100]
+    }
+}
+
+@derive(Copy)
+priv struct RegTimesThree {}
+
+impl OwnedMapper<u64, u64> for RegTimesThree {
+    fn map_owned(_s: RegTimesThree, item: u64) -> u64 {
+        item * 3
+    }
+}
+
+@derive(Copy)
+priv struct RegConstU64 {
+    val: u64
+}
+
+impl ValueSupplier<u64> for RegConstU64 {
+    fn supply(s: RegConstU64) -> u64 {
+        s.val
+    }
+}
+
+@derive(Copy)
+priv struct RegConstOptU64 {
+    val: Option<u64>
+}
+
+impl ValueSupplier<Option<u64>> for RegConstOptU64 {
+    fn supply(s: RegConstOptU64) -> Option<u64> {
+        s.val
+    }
+}
+
+priv struct RegConstStr {
+    val: str
+}
+
+impl ValueSupplier<str> for RegConstStr {
+    fn supply(s: RegConstStr) -> str {
+        s.val.clone()
+    }
+}
+
+@derive(Copy)
+priv struct RegQueryLenMapper {}
+
+impl OwnedMapper<Vec<u64>, u64> for RegQueryLenMapper {
+    fn map_owned(_s: RegQueryLenMapper, items: Vec<u64>) -> u64 {
+        items.len()
+    }
+}
+
+@derive(Copy)
+priv struct RegCacheQuerySumMapper {}
+
+impl OwnedMapper<CacheQuery<u64, u64>, u64> for RegCacheQuerySumMapper {
+    fn map_owned(_s: RegCacheQuerySumMapper, q: CacheQuery<u64, u64>) -> u64 {
+        let total: u64 = 0
+        for v in q.items() {
+            total += v
+        }
+        total
+    }
+}
+
+/// Simple in-memory ValuePipe<T> queue for driving reactive stream-driven operators in tests.
+priv struct RegQueuePipe<T> {
+    items: Vec<T>
+}
+
+priv fn reg_queue<T>() -> RegQueuePipe<T> {
+    RegQueuePipe { items: [] }
+}
+
+priv fn reg_queue_push<T>(mut q: RegQueuePipe<T>, move item: T) {
+    q.items.push(move item)
+}
+
+impl<T: std.Storable> ValuePipe<T> for RegQueuePipe<T> {
+    fn has_pending(s: RegQueuePipe<T>) -> bool {
+        !s.items.is_empty()
+    }
+    fn poll_values(mut s: RegQueuePipe<T>) -> Vec<T> fails { ReactiveError } {
+        std.mem.take(mut s.items)
+    }
+}
+
+priv fn reg_u64_id(x: u64) -> u64 { x }
+priv fn reg_u64_div10(x: u64) -> u64 { x / 10 }
+priv fn reg_u64_to_i64(x: u64) -> i64 { x.to_i64() }
+priv fn reg_keyed_group_fn(item: RegOpItem, key: u64) -> u64 { item.group + key * 100 }
+priv fn reg_dest_key_fn(src_key: u64, item: u64) -> u64 { src_key * 10 + (item % 10) }
+
+priv fn reg_poll_list_via_trait<T, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut p: P,
+) -> Result<Vec<ChangeSet<ListChange<T>>>, CollectionError> {
+    try {
+        assert ChangePipe.has_pending(p)
+        ChangePipe.poll_changes(mut p)?
+    }
+}
+
+priv fn reg_poll_cache_via_trait<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut p: P,
+) -> Result<Vec<ChangeSet<CacheChange<K, T>>>, CollectionError> {
+    try {
+        assert ChangePipe.has_pending(p)
+        ChangePipe.poll_changes(mut p)?
+    }
+}
+
+priv fn reg_poll_value_via_trait<T, P: ?Discard + ValuePipe<T>>(
+    mut p: P,
+) -> Result<Vec<T>, ReactiveError> {
+    try {
+        assert ValuePipe.has_pending(p)
+        ValuePipe.poll_values(mut p)?
+    }
+}
+
+priv fn reg_poll_list_bind<T: std.Clone + std.Storable, P: ?Discard + ChangePipe<ListChange<T>>>(
+    mut b: ListBindToVec<P, T>,
+) -> Result<u64, CollectionError> {
+    try { b.poll()? }
+}
+
+priv fn reg_poll_cache_bind<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
+    mut b: CacheBindToVec<P, K, T>,
+) -> Result<u64, CollectionError> {
+    try { b.poll()? }
+}
+
+// ============================================================================
+// 1. ops_group: Bug #16, A1 ListChange, coalescing, LiveListGroupStream,
+//    ListGroupBy, group_with_key, regroup_all, regrouper pipes, group_dynamic
+// ============================================================================
+
+test "reg: Bug #16 CacheGroup and ListGroup preserve final inner Remove when group empties" {
+    let cg: CacheGroup<u64, u64, u64> = CacheGroup.new()
+    let _o1 = cg.apply(ChangeSet.new([
+        .Add { key: 1, current: 10u64, current_index: .Some(0) },
+    ], 1)) { x => x / 10 }
+    let _m1 = cg.drain_member_batches()
+
+    // Removing the only item empties group 1: outer emits Remove AND inner must still emit Remove!
+    let o2 = cg.apply(ChangeSet.new([
+        .Remove { key: 1, previous: 10u64, previous_index: .Some(0) },
+    ], 2)) { x => x / 10 }
+    assert o2.len() == 1
+    assert o2.changes[0] is .Remove { key: 1, .. }
+    let m2 = cg.drain_member_batches()
+    assert m2.len() == 1
+    assert m2[0].group_key == 1
+    assert m2[0].batch.changes == [.Remove { key: 1, previous: 10u64, previous_index: .Some(0) }]
+
+    // Same for ListGroup (and verify A1 ListChange outer output + AddRange/RemoveRange inner coalescing).
+    let lg: ListGroup<u64, u64> = ListGroup.new()
+    let lo1: ChangeSet<ListChange<LiveListGroup<u64, u64>>> = lg.apply(ChangeSet.new([
+        .AddRange { index: 0, items: [10u64, 11u64, 12u64] },
+    ], 1)) { x => x / 10 }
+    assert lo1.len() == 1
+    assert lo1.changes[0] is .Add { index: 0, .. }
+    let lm1 = lg.drain_member_batches()
+    assert lm1.len() == 1
+    assert lm1[0].batch.changes == [.AddRange { index: 0, items: [10u64, 11u64, 12u64] }]
+
+    let lo2: ChangeSet<ListChange<LiveListGroup<u64, u64>>> = lg.apply(ChangeSet.new([
+        .RemoveRange { index: 0, old: [10u64, 11u64, 12u64] },
+    ], 2)) { x => x / 10 }
+    assert lo2.len() == 1
+    assert lo2.changes[0] is .Remove { index: 0, .. }
+    let lm2 = lg.drain_member_batches()
+    assert lm2.len() == 1
+    assert lm2[0].group_key == 1
+    assert lm2[0].batch.changes == [.RemoveRange { index: 0, old: [10u64, 11u64, 12u64] }]
+}
+
+test "reg: LiveListGroupStream, ListGroupBy, and ListGroupByPipe" {
+    let gs: LiveListGroupStream<u64, u64> = LiveListGroupStream.new<u64, u64>(1, 7)
+    let gs_res: Result<(), CollectionError> = try {
+        let _b: ChangeSet<ListChange<u64>> = gs.apply_batch([.AddRange { index: 0, items: [70u64, 71u64] }])?
+        let cnt: u64 = gs.count()?
+        assert cnt == 2
+        let conn: ListConnection<u64> = gs.connect()?
+        let poll_res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try { ChangePipe.poll_changes(mut conn)? }
+        conn.close()
+        let batches: Vec<ChangeSet<ListChange<u64>>> = poll_res?
+        assert !batches.is_empty()
+    }
+    gs.close()
+    gs_res?
+
+    let src: SourceList<u64> = SourceList.new<u64>([20u64, 10u64, 21u64])
+    let conn_res: Result<ListConnection<u64>, CollectionError> = try { src.connect()? }
+    match move conn_res {
+        .Ok(conn) => {
+            let p = list_group_by_fn(move conn, reg_u64_div10)
+            let pr: Result<Vec<ChangeSet<ListChange<RayGroup<u64, u64>>>>, CollectionError> = reg_poll_list_via_trait(mut p)
+            ListGroupByPipe.into_upstream(move p).close()
+            src.close()
+            let batches = pr?
+            let groups: Vec<RayGroup<u64, u64>> = []
+            for b in move batches {
+                apply_list_changes(mut groups, b.changes.view_of())
+            }
+            assert groups.len() == 2
+            assert groups[0].key == 1 && groups[0].items == [10u64]
+            assert groups[1].key == 2 && groups[1].items == [20u64, 21u64]
+        }
+        .Err(e) => {
+            src.close()
+            fail e
+        }
+    }
+}
+
+test "reg: group_with_key, group_immutable_with_key, regroup_all, and regrouper pipes" {
+    let cache: SourceCache<u64, RegOpItem> = SourceCache.new<u64, RegOpItem>()
+    let setup_res: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, RegOpItem { id: 1, group: 2, score: 10, index: 0 })?
+        let _b = cache.add_or_update_key(2, RegOpItem { id: 2, group: 2, score: 20, index: 0 })?
+    }
+    let c1_res: Result<CacheConnection<u64, RegOpItem>, CollectionError> = try { cache.connect()? }
+    let c2_res: Result<CacheConnection<u64, RegOpItem>, CollectionError> = try { cache.connect()? }
+    let mut_ok: bool = match (move c1_res, move c2_res) {
+        (.Ok(c1), .Ok(c2)) => {
+            let gp = group_with_key_fn(move c1, reg_keyed_group_fn)
+            let gip = group_immutable_with_key_fn(move c2, reg_keyed_group_fn)
+            let r1: Result<Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, RegOpItem, u64>>>>, CollectionError> = reg_poll_cache_via_trait(mut gp)
+            let r2: Result<Vec<ChangeSet<CacheChange<u64, ImmutableCacheGroup<u64, RegOpItem, u64>>>>, CollectionError> = reg_poll_cache_via_trait(mut gip)
+            CacheGroupWithKeyPipe.into_upstream(move gp).close()
+            CacheImmutableGroupWithKeyPipe.into_upstream(move gip).close()
+            match (move r1, move r2) {
+                (.Ok(out1), .Ok(out2)) => out1[0].len() == 2 && out2[0].len() == 2
+                _ => false
+            }
+        }
+        (.Ok(c1), .Err(_)) => { c1.close(); false }
+        (.Err(_), .Ok(c2)) => { c2.close(); false }
+        (.Err(_), .Err(_)) => false
+    }
+    cache.close()
+    setup_res?
+    assert mut_ok
+
+    // regroup_all on ListGroup, ImmutableCacheGrouper, ImmutableListGrouper
+    let lg: ListGroup<u64, u64> = ListGroup.new()
+    let _li = lg.apply(ChangeSet.new([.AddRange { index: 0, items: [10u64, 20u64] }], 1)) { x => x / 10 }
+    let lr = lg.regroup_all { _x => 0u64 }
+    assert lg.group_count() == 1
+    assert !lr.is_empty()
+
+    let ic: ImmutableCacheGrouper<u64, u64, u64> = ImmutableCacheGrouper.new()
+    let _ici = ic.apply(ChangeSet.new([
+        .Add { key: 1, current: 10u64, current_index: .Some(0) },
+        .Add { key: 2, current: 20u64, current_index: .Some(1) },
+    ], 1)) { x => x / 10 }
+    let icr = ic.regroup_all { _x => 9u64 }
+    assert !icr.is_empty()
+
+    let il: ImmutableListGrouper<u64, u64> = ImmutableListGrouper.new()
+    let _ili = il.apply(ChangeSet.new([.AddRange { index: 0, items: [10u64, 20u64] }], 1)) { x => x / 10 }
+    let ilr = il.regroup_all { _x => 5u64 }
+    assert !ilr.is_empty()
+
+    // Stream-driven regrouper pipes
+    let list: SourceList<u64> = SourceList.new<u64>([10u64, 20u64])
+    let lc1_res: Result<ListConnection<u64>, CollectionError> = try { list.connect()? }
+    let lc2_res: Result<ListConnection<u64>, CollectionError> = try { list.connect()? }
+    let reg_ok: bool = match (move lc1_res, move lc2_res) {
+        (.Ok(lc1), .Ok(lc2)) => {
+            let rp1 = list_group_with_regrouper(move lc1, RegGroupMod { divisor: 10 }, reg_queue<u64>())
+            let rp2 = list_group_immutable_with_regrouper(move lc2, RegGroupMod { divisor: 10 }, reg_queue<u64>())
+            let r1: Result<Vec<ChangeSet<ListChange<LiveListGroup<u64, u64>>>>, CollectionError> = reg_poll_list_via_trait(mut rp1)
+            let r2: Result<Vec<ChangeSet<ListChange<ImmutableListGroup<u64, u64>>>>, CollectionError> = reg_poll_list_via_trait(mut rp2)
+            let (u1, _t1) = ListGroupRegrouperPipe.into_parts(move rp1)
+            let (u2, _t2) = ImmutableListGroupRegrouperPipe.into_parts(move rp2)
+            u1.close()
+            u2.close()
+            r1.is_ok() && r2.is_ok()
+        }
+        (.Ok(lc1), .Err(_)) => { lc1.close(); false }
+        (.Err(_), .Ok(lc2)) => { lc2.close(); false }
+        (.Err(_), .Err(_)) => false
+    }
+    list.close()
+    assert reg_ok
+}
+
+test "reg: UngroupedCacheState and DynamicLiveCacheGroupState / group_dynamic" {
+    let cache: SourceCache<u64, RegOpItem> = SourceCache.new<u64, RegOpItem>()
+    let setup_res: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, RegOpItem { id: 1, group: 10, score: 1, index: 0 })?
+        let _b = cache.add_or_update_key(2, RegOpItem { id: 2, group: 10, score: 2, index: 0 })?
+    }
+    let conn_res: Result<CacheConnection<u64, RegOpItem>, CollectionError> = try { cache.connect()? }
+    let dyn_ok: bool = match move conn_res {
+        .Ok(conn) => {
+            let sels: RegQueuePipe<RegKeyedGroupSel> = reg_queue()
+            let dyn_p = group_dynamic(move conn, move sels)
+            let b0_res: Result<Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, RegOpItem, u64>>>>, CollectionError> = try {
+                CacheDynamicGroupPipe.poll(mut dyn_p)?
+            }
+            let (u_back, sels2) = CacheDynamicGroupPipe.into_parts(move dyn_p)
+            u_back.close()
+            let empty_before: bool = match move b0_res {
+                .Ok(v) => v.is_empty()
+                .Err(_) => false
+            }
+            let conn2_res: Result<CacheConnection<u64, RegOpItem>, CollectionError> = try { cache.connect()? }
+            match move conn2_res {
+                .Ok(conn2) => {
+                    reg_queue_push(mut sels2, RegKeyedGroupSel { use_key_parity: false })
+                    let dp = group_dynamic_with_regrouper(move conn2, move sels2, reg_queue<u64>())
+                    let b1_res: Result<Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, RegOpItem, u64>>>>, CollectionError> = reg_poll_cache_via_trait(mut dp)
+                    let (u2, _s2, _r2) = CacheDynamicGroupWithRegrouperPipe.into_parts(move dp)
+                    u2.close()
+                    match move b1_res {
+                        .Ok(b1) => empty_before && b1.len() == 1 && b1[0].len() == 1
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+    cache.close()
+    setup_res?
+    assert dyn_ok
+
+    // Direct DynamicLiveCacheGroupState selector switch
+    let st: DynamicLiveCacheGroupState<u64, RegOpItem, u64, RegKeyedGroupSel> = DynamicLiveCacheGroupState.new()
+    let e0 = st.apply_source(ChangeSet.new([
+        .Add { key: 1, current: RegOpItem { id: 1, group: 10, score: 1, index: 0 }, current_index: .Some(0) },
+        .Add { key: 2, current: RegOpItem { id: 2, group: 10, score: 2, index: 1 }, current_index: .Some(1) },
+    ], 1))
+    assert e0.is_empty()
+    let e1 = st.apply_selector(RegKeyedGroupSel { use_key_parity: false })
+    assert e1.len() == 1 && st.group_count() == 1
+    let e2 = st.apply_selector(RegKeyedGroupSel { use_key_parity: true })
+    assert !e2.is_empty() && st.group_count() == 2
+}
+
+// ============================================================================
+// 2. ops_filter: ChangePipe impls, where_reasons_are*, suppress_refresh,
+//    ignore_same_value_update, ignore/include_updates_when, immutable pipes,
+//    FilterRestart buffering & Layer B FilterOnObservablePipes
+// ============================================================================
+
+test "reg: ops_filter ChangePipe impls and reason/update/immutable filter pipes" {
+    let list: SourceList<u64> = SourceList.new<u64>([1u64, 4u64, 6u64])
+
+    if try { list.connect()? } is .Ok(c1) {
+        let sq: RegQueuePipe<u64> = reg_queue()
+        reg_queue_push(mut sq, 3u64)
+        let p_state = ListFilterWithStatePipe.new(move c1, move sq, RegStateMinPred {})
+        let r1: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut p_state)
+        let (u1, _q1) = ListFilterWithStatePipe.into_parts(move p_state)
+        u1.close()
+        assert match move r1 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+
+    if try { list.connect()? } is .Ok(c2) {
+        let pq: RegQueuePipe<RegMinPred> = reg_queue()
+        reg_queue_push(mut pq, RegMinPred { min: 4 })
+        let p_dyn = ListFilterDynamicPipe.new(move c2, move pq)
+        let r2: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut p_dyn)
+        ListFilterDynamicPipe.into_upstream(move p_dyn).close()
+        assert match move r2 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+
+    if try { list.connect()? } is .Ok(c3) {
+        let p_fm = ListFilterMapPipe.new(move c3, RegEvenDoubleOptMapper {})
+        let r3: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut p_fm)
+        ListFilterMapPipe.into_upstream(move p_fm).close()
+        assert match move r3 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+
+    if try { list.connect()? } is .Ok(c4) {
+        let p_sr = suppress_list_refresh(move c4)
+        let _init: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut p_sr)
+        let _rf: Result<ChangeSet<ListChange<u64>>, CollectionError> = try { list.refresh(0)? }
+        let r_after: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try { ListWhereReasonsPipe.poll(mut p_sr)? }
+        ListWhereReasonsPipe.into_upstream(move p_sr).close()
+        assert match move r_after { .Ok(v) => v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+
+    if try { list.connect()? } is .Ok(c5) {
+        let p_only = list_where_reasons_are(move c5, [.AddRange, .Add])
+        let r5: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut p_only)
+        ListWhereReasonsPipe.into_upstream(move p_only).close()
+        assert match move r5 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+
+    if try { list.connect()? } is .Ok(c6) {
+        let p_not = list_where_reasons_are_not(move c6, [.AddRange, .Add])
+        let r6: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try { ListWhereReasonsPipe.poll(mut p_not)? }
+        ListWhereReasonsPipe.into_upstream(move p_not).close()
+        assert match move r6 { .Ok(v) => v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+
+    if try { list.connect()? } is .Ok(c7) {
+        let p_imm = filter_immutable_list(move c7, RegMinPred { min: 4 })
+        let r7: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut p_imm)
+        ListFilterImmutablePipe.into_upstream(move p_imm).close()
+        assert match move r7 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        list.close()
+        assert false
+        return
+    }
+    list.close()
+
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, 10u64)?
+        let _b = cache.add_or_update_key(2, 20u64)?
+    }
+    if try { cache.connect()? } is .Ok(cc1) {
+        let p_same = ignore_same_value_update(move cc1)
+        let _init: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p_same)
+        let _u1: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.add_or_update_key(1, 10u64)? }
+        let r_same: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheIgnoreSameValueUpdatePipe.poll(mut p_same)? }
+        let _u2: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.add_or_update_key(1, 12u64)? }
+        let r_diff: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheIgnoreSameValueUpdatePipe.poll(mut p_same)? }
+        CacheIgnoreSameValueUpdatePipe.into_upstream(move p_same).close()
+        assert match move r_same { .Ok(v) => v.is_empty(), .Err(_) => false }
+        assert match move r_diff { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+
+    if try { cache.connect()? } is .Ok(cc2) {
+        let p_ign = ignore_updates_when(move cc2, RegSmallDeltaPred {})
+        let _i0: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p_ign)
+        let _sm: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.add_or_update_key(1, 13u64)? }
+        let r_sm: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheIgnoreUpdatesWhenPipe.poll(mut p_ign)? }
+        let _bg: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.add_or_update_key(1, 50u64)? }
+        let r_bg: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheIgnoreUpdatesWhenPipe.poll(mut p_ign)? }
+        CacheIgnoreUpdatesWhenPipe.into_upstream(move p_ign).close()
+        assert match move r_sm { .Ok(v) => v.is_empty(), .Err(_) => false }
+        assert match move r_bg { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+
+    if try { cache.connect()? } is .Ok(cc3) {
+        let p_inc = include_updates_when(move cc3, RegSmallDeltaPred {})
+        let _j0: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p_inc)
+        let _bg2: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.add_or_update_key(1, 90u64)? }
+        let r_inc: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheIncludeUpdatesWhenPipe.poll(mut p_inc)? }
+        CacheIncludeUpdatesWhenPipe.into_upstream(move p_inc).close()
+        assert match move r_inc { .Ok(v) => v.is_empty(), .Err(_) => false }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+
+    if try { cache.connect()? } is .Ok(cc4) {
+        let p_csup = suppress_cache_refresh(move cc4)
+        let _cs0: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p_csup)
+        let _crf: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.refresh_key(1)? }
+        let r_cs: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheWhereReasonsPipe.poll(mut p_csup)? }
+        CacheWhereReasonsPipe.into_upstream(move p_csup).close()
+        assert match move r_cs { .Ok(v) => v.is_empty(), .Err(_) => false }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+
+    if try { cache.connect()? } is .Ok(cc5) {
+        let p_cimm = filter_immutable_cache(move cc5, RegMinPred { min: 20 })
+        let r_ci: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p_cimm)
+        CacheFilterImmutablePipe.into_upstream(move p_cimm).close()
+        assert match move r_ci { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+    cache.close()
+    sres?
+}
+
+test "reg: FilterRestart buffering and Layer B FilterOnObservablePipes" {
+    let cf: CacheFilterOnObservable<u64, u64> = CacheFilterOnObservable.new()
+    let g1: u64 = 0
+    assert cf.apply_source(
+        ChangeSet.new([.Add { key: 1, current: 10u64, current_index: .Some(0) }], 1),
+        { _k, _v, gen => { g1 = gen } },
+    ) is .None
+    assert cf.toggle(1, g1, true) is .Some(_)
+
+    // Update -> no Remove emitted!
+    let g2: u64 = 0
+    assert cf.apply_source(
+        ChangeSet.new([.Update { key: 1, current: 20u64, previous: 10u64, current_index: .Some(0), previous_index: .Some(0) }], 2),
+        { _k, _v, gen => { g2 = gen } },
+    ) is .None
+    // Toggle false -> emits Remove with PREVIOUS shown value (10), not 20!
+    if cf.toggle(1, g2, false) is .Some(rm_cs) {
+        assert rm_cs.changes == [.Remove { key: 1, previous: 10u64, previous_index: .Some(0) }]
+    } else {
+        assert false
+    }
+
+    // ListFilterOnObservable: Replace on included item does not flicker Remove; true emits Replace!
+    let lf: ListFilterOnObservable<u64> = ListFilterOnObservable.new()
+    let id1: u64 = 0
+    assert lf.apply_source(ChangeSet.new([.Add { index: 0, item: 10u64 }], 1), { id, _v => { id1 = id } }) is .None
+    assert lf.toggle(id1, true) is .Some(_)
+    let id2: u64 = 0
+    assert lf.apply_source(ChangeSet.new([.Replace { index: 0, old: 10u64, new: 25u64 }], 2), { id, _v => { id2 = id } }) is .None
+    if lf.toggle(id2, true) is .Some(rep_cs) {
+        assert rep_cs.changes == [.Replace { index: 0, old: 10u64, new: 25u64 }]
+    } else {
+        assert false
+    }
+
+    // Layer B CacheFilterOnObservablePipe
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, 5u64)?
+    }
+    if try { cache.connect()? } is .Ok(conn) {
+        let tq: RegQueuePipe<(u64, u64, bool)> = reg_queue()
+        let cp = CacheFilterOnObservablePipe.new(move conn, move tq)
+        let pr: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = try { CacheFilterOnObservablePipe.poll(mut cp)? }
+        let sp = CacheFilterOnObservablePipe.take_spawned(mut cp)
+        let (u, _t) = CacheFilterOnObservablePipe.into_parts(move cp)
+        u.close()
+        assert match move pr { .Ok(v) => v.is_empty(), .Err(_) => false }
+        assert sp.len() == 1
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+    cache.close()
+    sres?
+}
+
+// ============================================================================
+// 3. ops_transform: CacheTransformInline Move+Refresh, ChangeKey, RemoveKey,
+//    AddKey, Reverse, BindToVec, StartWithItem, StreamWatch*, IndexAware,
+//    TreatMovesAsRemoveAdd, EnsureUniqueKeys, Layer B Transform pipes
+// ============================================================================
+
+test "reg: CacheTransformInline emits Move+Refresh on moved Update and Refresh on Refresh" {
+    let ci: CacheTransformInline<u64, RegOpItem, RegInlineVm> = CacheTransformInline.new(true)
+    let _b1 = ci.apply(
+        ChangeSet.new([
+            .Add { key: 1, current: RegOpItem { id: 1, group: 0, score: 10, index: 0 }, current_index: .Some(0) },
+            .Add { key: 2, current: RegOpItem { id: 2, group: 0, score: 20, index: 0 }, current_index: .Some(1) },
+        ], 1),
+        { it => RegInlineVm { id: it.id, score: it.score, updates: 0 } },
+        { mut vm, it => { vm.score = it.score; vm.updates += 1 } },
+    )
+    let b2 = ci.apply(
+        ChangeSet.new([
+            .Update {
+                key: 2,
+                current: RegOpItem { id: 2, group: 0, score: 99, index: 0 },
+                previous: RegOpItem { id: 2, group: 0, score: 20, index: 0 },
+                current_index: .Some(0),
+                previous_index: .Some(1),
+            },
+        ], 2),
+        { it => RegInlineVm { id: it.id, score: it.score, updates: 0 } },
+        { mut vm, it => { vm.score = it.score; vm.updates += 1 } },
+    )
+    match move b2 {
+        .Some(cs) => {
+            assert cs.changes == [
+                .Move { key: 2, current: RegInlineVm { id: 2, score: 20, updates: 0 }, current_index: 0, previous_index: 1 },
+                .Refresh { key: 2, current: RegInlineVm { id: 2, score: 99, updates: 1 }, current_index: .Some(0) },
+            ]
+        }
+        .None => assert false
+    }
+    let b3 = ci.apply(
+        ChangeSet.new([.Refresh { key: 2, current: RegOpItem { id: 2, group: 0, score: 105, index: 0 }, current_index: .Some(0) }], 3),
+        { it => RegInlineVm { id: it.id, score: it.score, updates: 0 } },
+        { mut vm, it => { vm.score = it.score; vm.updates += 1 } },
+    )
+    match move b3 {
+        .Some(cs) => assert cs.changes == [.Refresh { key: 2, current: RegInlineVm { id: 2, score: 105, updates: 2 }, current_index: .Some(0) }]
+        .None => assert false
+    }
+
+    // Layer B CacheTransformInlinePipe
+    let cache: SourceCache<u64, RegOpItem> = SourceCache.new<u64, RegOpItem>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, RegOpItem { id: 1, group: 0, score: 5, index: 0 })?
+    }
+    if try { cache.connect()? } is .Ok(conn) {
+        let p = CacheTransformInlinePipe.new(move conn, RegInlineCreate {}, RegInlineUpdate {}, true)
+        let _p1: Result<Vec<ChangeSet<CacheChange<u64, RegInlineVm>>>, CollectionError> = reg_poll_cache_via_trait(mut p)
+        let _u: Result<ChangeSet<CacheChange<u64, RegOpItem>>, CollectionError> = try {
+            cache.add_or_update_key(1, RegOpItem { id: 1, group: 0, score: 8, index: 0 })?
+        }
+        let p2: Result<Vec<ChangeSet<CacheChange<u64, RegInlineVm>>>, CollectionError> = reg_poll_cache_via_trait(mut p)
+        CacheTransformInlinePipe.into_upstream(move p).close()
+        match move p2 {
+            .Ok(v) => assert v[0].changes == [.Refresh { key: 1, current: RegInlineVm { id: 1, score: 8, updates: 1 }, current_index: .Some(0) }]
+            .Err(_) => assert false
+        }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+    cache.close()
+    sres?
+}
+
+test "reg: ChangeKeyState and ChangeKeyPipe collision fallback" {
+    let ck: ChangeKeyState<u64, u64, u64> = ChangeKeyState.new()
+    let b1 = ck.apply(ChangeSet.new([
+        .Add { key: 1, current: 10u64, current_index: .Some(0) },
+        .Add { key: 2, current: 20u64, current_index: .Some(1) },
+    ], 1)) { _k, v => v % 10 }
+    match move b1 {
+        .Some(cs) => assert cs.changes == [
+            .Add { key: 0, current: 10u64, current_index: .None },
+            .Update { key: 0, current: 20u64, previous: 10u64, current_index: .None, previous_index: .None },
+        ]
+        .None => assert false
+    }
+    let b2 = ck.apply(ChangeSet.new([.Remove { key: 2, previous: 20u64, previous_index: .Some(1) }], 2)) { _k, v => v % 10 }
+    match move b2 {
+        .Some(cs) => assert cs.changes == [
+            .Update { key: 0, current: 10u64, previous: 20u64, current_index: .None, previous_index: .None },
+        ]
+        .None => assert false
+    }
+
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let sres: Result<(), CollectionError> = try { let _a = cache.add_or_update_key(1, 35u64)? }
+    if try { cache.connect()? } is .Ok(c1) {
+        let p1 = change_key(move c1, RegGroupMod { divisor: 10 })
+        let o1: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p1)
+        ChangeKeyPipe.into_upstream(move p1).close()
+        match move o1 {
+            .Ok(v) => assert v[0].changes[0] is .Add { key: 3, current: 35, .. }
+            .Err(_) => assert false
+        }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+    if try { cache.connect()? } is .Ok(c2) {
+        let p2 = change_key_with_source_key(move c2, FnSourceKeyMapper.new(reg_dest_key_fn))
+        let o2: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut p2)
+        ChangeKeyPipe.into_upstream(move p2).close()
+        match move o2 {
+            .Ok(v) => assert v[0].changes[0] is .Add { key: 15, current: 35, .. }
+            .Err(_) => assert false
+        }
+    } else {
+        cache.close()
+        assert false
+        return
+    }
+    cache.close()
+    sres?
+}
+
+test "reg: remove_key, add_key, reverse_list, bind_to_vec, and start_with_item" {
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let list: SourceList<u64> = SourceList.new<u64>([10u64, 20u64, 30u64])
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, 100u64)?
+        let _b = cache.add_or_update_key(2, 200u64)?
+    }
+
+    if try { cache.connect()? } is .Ok(c1) {
+        let rk = remove_key(move c1)
+        let lb = bind_list_to_vec(move rk)
+        let pr: Result<u64, CollectionError> = reg_poll_list_bind(mut lb)
+        let snap: Vec<u64> = lb.snapshot()
+        let rk_back = ListBindToVec.into_upstream(move lb)
+        CacheRemoveKeyPipe.into_upstream(move rk_back).close()
+        assert pr.is_ok() && snap == [100u64, 200u64]
+    } else {
+        cache.close(); list.close(); assert false; return
+    }
+
+    if try { list.connect()? } is .Ok(l1) {
+        let ak = add_key_fn(move l1, reg_u64_id)
+        let cb = bind_cache_to_vec(move ak)
+        let pr: Result<u64, CollectionError> = reg_poll_cache_bind(mut cb)
+        let snap: Vec<u64> = cb.snapshot()
+        let ak_back = CacheBindToVec.into_upstream(move cb)
+        ListAddKeyPipe.into_upstream(move ak_back).close()
+        assert pr.is_ok() && snap == [10u64, 20u64, 30u64]
+    } else {
+        cache.close(); list.close(); assert false; return
+    }
+
+    if try { list.connect()? } is .Ok(l2) {
+        let rv = reverse_list(move l2)
+        let rb = bind_list_to_vec(move rv)
+        let _p1: Result<u64, CollectionError> = reg_poll_list_bind(mut rb)
+        let s1: Vec<u64> = rb.snapshot()
+        let _pu: Result<ChangeSet<ListChange<u64>>, CollectionError> = try { list.push(40u64)? }
+        let _p2: Result<u64, CollectionError> = reg_poll_list_bind(mut rb)
+        let s2: Vec<u64> = rb.snapshot()
+        let rv_back = ListBindToVec.into_upstream(move rb)
+        ListReversePipe.into_upstream(move rv_back).close()
+        assert s1 == [30u64, 20u64, 10u64]
+        assert s2 == [40u64, 30u64, 20u64, 10u64]
+    } else {
+        cache.close(); list.close(); assert false; return
+    }
+
+    if try { cache.connect()? } is .Ok(c2) {
+        let sw = start_with_item(move c2, 99u64, 999u64)
+        let sw_r: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut sw)
+        CacheStartWithItemPipe.into_upstream(move sw).close()
+        match move sw_r {
+            .Ok(v) => {
+                assert v.len() == 2
+                assert v[0].changes == [.Add { key: 99, current: 999u64, current_index: .Some(0) }]
+            }
+            .Err(_) => assert false
+        }
+    } else {
+        cache.close(); list.close(); assert false; return
+    }
+
+    cache.close()
+    list.close()
+    sres?
+}
+
+test "reg: stream_watch*, IndexAware update_index, treat_moves_as_remove_add, ensure_unique_keys" {
+    let cache: SourceCache<u64, RegOpItem> = SourceCache.new<u64, RegOpItem>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, RegOpItem { id: 1, group: 0, score: 10, index: 99 })?
+        let _b = cache.add_or_update_key(2, RegOpItem { id: 2, group: 0, score: 20, index: 99 })?
+    }
+
+    if try { cache.connect()? } is .Ok(c1) {
+        let ui = update_index(move c1)
+        let ui_r: Result<Vec<ChangeSet<CacheChange<u64, RegOpItem>>>, CollectionError> = reg_poll_cache_via_trait(mut ui)
+        CacheUpdateIndexPipe.into_upstream(move ui).close()
+        match move ui_r {
+            .Ok(v) => {
+                assert v[0].changes[0] is .Add { key: 1, current: RegOpItem { id: 1, group: 0, score: 10, index: 0 }, .. }
+                assert v[0].changes[1] is .Add { key: 2, current: RegOpItem { id: 2, group: 0, score: 20, index: 1 }, .. }
+            }
+            .Err(_) => assert false
+        }
+    } else {
+        cache.close(); assert false; return
+    }
+
+    if try { cache.connect()? } is .Ok(c2) {
+        let wo = stream_watch_optional_with_initial(move c2, 99u64, true)
+        let wo1: Result<Vec<Option<RegOpItem>>, ReactiveError> = reg_poll_value_via_trait(mut wo)
+        let _u3: Result<ChangeSet<CacheChange<u64, RegOpItem>>, CollectionError> = try {
+            cache.add_or_update_key(3, RegOpItem { id: 3, group: 0, score: 30, index: 0 })?
+        }
+        let wo2: Result<Vec<Option<RegOpItem>>, CollectionError> = try { CacheStreamWatchOptionalPipe.poll(mut wo)? }
+        let _u99: Result<ChangeSet<CacheChange<u64, RegOpItem>>, CollectionError> = try {
+            cache.add_or_update_key(99, RegOpItem { id: 99, group: 0, score: 77, index: 0 })?
+        }
+        let wo3: Result<Vec<Option<RegOpItem>>, CollectionError> = try { CacheStreamWatchOptionalPipe.poll(mut wo)? }
+        CacheStreamWatchOptionalPipe.into_upstream(move wo).close()
+        assert match move wo1 { .Ok(v) => v == [.None], .Err(_) => false }
+        assert match move wo2 { .Ok(v) => v.is_empty(), .Err(_) => false }
+        assert match move wo3 { .Ok(v) => v.len() == 1 && v[0] is .Some(RegOpItem { id: 99, score: 77, .. }), .Err(_) => false }
+    } else {
+        cache.close(); assert false; return
+    }
+
+    if try { cache.connect()? } is .Ok(c3) {
+        let wv = stream_watch_value(move c3, 1u64)
+        let wv1: Result<Vec<RegOpItem>, CollectionError> = try { CacheStreamWatchValuePipe.poll(mut wv)? }
+        CacheStreamWatchValuePipe.into_upstream(move wv).close()
+        assert match move wv1 { .Ok(v) => v.len() == 1 && v[0].score == 10, .Err(_) => false }
+    } else {
+        cache.close(); assert false; return
+    }
+
+    if try { cache.connect()? } is .Ok(c4) {
+        let wc = stream_watch(move c4, 1u64)
+        let wc1: Result<Vec<ChangeSet<CacheChange<u64, RegOpItem>>>, CollectionError> = reg_poll_cache_via_trait(mut wc)
+        CacheStreamWatchPipe.into_upstream(move wc).close()
+        assert match move wc1 { .Ok(v) => v.len() == 1, .Err(_) => false }
+    } else {
+        cache.close(); assert false; return
+    }
+    cache.close()
+    sres?
+
+    // treat_moves_as_remove_add (list & cache)
+    let lm_in: ChangeSet<ListChange<u64>> = ChangeSet.new([.Move { from: 2, to: 0, item: 42u64 }], 1)
+    let lm = treat_list_moves_as_remove_add_batch(lm_in)
+    assert lm.changes == [.Remove { index: 2, old: 42u64 }, .Add { index: 0, item: 42u64 }]
+
+    let cm_in: ChangeSet<CacheChange<u64, u64>> = ChangeSet.new([
+        .Move { key: 1u64, current: 42u64, current_index: 0, previous_index: 2 },
+    ], 1)
+    let cm = treat_cache_moves_as_remove_add_batch(cm_in)
+    assert cm.changes == [
+        .Remove { key: 1u64, previous: 42u64, previous_index: .Some(2) },
+        .Add { key: 1u64, current: 42u64, current_index: .Some(0) },
+    ]
+
+    // ensure_unique_keys collapses Add+Update+Remove in the same batch to empty (net zero)
+    let euk: CacheEnsureUniqueKeysState<u64, u64> = CacheEnsureUniqueKeysState.new()
+    let collapsed = euk.apply(ChangeSet.new([
+        .Add { key: 1, current: 10u64, current_index: .Some(0) },
+        .Update { key: 1, current: 20u64, previous: 10u64, current_index: .Some(0), previous_index: .Some(0) },
+        .Remove { key: 1, previous: 20u64, previous_index: .Some(0) },
+    ], 1))
+    assert collapsed.is_empty()
+
+    let collapsed2 = euk.apply(ChangeSet.new([
+        .Add { key: 2, current: 10u64, current_index: .Some(0) },
+        .Update { key: 2, current: 30u64, previous: 10u64, current_index: .Some(0), previous_index: .Some(0) },
+    ], 2))
+    assert collapsed2.changes == [.Add { key: 2, current: 30u64, current_index: .Some(0) }]
+}
+
+test "reg: Layer B transform pipes (Safe, Force, WithKey, WithPrevious, Immutable, Many, AutoRefresh)" {
+    let list: SourceList<u64> = SourceList.new<u64>([0u64, 2u64])
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, 5u64)?
+        let _b = cache.add_or_update_key(2, 7u64)?
+    }
+
+    if try { list.connect()? } is .Ok(l1) {
+        let lts = ListTransformSafePipe.new(move l1, RegNonZeroFallible {}, false)
+        let r1: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut lts)
+        let errs = ListTransformSafePipe.take_errors(mut lts)
+        ListTransformSafePipe.into_upstream(move lts).close()
+        assert match move r1 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+        assert errs.len() == 1
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l2) {
+        let ltm = ListTransformManyPipe.new(move l2, RegExpandTwo {})
+        let r2: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut ltm)
+        ListTransformManyPipe.into_upstream(move ltm).close()
+        assert match move r2 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l3) {
+        let lar_q: RegQueuePipe<u64> = reg_queue()
+        reg_queue_push(mut lar_q, 1u64)
+        let lar = ListAutoRefreshPipe.new(move l3, move lar_q)
+        let r3: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut lar)
+        ListAutoRefreshPipe.into_upstream(move lar).close()
+        assert match move r3 { .Ok(v) => v.len() == 2, .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c1) {
+        let wk = CacheTransformWithKeyPipe.new(move c1, RegAddKeyMapper {}, false)
+        let r_wk: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut wk)
+        CacheTransformWithKeyPipe.into_upstream(move wk).close()
+        match move r_wk {
+            .Ok(v) => assert v[0].changes[0] is .Add { key: 1, current: 105, .. }
+            .Err(_) => assert false
+        }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c2) {
+        let wp = CacheTransformWithPreviousPipe.new(move c2, RegPrevDeltaMapper {}, false)
+        let _wp1: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut wp)
+        let _u1: Result<ChangeSet<CacheChange<u64, u64>>, CollectionError> = try { cache.add_or_update_key(1, 8u64)? }
+        let wp2: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut wp)
+        CacheTransformWithPreviousPipe.into_upstream(move wp).close()
+        match move wp2 {
+            .Ok(v) => assert v[0].changes[0] is .Update { key: 1, current: 1013, .. }
+            .Err(_) => assert false
+        }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c3) {
+        let ft_q: RegQueuePipe<RegAllKeyedPred> = reg_queue()
+        reg_queue_push(mut ft_q, RegAllKeyedPred {})
+        let fp = CacheTransformForcePipe.new(move c3, move ft_q, RegPrevDeltaMapper {}, false)
+        let r_fp: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut fp)
+        CacheTransformForcePipe.into_upstream(move fp).close()
+        assert match move r_fp { .Ok(v) => v.len() == 2, .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c4) {
+        let imp = transform_immutable_cache(move c4, RegTimesThree {})
+        let r_imp: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut imp)
+        CacheTransformImmutablePipe.into_upstream(move imp).close()
+        assert match move r_imp { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    list.close()
+    cache.close()
+    sres?
+}
+
+// ============================================================================
+// 4. ops_sort: sort_by_key_descending, CacheSortByKeyToListPipe, resort(),
+//    dynamic/resort sort pipes
+// ============================================================================
+
+test "reg: ops_sort descending, CacheSortByKeyToListPipe, resort, and dynamic/resort pipes" {
+    let list: SourceList<RegOpItem> = SourceList.new<RegOpItem>([
+        RegOpItem { id: 1, group: 0, score: 10, index: 0 },
+        RegOpItem { id: 2, group: 0, score: 30, index: 0 },
+        RegOpItem { id: 3, group: 0, score: 20, index: 0 },
+    ])
+    let cache: SourceCache<u64, RegOpItem> = SourceCache.new<u64, RegOpItem>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, RegOpItem { id: 1, group: 0, score: 10, index: 0 })?
+        let _b = cache.add_or_update_key(2, RegOpItem { id: 2, group: 0, score: 30, index: 0 })?
+        let _c = cache.add_or_update_key(3, RegOpItem { id: 3, group: 0, score: 20, index: 0 })?
+    }
+
+    if try { list.connect()? } is .Ok(l1) {
+        let lsd = sort_list_by_key_descending(move l1, RegOpItemScoreSel {})
+        let lb = bind_list_to_vec(move lsd)
+        let _p: Result<u64, CollectionError> = reg_poll_list_bind(mut lb)
+        let snap: Vec<RegOpItem> = lb.snapshot()
+        let lsd_back = ListBindToVec.into_upstream(move lb)
+        ListSortByKeyPipe.into_upstream(move lsd_back).close()
+        assert snap[0].score == 30 && snap[1].score == 20 && snap[2].score == 10
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c1) {
+        let cdl = sort_cache_by_key_descending_to_list(move c1, RegOpItemScoreSel {})
+        let clb = bind_list_to_vec(move cdl)
+        let _p: Result<u64, CollectionError> = reg_poll_list_bind(mut clb)
+        let snap: Vec<RegOpItem> = clb.snapshot()
+        let cdl_back = ListBindToVec.into_upstream(move clb)
+        CacheSortByKeyToListPipe.into_upstream(move cdl_back).close()
+        assert snap[0].score == 30 && snap[2].score == 10
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c2) {
+        let cmp_q: RegQueuePipe<RegFlexItemCmp> = reg_queue()
+        reg_queue_push(mut cmp_q, RegFlexItemCmp { desc: false })
+        let dkp = CacheKeyedSortDynamicPipe.new(move c2, move cmp_q)
+        let b1: Result<Vec<ChangeSet<CacheChange<u64, RegOpItem>>>, CollectionError> = reg_poll_cache_via_trait(mut dkp)
+        let (u_dk, _cq) = CacheKeyedSortDynamicPipe.into_parts(move dkp)
+        u_dk.close()
+        assert match move b1 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l2) {
+        let rq: RegQueuePipe<u64> = reg_queue()
+        let lwr = ListSortWithResortPipe.new(move l2, RegFlexItemCmp { desc: false }, move rq)
+        let b2: Result<Vec<ChangeSet<ListChange<RegOpItem>>>, CollectionError> = reg_poll_list_via_trait(mut lwr)
+        ListSortWithResortPipe.into_upstream(move lwr).close()
+        assert match move b2 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    list.close()
+    cache.close()
+    sres?
+}
+
+// ============================================================================
+// 5. ops_page_virtualize: top_list(0)/top_keyed(0) fail, CacheSortedPage
+//    Refresh forwarding & resort, CacheSorted*Pipe, DynamicPage/VirtualPipes
+// ============================================================================
+
+test "reg: top_list(0) and top_keyed(0) fail with CollectionError.IndexOutOfRange" {
+    let list: SourceList<u64> = SourceList.new<u64>([1u64, 2u64])
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let l_failed: bool = match try { list.connect()? } {
+        .Ok(conn) => {
+            let top_res: Result<ListVirtualPipe<ListConnection<u64>, u64>, CollectionError> = try {
+                top_list(move conn, 0)?
+            }
+            match move top_res {
+                .Ok(p) => { ListVirtualPipe.into_upstream(move p).close(); false }
+                .Err(CollectionError.IndexOutOfRange) => true
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+    let c_failed: bool = match try { cache.connect()? } {
+        .Ok(conn) => {
+            let top_res: Result<CacheVirtualKeyedPipe<CacheConnection<u64, u64>, u64, u64>, CollectionError> = try {
+                top_keyed(move conn, 0)?
+            }
+            match move top_res {
+                .Ok(p) => { CacheVirtualKeyedPipe.into_upstream(move p).close(); false }
+                .Err(CollectionError.IndexOutOfRange) => true
+                .Err(_) => false
+            }
+        }
+        .Err(_) => false
+    }
+    list.close()
+    cache.close()
+    assert l_failed
+    assert c_failed
+}
+
+test "reg: CacheSortedPage forwards Refresh on unchanged visible items, resort, and dynamic paging" {
+    let sp: CacheSortedPage<u64, u64> = CacheSortedPage.new(PageRequest.new(0, 2))
+    let _p1 = sp.apply(ChangeSet.new([
+        .Add { key: 1, current: 30u64, current_index: .Some(0) },
+        .Add { key: 2, current: 10u64, current_index: .Some(1) },
+        .Add { key: 3, current: 20u64, current_index: .Some(2) },
+    ], 1)) { a, b => a.cmp(b) }
+    let p2 = sp.apply(ChangeSet.new([
+        .Refresh { key: 2, current: 10u64, current_index: .Some(0) },
+    ], 2)) { a, b => a.cmp(b) }
+    match move p2 {
+        .Some(pcs) => assert pcs.changes.changes == [.Refresh { index: 0, item: 10u64 }]
+        .None => assert false
+    }
+    let p3 = sp.resort { a, b => b.cmp(a) }
+    assert p3 is .Some(_)
+
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let list: SourceList<u64> = SourceList.new<u64>([1u64, 2u64, 3u64, 4u64])
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, 30u64)?
+        let _b = cache.add_or_update_key(2, 10u64)?
+    }
+
+    if try { cache.connect()? } is .Ok(c1) {
+        let csp = sort_and_page_cache(move c1, RegAscU64Cmp {}, PageRequest.new(0, 2))
+        let r1: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut csp)
+        let _resorted = csp.set_comparer(RegAscU64Cmp {})
+        CacheSortedPagePipe.into_upstream(move csp).close()
+        assert match move r1 { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { cache.close(); list.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l1) {
+        let req_q: RegQueuePipe<PageRequest> = reg_queue()
+        reg_queue_push(mut req_q, PageRequest.new(1, 2))
+        let dp = page_list_dynamic(move l1, move req_q)
+        let dp_r: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut dp)
+        ListDynamicPagePipe.into_upstream(move dp).close()
+        assert match move dp_r { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { cache.close(); list.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l2) {
+        let vq: RegQueuePipe<VirtualRequest> = reg_queue()
+        reg_queue_push(mut vq, VirtualRequest.new(1, 2))
+        let dv = virtualize_list_dynamic(move l2, move vq)
+        let dv_r: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut dv)
+        ListDynamicVirtualPipe.into_upstream(move dv).close()
+        assert match move dv_r { .Ok(v) => !v.is_empty(), .Err(_) => false }
+    } else { cache.close(); list.close(); assert false; return }
+
+    cache.close()
+    list.close()
+    sres?
+}
+
+// ============================================================================
+// 6. ops_option: convert_or, or_else_option, on_some, on_none, lazy fallbacks,
+//    and ValuePipe composition + into_upstream
+// ============================================================================
+
+test "reg: ops_option convert_or, or_else_option, on_some, on_none, unwrap_or_else, value_or_else_result" {
+    let q1: RegQueuePipe<Option<u64>> = reg_queue()
+    reg_queue_push(mut q1, .Some(5u64))
+    reg_queue_push(mut q1, .None)
+    let p_conv = convert_or(move q1, RegTimesThree {}, RegConstU64 { val: 99 })
+    let v1: Result<Vec<u64>, ReactiveError> = reg_poll_value_via_trait(mut p_conv)
+    let _u1 = ConvertOrPipe.into_upstream(move p_conv)
+    assert match move v1 { .Ok(v) => v == [15u64, 99u64], .Err(_) => false }
+
+    let q2: RegQueuePipe<Option<u64>> = reg_queue()
+    reg_queue_push(mut q2, .None)
+    reg_queue_push(mut q2, .Some(7u64))
+    let p_or = or_else_option(move q2, RegConstOptU64 { val: .Some(42u64) })
+    let p_unwrap = unwrap_or_else(move p_or, RegConstU64 { val: 0 })
+    let v2: Result<Vec<u64>, ReactiveError> = reg_poll_value_via_trait(mut p_unwrap)
+    let _u2 = OrElseOptionPipe.into_upstream(UnwrapOrElsePipe.into_upstream(move p_unwrap))
+    assert match move v2 { .Ok(v) => v == [42u64, 7u64], .Err(_) => false }
+
+    let q3: RegQueuePipe<Option<u64>> = reg_queue()
+    reg_queue_push(mut q3, .Some(3u64))
+    reg_queue_push(mut q3, .None)
+    let p_res = value_or_else_result(move q3, RegConstStr { val: "missing" })
+    let v3: Result<Vec<Result<u64, str>>, ReactiveError> = reg_poll_value_via_trait(mut p_res)
+    let _u3 = ValueOrElseResultPipe.into_upstream(move p_res)
+    assert match move v3 { .Ok(v) => v == [.Ok(3u64), .Err("missing")], .Err(_) => false }
+
+    let some_sum: u64 = 0
+    let none_cnt: u64 = 0
+    let opts1: Vec<Option<u64>> = [.Some(4u64), .None, .Some(6u64)]
+    let _out_s = on_some_batch(move opts1, { x => { some_sum += x } }, { => { none_cnt += 1 } })
+    assert some_sum == 10 && none_cnt == 1
+
+    let none_cnt2: u64 = 0
+    let some_cnt2: u64 = 0
+    let opts2: Vec<Option<u64>> = [.None, .Some(1u64), .None]
+    let _out_n = on_none_batch(move opts2, { => { none_cnt2 += 1 } }, { _x => { some_cnt2 += 1 } })
+    assert none_cnt2 == 2 && some_cnt2 == 1
+
+    let q4: RegQueuePipe<Option<u64>> = reg_queue()
+    reg_queue_push(mut q4, .Some(11u64))
+    let p_os = on_some(move q4, NoopValueAction.new<u64>(), NoopEmptyAction.new())
+    let p_on = on_none(move p_os, NoopEmptyAction.new(), NoopValueAction.new<u64>())
+    let v4: Result<Vec<Option<u64>>, ReactiveError> = reg_poll_value_via_trait(mut p_on)
+    let _u4 = OnSomePipe.into_upstream(OnNonePipe.into_upstream(move p_on))
+    assert match move v4 { .Ok(v) => v == [.Some(11u64)], .Err(_) => false }
+}
+
+// ============================================================================
+// 7. ops_switch_merge: ChangePipe impls, close(), ListMergeChangePipes,
+//    CacheMergeChangePipes, CacheMergeManyByPipe, SwitchStreamPipes
+// ============================================================================
+
+test "reg: ops_switch_merge ChangePipe impls, MergeChangePipes, and SwitchStreamPipes" {
+    let l1: SourceList<u64> = SourceList.new<u64>([1u64, 2u64])
+    let l2: SourceList<u64> = SourceList.new<u64>([3u64, 4u64])
+    let c1: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let c2: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = c1.add_or_update_key(1, 10u64)?
+        let _b = c2.add_or_update_key(1, 99u64)?
+        let _c = c2.add_or_update_key(2, 20u64)?
+    }
+
+    match (try { l1.connect()? }, try { l2.connect()? }) {
+        (.Ok(la), .Ok(lb)) => {
+            let lm = ListMergePipe.new(move la, move lb)
+            let r: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut lm)
+            lm.close()
+            assert match move r { .Ok(v) => !v.is_empty(), .Err(_) => false }
+        }
+        (.Ok(la), .Err(_)) => { la.close(); assert false }
+        (.Err(_), .Ok(lb)) => { lb.close(); assert false }
+        (.Err(_), .Err(_)) => assert false
+    }
+
+    match (try { c1.connect()? }, try { c2.connect()? }) {
+        (.Ok(ca), .Ok(cb)) => {
+            let cm = CacheMergePipe.new(move ca, move cb)
+            let r: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut cm)
+            cm.close()
+            assert match move r { .Ok(v) => !v.is_empty(), .Err(_) => false }
+        }
+        (.Ok(ca), .Err(_)) => { ca.close(); assert false }
+        (.Err(_), .Ok(cb)) => { cb.close(); assert false }
+        (.Err(_), .Err(_)) => assert false
+    }
+
+    match (try { l1.connect()? }, try { l2.connect()? }) {
+        (.Ok(la), .Ok(lb)) => {
+            let pipes: Vec<ListConnection<u64>> = Vec.new_linear<ListConnection<u64>>()
+            pipes.push_linear(move la)
+            pipes.push_linear(move lb)
+            let mcp = ListMergeChangePipes.new(move pipes)
+            let mb_r: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut mcp)
+            mcp.close()
+            match move mb_r {
+                .Ok(mb) => {
+                    let merged: Vec<u64> = []
+                    for b in move mb { apply_list_changes(mut merged, b.changes.view_of()) }
+                    assert merged == [1u64, 2u64, 3u64, 4u64]
+                }
+                .Err(_) => assert false
+            }
+        }
+        (.Ok(la), .Err(_)) => { la.close(); assert false }
+        (.Err(_), .Ok(lb)) => { lb.close(); assert false }
+        (.Err(_), .Err(_)) => assert false
+    }
+
+    let c_srcs: Vec<SourceCache<u64, u64>> = Vec.new_linear<SourceCache<u64, u64>>()
+    c_srcs.push_linear(c1.share())
+    c_srcs.push_linear(c2.share())
+    let mby_res: Result<CacheMergeManyByPipe<u64, u64, RegDescU64Cmp>, CollectionError> = try {
+        merge_cache_change_sets_by(c_srcs.view_of(), RegDescU64Cmp {})?
+    }
+    std.Vec.drain_with(move c_srcs) { move s => s.close() }
+    match move mby_res {
+        .Ok(mby) => {
+            let mby_r: Result<Vec<ChangeSet<CacheChange<u64, u64>>>, CollectionError> = reg_poll_cache_via_trait(mut mby)
+            mby.close()
+            match move mby_r {
+                .Ok(mby_b) => {
+                    let cm_map: Map<u64, u64> = Map.new()
+                    let cm_ord: KeyOrder<u64> = KeyOrder.new()
+                    for b in move mby_b { apply_cache_changes(mut cm_map, mut cm_ord, b.changes.view_of()) }
+                    assert cm_map.get_cloned(1) == .Some(99u64) && cm_map.get_cloned(2) == .Some(20u64)
+                }
+                .Err(_) => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let outer: LinearSourcePipe<SourceList<u64>> = LinearSourcePipe.new()
+    outer.push(l1.share())
+    outer.push(l2.share())
+    let sw = ListSwitchStreamPipe.new(move outer)
+    let sw_r: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = reg_poll_list_via_trait(mut sw)
+    let outer_back = ListSwitchStreamPipe.into_outer(move sw)
+    outer_back.close_with { move s => s.close() }
+    match move sw_r {
+        .Ok(sw_b) => {
+            let sw_vec: Vec<u64> = []
+            for b in move sw_b { apply_list_changes(mut sw_vec, b.changes.view_of()) }
+            assert sw_vec == [3u64, 4u64]
+        }
+        .Err(_) => assert false
+    }
+
+    l1.close()
+    l2.close()
+    c1.close()
+    c2.close()
+    sres?
+}
+
+// ============================================================================
+// 8. ops_aggregate: ValuePipe impls, is_empty/is_not_empty, query_when_changed_with,
+//    to_collection, to_sorted_collection*, CacheQueryWhenChangedOn*
+// ============================================================================
+
+test "reg: ops_aggregate ValuePipe impls, emptiness, to_collection, sorted_collection, and query_when_changed_on" {
+    let list: SourceList<u64> = SourceList.new<u64>([30u64, 10u64, 20u64])
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let sres: Result<(), CollectionError> = try {
+        let _a = cache.add_or_update_key(1, 30u64)?
+        let _b = cache.add_or_update_key(2, 10u64)?
+        let _c = cache.add_or_update_key(3, 20u64)?
+    }
+
+    if try { list.connect()? } is .Ok(l1) {
+        let lsum = list_sum_by_fn(move l1, reg_u64_to_i64, 0i64)
+        let sv: Result<Vec<i64>, ReactiveError> = reg_poll_value_via_trait(mut lsum)
+        ListSumFnPipe.into_pipe(move lsum).close()
+        assert match move sv { .Ok(v) => v == [60i64], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c1) {
+        let cmax = cache_max_by_fn(move c1, reg_u64_to_i64, 0i64)
+        let mv: Result<Vec<i64>, ReactiveError> = reg_poll_value_via_trait(mut cmax)
+        CacheExtremeFnPipe.into_pipe(move cmax).close()
+        assert match move mv { .Ok(v) => v == [30i64], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l2) {
+        let lne = list_is_not_empty(move l2)
+        let v: Result<Vec<bool>, ReactiveError> = reg_poll_value_via_trait(mut lne)
+        ListIsEmptyPipe.into_pipe(move lne).close()
+        assert match move v { .Ok(x) => x == [true], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c2) {
+        let ce = cache_is_empty(move c2)
+        let v: Result<Vec<bool>, ReactiveError> = reg_poll_value_via_trait(mut ce)
+        CacheIsEmptyPipe.into_pipe(move ce).close()
+        assert match move v { .Ok(x) => x == [false], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l3) {
+        let lqw = list_query_when_changed_with(move l3, RegQueryLenMapper {})
+        let v: Result<Vec<u64>, ReactiveError> = reg_poll_value_via_trait(mut lqw)
+        ListQueryWithPipe.into_pipe(move lqw).close()
+        assert match move v { .Ok(x) => x == [3u64], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c3) {
+        let cqw = cache_query_when_changed_with(move c3, RegCacheQuerySumMapper {})
+        let v: Result<Vec<u64>, ReactiveError> = reg_poll_value_via_trait(mut cqw)
+        CacheQueryWithPipe.into_pipe(move cqw).close()
+        assert match move v { .Ok(x) => x == [60u64], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c4) {
+        let ctc = cache_to_collection(move c4)
+        let v: Result<Vec<Vec<u64>>, ReactiveError> = reg_poll_value_via_trait(mut ctc)
+        CacheToCollectionPipe.into_pipe(move ctc).close()
+        assert match move v { .Ok(x) => x == [[30u64, 10u64, 20u64]], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { list.connect()? } is .Ok(l4) {
+        let lsc = list_to_sorted_collection(move l4, RegAscU64Cmp {})
+        let v: Result<Vec<Vec<u64>>, ReactiveError> = reg_poll_value_via_trait(mut lsc)
+        ListSortedCollectionPipe.into_pipe(move lsc).close()
+        assert match move v { .Ok(x) => x == [[10u64, 20u64, 30u64]], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c5) {
+        let csc = cache_to_sorted_collection(move c5, RegDescU64Cmp {})
+        let v: Result<Vec<Vec<u64>>, ReactiveError> = reg_poll_value_via_trait(mut csc)
+        CacheSortedCollectionPipe.into_pipe(move csc).close()
+        assert match move v { .Ok(x) => x == [[30u64, 20u64, 10u64]], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    if try { cache.connect()? } is .Ok(c6) {
+        let tq: RegQueuePipe<u64> = reg_queue()
+        reg_queue_push(mut tq, 1u64)
+        reg_queue_push(mut tq, 999u64)
+        let qon = cache_query_when_changed_on_with(move c6, move tq, RegCacheQuerySumMapper {})
+        let v: Result<Vec<u64>, ReactiveError> = reg_poll_value_via_trait(mut qon)
+        let (u_qon, _t_qon) = CacheQueryWhenChangedOnWithPipe.into_parts(move qon)
+        u_qon.close()
+        assert match move v { .Ok(x) => x == [60u64, 60u64], .Err(_) => false }
+    } else { list.close(); cache.close(); assert false; return }
+
+    list.close()
+    cache.close()
+    sres?
+}

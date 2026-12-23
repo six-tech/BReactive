@@ -15,110 +15,165 @@ priv struct CacheCombineSource<K, T> {
     order: KeyOrder<K>
 }
 
-priv fn ops_combine_cache_pick_value<K: std.Eq + std.Hash, T: std.Clone>(
+priv fn ops_combine_cache_matches_key<K: std.Eq + std.Hash, T>(
     operator: CombineOperator,
     sources: [CacheCombineSource<K, T>],
     key: K,
-) -> Option<T> {
+) -> bool {
     if sources.is_empty() {
-        return .None
+        return false
     }
     match operator {
         .And => {
             for i in 0..sources.len() {
                 if !sources[i].items.contains(key) {
-                    return .None
+                    return false
                 }
             }
-            sources[0].items.get_cloned(key)
+            true
         }
         .Or => {
             for i in 0..sources.len() {
-                if sources[i].items.get_cloned(key) is .Some(v) {
-                    return .Some(move v)
+                if sources[i].items.contains(key) {
+                    return true
                 }
             }
-            .None
+            false
         }
         .Xor => {
             let count: u64 = 0
-            let winner: u64 = 0
             for i in 0..sources.len() {
                 if sources[i].items.contains(key) {
                     count += 1
-                    winner = i
                     if count > 1 {
-                        return .None
+                        return false
                     }
                 }
             }
-            if count == 1 {
-                sources[winner].items.get_cloned(key)
-            } else {
-                .None
-            }
+            count == 1
         }
         .Except => {
-            let first: Option<T> = sources[0].items.get_cloned(key)
-            if first is .None {
-                return .None
+            if !sources[0].items.contains(key) {
+                return false
             }
             for i in 1..sources.len() {
                 if sources[i].items.contains(key) {
-                    return .None
+                    return false
                 }
             }
-            first
+            true
         }
     }
 }
 
-priv fn ops_combine_cache_upsert_update<K: std.Clone + std.Eq + std.Hash>(
+priv fn ops_combine_cache_first_value<K: std.Eq + std.Hash, T: std.Clone>(
+    sources: [CacheCombineSource<K, T>],
+    key: K,
+) -> Option<T> {
+    for i in 0..sources.len() {
+        if sources[i].items.get_cloned(key) is .Some(v) {
+            return .Some(move v)
+        }
+    }
+    .None
+}
+
+priv fn ops_combine_cache_recomputed_value<K: std.Eq + std.Hash, T: std.Clone>(
+    operator: CombineOperator,
+    sources: [CacheCombineSource<K, T>],
+    key: K,
+) -> Option<T> {
+    if !ops_combine_cache_matches_key(operator, sources, key) {
+        return .None
+    }
+    if operator is .Except {
+        return ops_combine_cache_first_value(sources, key)
+    }
+    let n: u64 = sources.len()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break .None
+        }
+        let idx: u64 = i - 1
+        if sources[idx].items.get_cloned(key) is .Some(v) {
+            break .Some(move v)
+        }
+        continue(idx)
+    }
+}
+
+priv fn ops_combine_cache_pick_value<K: std.Eq + std.Hash, T: std.Clone>(
+    operator: CombineOperator,
+    sources: [CacheCombineSource<K, T>],
+    key: K,
+    move preferred: Option<T>,
+) -> Option<T> {
+    if !ops_combine_cache_matches_key(operator, sources, key) {
+        return .None
+    }
+    match move preferred {
+        .Some(v) => .Some(move v)
+        .None => ops_combine_cache_first_value(sources, key)
+    }
+}
+
+priv fn ops_combine_cache_upsert_update<K: std.Clone + std.Eq + std.Hash, T>(
     mut keys: Vec<K>,
+    mut preferred_list: Vec<Option<T>>,
     mut refreshes: Vec<bool>,
     mut seen: Map<K, u64>,
     key: K,
+    move preferred: Option<T>,
     refresh: bool,
 ) {
     if seen.get_view(key) is .Some(idx_v) {
         let idx: u64 = idx_v.to_owned()
-        refreshes[idx] = refresh
+        if refresh {
+            // A refresh after an update in the same batch keeps the updated preferred value.
+            refreshes[idx] = true
+        } else {
+            preferred_list[idx] = move preferred
+            refreshes[idx] = false
+        }
     } else {
         let idx: u64 = keys.len()
         seen.insert(key.clone(), idx)
         keys.push(key.clone())
+        preferred_list.push(move preferred)
         refreshes.push(refresh)
     }
 }
 
-priv fn ops_combine_collect_cache_keys<K: std.Clone + std.Eq + std.Hash, T>(
+priv fn ops_combine_collect_cache_keys<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
     source: CacheCombineSource<K, T>,
     changes: [CacheChange<K, T>],
     mut keys: Vec<K>,
+    mut preferred_list: Vec<Option<T>>,
     mut refreshes: Vec<bool>,
     mut seen: Map<K, u64>,
-) {
+) from {} {
     keys.clear()
+    preferred_list.clear()
     refreshes.clear()
     seen.clear()
     for change in changes {
         match change {
-            .Add { key, .. } => ops_combine_cache_upsert_update(mut keys, mut refreshes, mut seen, key.clone(), false)
-            .Update { key, .. } => ops_combine_cache_upsert_update(mut keys, mut refreshes, mut seen, key.clone(), false)
-            .Remove { key, .. } => ops_combine_cache_upsert_update(mut keys, mut refreshes, mut seen, key.clone(), false)
-            .Refresh { key, .. } => ops_combine_cache_upsert_update(mut keys, mut refreshes, mut seen, key.clone(), true)
-            .Move { .. } => {}
+            .Add { key, current, .. } => ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, key.clone(), .Some(current.clone()), false)
+            .Update { key, current, .. } => ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, key.clone(), .Some(current.clone()), false)
+            .Move { key, current, .. } => ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, key.clone(), .Some(current.clone()), false)
+            .Refresh { key, .. } => ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, key.clone(), .None, true)
+            .Remove { key, .. } => ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, key.clone(), .None, false)
             .Clear { previous } => {
                 if previous.is_empty() {
-                    let ks: [K] = source.order.as_slice()
-                    for k in ks {
+                    let ks: Vec<K> = source.order.to_vec()
+                    for k in move ks {
                         if source.items.contains(k) {
-                            ops_combine_cache_upsert_update(mut keys, mut refreshes, mut seen, k.clone(), false)
+                            ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, k.clone(), .None, false)
                         }
                     }
                 } else {
                     for entry in previous {
-                        ops_combine_cache_upsert_update(mut keys, mut refreshes, mut seen, entry.key.clone(), false)
+                        ops_combine_cache_upsert_update(mut keys, mut preferred_list, mut refreshes, mut seen, entry.key.clone(), .None, false)
                     }
                 }
             }
@@ -132,25 +187,24 @@ priv fn ops_combine_reconcile_cache_key<K: std.Clone + std.Eq + std.Hash, T: std
     mut result_items: Map<K, T>,
     mut result_order: KeyOrder<K>,
     key: K,
+    move preferred: Option<T>,
     refresh: bool,
     mut out: Vec<CacheChange<K, T>>,
 ) {
-    let desired: Option<T> = ops_combine_cache_pick_value(operator, sources, key)
     let had_prev: bool = result_items.contains(key)
-    match (had_prev, desired) {
-        (false, .None) => {}
-        (true, .None) => {
-            let prev_idx: Option<u64> = result_order.remove(key)
-            if result_items.remove(key) is .Some(prev) {
-                out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
+    let matches: bool = ops_combine_cache_matches_key(operator, sources, key)
+    if matches {
+        if refresh && preferred is .None && had_prev {
+            if result_items.get_cloned(key) is .Some(cur) {
+                let idx: Option<u64> = result_order.index_of(key)
+                out.push(.Refresh { key: key.clone(), current: move cur, current_index: idx })
             }
+            return
         }
-        (false, .Some(cur)) => {
-            let idx: u64 = result_order.push(key.clone())
-            result_items.insert(key.clone(), cur.clone())
-            out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+        let .Some(cur) = ops_combine_cache_pick_value(operator, sources, key, move preferred) else {
+            return
         }
-        (true, .Some(cur)) => {
+        if had_prev {
             let idx: Option<u64> = result_order.index_of(key)
             let differs: bool = match result_items.get_view(key) {
                 .Some(prev_v) => prev_v != cur
@@ -171,6 +225,15 @@ priv fn ops_combine_reconcile_cache_key<K: std.Clone + std.Eq + std.Hash, T: std
             } else if refresh {
                 out.push(.Refresh { key: key.clone(), current: move cur, current_index: idx })
             }
+        } else {
+            let idx: u64 = result_order.push(key.clone())
+            result_items.insert(key.clone(), cur.clone())
+            out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+        }
+    } else if had_prev {
+        let prev_idx: Option<u64> = result_order.remove(key)
+        if result_items.remove(key) is .Some(prev) {
+            out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
         }
     }
 }
@@ -189,7 +252,7 @@ priv fn ops_combine_recompute_cache_all<K: std.Clone + std.Eq + std.Hash, T: std
         let ks: Vec<K> = sources[i].order.to_vec()
         for k in move ks {
             if seen.insert(k.clone()) {
-                if ops_combine_cache_pick_value(operator, sources, k) is .Some(val) {
+                if ops_combine_cache_recomputed_value(operator, sources, k) is .Some(val) {
                     next_items.insert(k.clone(), move val)
                     let _p: u64 = next_order.push(k.clone())
                 }
@@ -219,8 +282,21 @@ priv fn ops_combine_recompute_cache_all<K: std.Clone + std.Eq + std.Hash, T: std
             continue
         }
         if result_items.get_cloned(k) is .Some(prev) {
-            let cur_pos: Option<u64> = result_order.index_of(k)
+            if result_order.index_of(k) is .Some(prev_pos) {
+                if prev_pos != target_idx {
+                    let dst: u64 = result_order.move_to(prev_pos, target_idx)
+                    if dst != prev_pos {
+                        out.push(.Move {
+                            key: k.clone(),
+                            current: prev.clone(),
+                            current_index: dst,
+                            previous_index: prev_pos,
+                        })
+                    }
+                }
+            }
             if prev != cur {
+                let cur_pos: Option<u64> = result_order.index_of(k)
                 result_items.insert(k.clone(), cur.clone())
                 out.push(.Update {
                     key: move k,
@@ -246,6 +322,7 @@ pub struct CacheCombiner<K, T> {
     priv result_order: KeyOrder<K>
     priv version: u64
     priv scratch_keys: Vec<K>
+    priv scratch_preferred: Vec<Option<T>>
     priv scratch_refresh: Vec<bool>
     priv scratch_seen: Map<K, u64>
 }
@@ -266,6 +343,7 @@ pub fn CacheCombiner.new<K, T>(operator: CombineOperator, source_count: u64) -> 
         result_order: KeyOrder.new<K>(),
         version: 0,
         scratch_keys: [],
+        scratch_preferred: [],
         scratch_refresh: [],
         scratch_seen: Map.new<K, u64>(),
     }
@@ -319,6 +397,25 @@ pub fn CacheCombiner.key_values<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
     out
 }
 
+priv fn ops_combine_collect_cache_keys_into<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut sources: Vec<CacheCombineSource<K, T>>,
+    source_idx: u64,
+    changes: [CacheChange<K, T>],
+    mut keys: Vec<K>,
+    mut preferred_list: Vec<Option<T>>,
+    mut refreshes: Vec<bool>,
+    mut seen: Map<K, u64>,
+) from {} {
+    ops_combine_collect_cache_keys(
+        sources[source_idx],
+        changes,
+        mut keys,
+        mut preferred_list,
+        mut refreshes,
+        mut seen,
+    )
+}
+
 pub fn CacheCombiner.apply_source_into<K: std.Clone + std.Eq + std.Hash, T: std.Clone + std.Eq>(
     mut c: CacheCombiner<K, T>,
     source_idx: u64,
@@ -332,35 +429,19 @@ pub fn CacheCombiner.apply_source_into<K: std.Clone + std.Eq + std.Hash, T: std.
     if batch.version > c.version {
         c.version = batch.version
     }
-    c.scratch_keys.clear()
-    c.scratch_refresh.clear()
-    c.scratch_seen.clear()
-    for change in batch.changes {
-        match change {
-            .Add { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), false)
-            .Update { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), false)
-            .Remove { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), false)
-            .Refresh { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), true)
-            .Move { .. } => {}
-            .Clear { previous } => {
-                if previous.is_empty() {
-                    let ks: Vec<K> = c.sources[source_idx].order.to_vec()
-                    for k in move ks {
-                        if c.sources[source_idx].items.contains(k) {
-                            ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, k.clone(), false)
-                        }
-                    }
-                } else {
-                    for entry in previous {
-                        ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, entry.key.clone(), false)
-                    }
-                }
-            }
-        }
-    }
+    ops_combine_collect_cache_keys_into(
+        mut c.sources,
+        source_idx,
+        batch.changes.view_of(),
+        mut c.scratch_keys,
+        mut c.scratch_preferred,
+        mut c.scratch_refresh,
+        mut c.scratch_seen,
+    )
     apply_cache_changes(mut c.sources[source_idx].items, mut c.sources[source_idx].order, batch.changes.view_of())
     for i in 0..c.scratch_keys.len() {
         let key: K = c.scratch_keys[i].clone()
+        let preferred: Option<T> = c.scratch_preferred[i].clone()
         let refresh: bool = c.scratch_refresh[i]
         ops_combine_reconcile_cache_key(
             c.operator,
@@ -368,6 +449,7 @@ pub fn CacheCombiner.apply_source_into<K: std.Clone + std.Eq + std.Hash, T: std.
             mut c.result_items,
             mut c.result_order,
             key,
+            move preferred,
             refresh,
             mut out,
         )
@@ -395,6 +477,7 @@ pub struct DynamicCacheCombiner<K, T> {
     priv result_order: KeyOrder<K>
     priv version: u64
     priv scratch_keys: Vec<K>
+    priv scratch_preferred: Vec<Option<T>>
     priv scratch_refresh: Vec<bool>
     priv scratch_seen: Map<K, u64>
 }
@@ -408,6 +491,7 @@ pub fn DynamicCacheCombiner.new<K, T>(operator: CombineOperator) -> DynamicCache
         result_order: KeyOrder.new<K>(),
         version: 0,
         scratch_keys: [],
+        scratch_preferred: [],
         scratch_refresh: [],
         scratch_seen: Map.new<K, u64>(),
     }
@@ -534,36 +618,20 @@ pub fn DynamicCacheCombiner.apply_child_batch<K: std.Clone + std.Eq + std.Hash, 
     if batch.version > c.version {
         c.version = batch.version
     }
-    c.scratch_keys.clear()
-    c.scratch_refresh.clear()
-    c.scratch_seen.clear()
-    for change in batch.changes {
-        match change {
-            .Add { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), false)
-            .Update { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), false)
-            .Remove { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), false)
-            .Refresh { key, .. } => ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, key.clone(), true)
-            .Move { .. } => {}
-            .Clear { previous } => {
-                if previous.is_empty() {
-                    let ks: Vec<K> = c.sources[source_idx].order.to_vec()
-                    for k in move ks {
-                        if c.sources[source_idx].items.contains(k) {
-                            ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, k.clone(), false)
-                        }
-                    }
-                } else {
-                    for entry in previous {
-                        ops_combine_cache_upsert_update(mut c.scratch_keys, mut c.scratch_refresh, mut c.scratch_seen, entry.key.clone(), false)
-                    }
-                }
-            }
-        }
-    }
+    ops_combine_collect_cache_keys_into(
+        mut c.sources,
+        source_idx,
+        batch.changes.view_of(),
+        mut c.scratch_keys,
+        mut c.scratch_preferred,
+        mut c.scratch_refresh,
+        mut c.scratch_seen,
+    )
     apply_cache_changes(mut c.sources[source_idx].items, mut c.sources[source_idx].order, batch.changes.view_of())
     let out: Vec<CacheChange<K, T>> = []
     for i in 0..c.scratch_keys.len() {
         let key: K = c.scratch_keys[i].clone()
+        let preferred: Option<T> = c.scratch_preferred[i].clone()
         let refresh: bool = c.scratch_refresh[i]
         ops_combine_reconcile_cache_key(
             c.operator,
@@ -571,6 +639,7 @@ pub fn DynamicCacheCombiner.apply_child_batch<K: std.Clone + std.Eq + std.Hash, 
             mut c.result_items,
             mut c.result_order,
             key,
+            move preferred,
             refresh,
             mut out,
         )
@@ -977,6 +1046,56 @@ impl<T: std.Portable> CombineSourceClose for ListPreviewPipe<T> {
 
 priv fn ops_combine_drop_empty<P: CombineSourceClose + ?Discard>(move v: Vec<P>) {
     Vec.drain_with(move v) { move p => CombineSourceClose.close_handle(move p) }
+}
+
+priv fn ops_combine_move_linear<P: CombineSourceClose + ?Discard>(
+    mut pipes: Vec<P>,
+    from: u64,
+    to: u64,
+) -> bool {
+    let n: u64 = Vec.len_linear(pipes)
+    if from >= n || to >= n || from == to {
+        return false
+    }
+    let tail1_count: u64 = n - 1 - from
+    let tail1: Vec<P> = Vec.new_linear<P>()
+    for _ in 0..tail1_count {
+        if (try Vec.pop_linear(mut pipes)).ok() is .Some(item) {
+            Vec.push_linear(mut tail1, move item)
+        }
+    }
+    let .Some(moved) = (try Vec.pop_linear(mut pipes)).ok() else {
+        for _ in 0..tail1_count {
+            if (try Vec.pop_linear(mut tail1)).ok() is .Some(item) {
+                Vec.push_linear(mut pipes, move item)
+            }
+        }
+        ops_combine_drop_empty(move tail1)
+        return false
+    }
+    for _ in 0..tail1_count {
+        if (try Vec.pop_linear(mut tail1)).ok() is .Some(item) {
+            Vec.push_linear(mut pipes, move item)
+        }
+    }
+    ops_combine_drop_empty(move tail1)
+    let rem_len: u64 = n - 1
+    let dst: u64 = if to < rem_len { to } else { rem_len }
+    let tail2_count: u64 = rem_len - dst
+    let tail2: Vec<P> = Vec.new_linear<P>()
+    for _ in 0..tail2_count {
+        if (try Vec.pop_linear(mut pipes)).ok() is .Some(item) {
+            Vec.push_linear(mut tail2, move item)
+        }
+    }
+    Vec.push_linear(mut pipes, move moved)
+    for _ in 0..tail2_count {
+        if (try Vec.pop_linear(mut tail2)).ok() is .Some(item) {
+            Vec.push_linear(mut pipes, move item)
+        }
+    }
+    ops_combine_drop_empty(move tail2)
+    true
 }
 
 priv fn ops_combine_collect_list_updates_into<T: std.Clone + std.Eq>(
@@ -1635,10 +1754,14 @@ pub fn DynamicCacheCombinePipe.move_source<K, T, P: ChangePipe<CacheChange<K, T>
     if from >= n || to >= n || from == to {
         return false
     }
-    let .Some(moved) = s.remove_source_at(from) else {
+    if !s.state.move_source(from, to) {
         return false
     }
-    let _cid: u64 = s.add_source(to, move moved)
+    if s.child_ids.try_remove(from) is .Some(cid) {
+        let _ok: bool = try { s.child_ids.insert(to, cid)?; true } catch { NotFound { .. } => false }
+    }
+    let _mp: bool = ops_combine_move_linear(mut s.pipes, from, to)
+    s.dirty_structure = true
     true
 }
 
@@ -1876,10 +1999,14 @@ pub fn DynamicListCombinePipe.move_source<T, P: ChangePipe<ListChange<T>> + Comb
     if from >= n || to >= n || from == to {
         return false
     }
-    let .Some(moved) = s.remove_source_at(from) else {
+    if !s.state.move_source(from, to) {
         return false
     }
-    let _cid: u64 = s.add_source(to, move moved)
+    if s.child_ids.try_remove(from) is .Some(cid) {
+        let _ok: bool = try { s.child_ids.insert(to, cid)?; true } catch { NotFound { .. } => false }
+    }
+    let _mp: bool = ops_combine_move_linear(mut s.pipes, from, to)
+    s.dirty_structure = true
     true
 }
 
@@ -1989,4 +2116,604 @@ impl<T: std.Clone + std.Eq + std.Hash + std.Storable, P: ChangePipe<ListChange<T
     ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
         clone_detached(s.poll()?)
     }
+}
+
+// =========================================================================
+// Reactive SourceList-backed Dynamic Combiners (and_dynamic / or_dynamic / xor_dynamic / except_dynamic)
+// =========================================================================
+
+/// Functor trait opening a cache ChangePipe from a descriptor stored in a SourceList<S>.
+pub trait CacheStreamConnector<S, K, T, P: ?Discard> {
+    fn connect_cache(s: Self, desc: S) -> P fails { CollectionError }
+}
+
+/// Functor trait opening a list ChangePipe from a descriptor stored in a SourceList<S>.
+pub trait ListStreamConnector<S, T, P: ?Discard> {
+    fn connect_list(s: Self, desc: S) -> P fails { CollectionError }
+}
+
+/// Ready-to-use linear registry of SourceCache handles indexed by u64 IDs for reactive dynamic combining.
+pub linear struct CacheSourceRegistry<K, T> {
+    priv sources: Vec<SourceCache<K, T>>
+}
+
+pub fn CacheSourceRegistry.new<K, T>() -> CacheSourceRegistry<K, T> {
+    CacheSourceRegistry { sources: Vec.new_linear<SourceCache<K, T>>() }
+}
+
+pub fn CacheSourceRegistry.register<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    mut reg: CacheSourceRegistry<K, T>,
+    source: SourceCache<K, T>,
+) -> u64 {
+    let id: u64 = Vec.len_linear(reg.sources)
+    Vec.push_linear(mut reg.sources, source.share())
+    id
+}
+
+pub fn CacheSourceRegistry.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    move reg: CacheSourceRegistry<K, T>,
+) {
+    let CacheSourceRegistry { sources } = reg
+    Vec.drain_with(move sources) { move src => SourceCache.close(move src) }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>
+    CacheStreamConnector<u64, K, T, CacheConnection<K, T>> for CacheSourceRegistry<K, T>
+{
+    fn connect_cache(s: CacheSourceRegistry<K, T>, desc: u64) -> CacheConnection<K, T> fails { CollectionError } {
+        let view: [SourceCache<K, T>] = Vec.view_linear(s.sources)
+        if desc >= view.len() {
+            fail .IndexOutOfRange
+        }
+        view[desc].connect()?
+    }
+}
+
+/// Ready-to-use linear registry of SourceList handles indexed by u64 IDs for reactive dynamic combining.
+pub linear struct ListSourceRegistry<T> {
+    priv sources: Vec<SourceList<T>>
+}
+
+pub fn ListSourceRegistry.new<T>() -> ListSourceRegistry<T> {
+    ListSourceRegistry { sources: Vec.new_linear<SourceList<T>>() }
+}
+
+pub fn ListSourceRegistry.register<T: std.Portable>(
+    mut reg: ListSourceRegistry<T>,
+    source: SourceList<T>,
+) -> u64 {
+    let id: u64 = Vec.len_linear(reg.sources)
+    Vec.push_linear(mut reg.sources, source.share())
+    id
+}
+
+pub fn ListSourceRegistry.close<T: std.Portable>(move reg: ListSourceRegistry<T>) {
+    let ListSourceRegistry { sources } = reg
+    Vec.drain_with(move sources) { move src => SourceList.close(move src) }
+}
+
+impl<T: std.Clone + std.Portable + std.Storable>
+    ListStreamConnector<u64, T, ListConnection<T>> for ListSourceRegistry<T>
+{
+    fn connect_list(s: ListSourceRegistry<T>, desc: u64) -> ListConnection<T> fails { CollectionError } {
+        let view: [SourceList<T>] = Vec.view_linear(s.sources)
+        if desc >= view.len() {
+            fail .IndexOutOfRange
+        }
+        view[desc].connect()?
+    }
+}
+
+/// Reactive dynamic cache combiner driven by a ChangePipe<ListChange<S>> of source descriptors.
+pub linear struct DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    priv sources_pipe: SP
+    priv connector: F
+    priv inner: DynamicCacheCombinePipe<K, T, P>
+    priv _phantom_s: Option<S>
+}
+
+pub fn DynamicCacheCombineStreamPipe.combine_dynamic_with<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+    operator: CombineOperator,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe {
+        sources_pipe,
+        connector,
+        inner: DynamicCacheCombinePipe.new<K, T, P>(operator),
+        _phantom_s: .None,
+    }
+}
+
+pub fn DynamicCacheCombineStreamPipe.and_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .And)
+}
+
+pub fn DynamicCacheCombineStreamPipe.or_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .Or)
+}
+
+pub fn DynamicCacheCombineStreamPipe.xor_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .Xor)
+}
+
+pub fn DynamicCacheCombineStreamPipe.except_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .Except)
+}
+
+pub fn DynamicCacheCombineStreamPipe.has_pending<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    F: ?Discard,
+>(
+    s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>,
+) -> bool {
+    ChangePipe.has_pending(s.sources_pipe) || s.inner.has_pending()
+}
+
+pub fn DynamicCacheCombineStreamPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    mut s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if ChangePipe.has_pending(s.sources_pipe) {
+        let parent_batches: Vec<ChangeSet<ListChange<S>>> = ChangePipe.poll_changes(mut s.sources_pipe)?
+        for pbatch in move parent_batches {
+            for change in move pbatch.changes {
+                match move change {
+                    .Add { index, item } => {
+                        let pipe: P = CacheStreamConnector.connect_cache(s.connector, item)?
+                        let _cid: u64 = s.inner.add_source(index, move pipe)
+                    }
+                    .AddRange { index, items } => {
+                        let offset: u64 = 0
+                        for item in move items {
+                            let pipe: P = CacheStreamConnector.connect_cache(s.connector, item)?
+                            let _cid: u64 = s.inner.add_source(std.u64.saturating_add(index, offset), move pipe)
+                            offset += 1
+                        }
+                    }
+                    .Replace { index, new, .. } => {
+                        if s.inner.remove_source_at(index) is .Some(old_p) {
+                            CombineSourceClose.close_handle(move old_p)
+                        }
+                        let pipe: P = CacheStreamConnector.connect_cache(s.connector, new)?
+                        let _cid: u64 = s.inner.add_source(index, move pipe)
+                    }
+                    .Move { from, to, .. } => {
+                        let _ok: bool = s.inner.move_source(from, to)
+                    }
+                    .Remove { index, .. } => {
+                        if s.inner.remove_source_at(index) is .Some(old_p) {
+                            CombineSourceClose.close_handle(move old_p)
+                        }
+                    }
+                    .RemoveRange { index, old } => {
+                        for _ in 0..old.len() {
+                            if s.inner.remove_source_at(index) is .Some(old_p) {
+                                CombineSourceClose.close_handle(move old_p)
+                            }
+                        }
+                    }
+                    .Refresh { .. } => {}
+                    .Clear { .. } => {
+                        let old_pipes: Vec<P> = s.inner.clear_sources()
+                        ops_combine_drop_empty(move old_pipes)
+                    }
+                }
+            }
+        }
+    }
+    s.inner.poll()?
+}
+
+pub fn DynamicCacheCombineStreamPipe.into_parts<
+    K,
+    T,
+    S,
+    SP: ?Discard,
+    P: CombineSourceClose + ?Discard,
+    F: ?Discard,
+>(
+    move s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>,
+) -> (SP, F) {
+    let DynamicCacheCombineStreamPipe { sources_pipe, connector, inner, _phantom_s: _ps } = s
+    let pipes: Vec<P> = inner.into_pipes()
+    ops_combine_drop_empty(move pipes)
+    (move sources_pipe, move connector)
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Eq + std.Storable,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+> ChangePipe<CacheChange<K, T>> for DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    fn has_pending(s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>) -> bool {
+        s.has_pending()
+    }
+
+    fn poll_changes(
+        mut s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>,
+    ) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        clone_detached(s.poll()?)
+    }
+}
+
+pub fn cache_combine_dynamic_with<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+    operator: CombineOperator,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, operator)
+}
+
+pub fn cache_and_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.and_dynamic(move sources_pipe, move connector)
+}
+
+pub fn cache_or_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.or_dynamic(move sources_pipe, move connector)
+}
+
+pub fn cache_xor_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.xor_dynamic(move sources_pipe, move connector)
+}
+
+pub fn cache_except_dynamic<
+    K,
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    F: CacheStreamConnector<S, K, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
+    DynamicCacheCombineStreamPipe.except_dynamic(move sources_pipe, move connector)
+}
+
+/// Reactive dynamic list combiner driven by a ChangePipe<ListChange<S>> of source descriptors.
+pub linear struct DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    priv sources_pipe: SP
+    priv connector: F
+    priv inner: DynamicListCombinePipe<T, P>
+    priv _phantom_s: Option<S>
+}
+
+pub fn DynamicListCombineStreamPipe.combine_dynamic_with<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+    operator: CombineOperator,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe {
+        sources_pipe,
+        connector,
+        inner: DynamicListCombinePipe.new<T, P>(operator),
+        _phantom_s: .None,
+    }
+}
+
+pub fn DynamicListCombineStreamPipe.and_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .And)
+}
+
+pub fn DynamicListCombineStreamPipe.or_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .Or)
+}
+
+pub fn DynamicListCombineStreamPipe.xor_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .Xor)
+}
+
+pub fn DynamicListCombineStreamPipe.except_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, .Except)
+}
+
+pub fn DynamicListCombineStreamPipe.has_pending<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    F: ?Discard,
+>(
+    s: DynamicListCombineStreamPipe<T, S, SP, P, F>,
+) -> bool {
+    ChangePipe.has_pending(s.sources_pipe) || s.inner.has_pending()
+}
+
+pub fn DynamicListCombineStreamPipe.poll<
+    T: std.Clone + std.Eq + std.Hash + std.Storable,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    mut s: DynamicListCombineStreamPipe<T, S, SP, P, F>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if ChangePipe.has_pending(s.sources_pipe) {
+        let parent_batches: Vec<ChangeSet<ListChange<S>>> = ChangePipe.poll_changes(mut s.sources_pipe)?
+        for pbatch in move parent_batches {
+            for change in move pbatch.changes {
+                match move change {
+                    .Add { index, item } => {
+                        let pipe: P = ListStreamConnector.connect_list(s.connector, item)?
+                        let _cid: u64 = s.inner.add_source(index, move pipe)
+                    }
+                    .AddRange { index, items } => {
+                        let offset: u64 = 0
+                        for item in move items {
+                            let pipe: P = ListStreamConnector.connect_list(s.connector, item)?
+                            let _cid: u64 = s.inner.add_source(std.u64.saturating_add(index, offset), move pipe)
+                            offset += 1
+                        }
+                    }
+                    .Replace { index, new, .. } => {
+                        if s.inner.remove_source_at(index) is .Some(old_p) {
+                            CombineSourceClose.close_handle(move old_p)
+                        }
+                        let pipe: P = ListStreamConnector.connect_list(s.connector, new)?
+                        let _cid: u64 = s.inner.add_source(index, move pipe)
+                    }
+                    .Move { from, to, .. } => {
+                        let _ok: bool = s.inner.move_source(from, to)
+                    }
+                    .Remove { index, .. } => {
+                        if s.inner.remove_source_at(index) is .Some(old_p) {
+                            CombineSourceClose.close_handle(move old_p)
+                        }
+                    }
+                    .RemoveRange { index, old } => {
+                        for _ in 0..old.len() {
+                            if s.inner.remove_source_at(index) is .Some(old_p) {
+                                CombineSourceClose.close_handle(move old_p)
+                            }
+                        }
+                    }
+                    .Refresh { .. } => {}
+                    .Clear { .. } => {
+                        let old_pipes: Vec<P> = s.inner.clear_sources()
+                        ops_combine_drop_empty(move old_pipes)
+                    }
+                }
+            }
+        }
+    }
+    s.inner.poll()?
+}
+
+pub fn DynamicListCombineStreamPipe.into_parts<
+    T,
+    S,
+    SP: ?Discard,
+    P: CombineSourceClose + ?Discard,
+    F: ?Discard,
+>(
+    move s: DynamicListCombineStreamPipe<T, S, SP, P, F>,
+) -> (SP, F) {
+    let DynamicListCombineStreamPipe { sources_pipe, connector, inner, _phantom_s: _ps } = s
+    let pipes: Vec<P> = inner.into_pipes()
+    ops_combine_drop_empty(move pipes)
+    (move sources_pipe, move connector)
+}
+
+impl<
+    T: std.Clone + std.Eq + std.Hash + std.Storable,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+> ChangePipe<ListChange<T>> for DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    fn has_pending(s: DynamicListCombineStreamPipe<T, S, SP, P, F>) -> bool {
+        s.has_pending()
+    }
+
+    fn poll_changes(
+        mut s: DynamicListCombineStreamPipe<T, S, SP, P, F>,
+    ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        clone_detached(s.poll()?)
+    }
+}
+
+pub fn list_combine_dynamic_with<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+    operator: CombineOperator,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.combine_dynamic_with(move sources_pipe, move connector, operator)
+}
+
+pub fn list_and_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.and_dynamic(move sources_pipe, move connector)
+}
+
+pub fn list_or_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.or_dynamic(move sources_pipe, move connector)
+}
+
+pub fn list_xor_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.xor_dynamic(move sources_pipe, move connector)
+}
+
+pub fn list_except_dynamic<
+    T,
+    S,
+    SP: ChangePipe<ListChange<S>> + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    F: ListStreamConnector<S, T, P> + ?Discard,
+>(
+    move sources_pipe: SP,
+    move connector: F,
+) -> DynamicListCombineStreamPipe<T, S, SP, P, F> {
+    DynamicListCombineStreamPipe.except_dynamic(move sources_pipe, move connector)
 }

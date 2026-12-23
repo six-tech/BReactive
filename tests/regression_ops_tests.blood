@@ -1,0 +1,1468 @@
+namespace breactive
+
+// ============================================================================
+// Helper structs and functors for Worker 1C regression tests
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct OpsRegItem {
+    id: u64
+    val: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct OpsRegJoinOut {
+    left_v: u64
+    right_v: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct OpsRegChild {
+    id: u64
+    group: u64
+    score: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct OpsRegNode {
+    id: u64
+    parent: u64
+    tag: u64
+}
+
+@derive(Copy)
+priv struct OpsRegSkipEvenJoinMapper {}
+
+impl JoinMapper<u64, u64, u64, OpsRegJoinOut> for OpsRegSkipEvenJoinMapper {
+    fn join_map(
+        _s: OpsRegSkipEvenJoinMapper,
+        key: u64,
+        left: Option<view u64>,
+        right: Option<view u64>,
+    ) -> Option<OpsRegJoinOut> {
+        if key % 2 == 0 {
+            return .None
+        }
+        let lv: u64 = match left {
+            .Some(v) => v.to_owned()
+            .None => 0
+        }
+        let rv: u64 = match right {
+            .Some(v) => v.to_owned()
+            .None => 0
+        }
+        .Some(OpsRegJoinOut { left_v: lv, right_v: rv })
+    }
+}
+
+@derive(Copy)
+priv struct OpsRegLeftJoinMapper {}
+
+impl JoinMapper<u64, u64, u64, OpsRegJoinOut> for OpsRegLeftJoinMapper {
+    fn join_map(
+        _s: OpsRegLeftJoinMapper,
+        _key: u64,
+        left: Option<view u64>,
+        right: Option<view u64>,
+    ) -> Option<OpsRegJoinOut> {
+        let .Some(lv) = left else {
+            return .None
+        }
+        let rv: u64 = match right {
+            .Some(v) => v.to_owned()
+            .None => 999
+        }
+        .Some(OpsRegJoinOut { left_v: lv.to_owned(), right_v: rv })
+    }
+}
+
+@derive(Copy)
+priv struct OpsRegJoinManySumMapper {}
+
+impl JoinManyMapper<u64, u64, u64, OpsRegChild, u64> for OpsRegJoinManySumMapper {
+    fn join_many_map(
+        _s: OpsRegJoinManySumMapper,
+        _key: u64,
+        left: Option<view u64>,
+        group: LiveCacheGroup<u64, OpsRegChild, u64>,
+    ) -> Option<u64> {
+        let .Some(lv) = left else {
+            return .None
+        }
+        let sum: u64 = lv.to_owned()
+        let items: Vec<OpsRegChild> = group.items()
+        for ch in items {
+            sum += ch.score
+        }
+        .Some(sum)
+    }
+}
+
+@derive(Copy)
+priv struct OpsRegChildGroupSelector {}
+
+impl KeySelector<OpsRegChild, u64> for OpsRegChildGroupSelector {
+    fn key(_s: OpsRegChildGroupSelector, item: OpsRegChild) -> u64 {
+        item.group
+    }
+}
+
+@derive(Copy)
+priv struct OpsRegNodeParentSelector {}
+
+impl KeySelector<OpsRegNode, u64> for OpsRegNodeParentSelector {
+    fn key(_s: OpsRegNodeParentSelector, item: OpsRegNode) -> u64 {
+        item.parent
+    }
+}
+
+@derive(Copy, Eq)
+priv struct OpsRegTreeTagPred {
+    min_tag: u64
+}
+
+impl TreePredicate<u64, OpsRegNode> for OpsRegTreeTagPred {
+    fn matches_node(s: OpsRegTreeTagPred, node: TreeNode<u64, OpsRegNode>) -> bool {
+        node.item.tag >= s.min_tag
+    }
+}
+
+@derive(Copy)
+priv struct OpsRegItemIdMapper {}
+
+impl OwnedMapper<OpsRegItem, u64> for OpsRegItemIdMapper {
+    fn map_owned(_s: OpsRegItemIdMapper, item: OpsRegItem) -> u64 {
+        item.id
+    }
+}
+
+priv fn ops_reg_item_ttl(item: OpsRegItem) -> Option<u64> {
+    if item.val == 0 {
+        .None
+    } else {
+        .Some(item.val)
+    }
+}
+
+priv fn ops_reg_u64_ttl_50(_x: u64) -> Option<u64> {
+    .Some(50)
+}
+
+priv struct OpsRegFailingBoolPipe {
+    err: ReactiveError
+    fired: bool
+}
+
+impl ValuePipe<bool> for OpsRegFailingBoolPipe {
+    fn has_pending(s: OpsRegFailingBoolPipe) -> bool {
+        !s.fired
+    }
+
+    fn poll_values(mut s: OpsRegFailingBoolPipe) -> Vec<bool> fails { ReactiveError } {
+        s.fired = true
+        fail s.err.clone()
+    }
+}
+
+priv struct OpsRegFailingU64Pipe {
+    err: ReactiveError
+    fired: bool
+}
+
+impl ValuePipe<u64> for OpsRegFailingU64Pipe {
+    fn has_pending(s: OpsRegFailingU64Pipe) -> bool {
+        !s.fired
+    }
+
+    fn poll_values(mut s: OpsRegFailingU64Pipe) -> Vec<u64> fails { ReactiveError } {
+        s.fired = true
+        fail s.err.clone()
+    }
+}
+
+priv struct OpsRegStaticVecPipe<T> {
+    batches: std.VecDeque<T>
+}
+
+impl<T: std.Clone + std.Storable> ValuePipe<T> for OpsRegStaticVecPipe<T> {
+    fn has_pending(s: OpsRegStaticVecPipe<T>) -> bool {
+        !s.batches.is_empty()
+    }
+
+    fn poll_values(mut s: OpsRegStaticVecPipe<T>) -> Vec<T> fails { ReactiveError } {
+        let out: Vec<T> = []
+        loop {
+            match s.batches.pop_front() {
+                .Some(v) => out.push(clone_detached(v))
+                .None => break
+            }
+        }
+        out
+    }
+}
+
+priv linear struct OpsRegSignalFactory {
+    sigs: Vec<Signal<u64>>
+}
+
+priv fn OpsRegSignalFactory.close(move f: OpsRegSignalFactory) {
+    let OpsRegSignalFactory { sigs } = f
+    Vec.drain_with(move sigs) { move s => Signal.close(move s) }
+}
+
+impl KeyedStreamFactory<u64, u64, SignalValueStream<u64>> for OpsRegSignalFactory {
+    fn make_stream(s: OpsRegSignalFactory, _item: u64, key: u64) -> SignalValueStream<u64> {
+        let view: [Signal<u64>] = Vec.view_linear(s.sigs)
+        let idx: u64 = if key < view.len() { key } else { 0 }
+        Signal.values(view[idx])
+    }
+}
+
+priv fn ops_reg_gt_ten(v: u64) -> bool {
+    v > 10
+}
+
+// ============================================================================
+// Bug #6 + ops_combine.blood tests
+// ============================================================================
+
+test "regression Bug #6: DynamicCacheCombinePipe.move_source preserves cached state in place" {
+    let c0: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let c1: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _b0: ChangeSet<CacheChange<u64, u64>> = c0.add_or_update_key(1, 100) catch { e => { SourceCache.close(move c0); SourceCache.close(move c1); fail e } }
+    let _b1: ChangeSet<CacheChange<u64, u64>> = c0.add_or_update_key(2, 200) catch { e => { SourceCache.close(move c0); SourceCache.close(move c1); fail e } }
+    let _b2: ChangeSet<CacheChange<u64, u64>> = c1.add_or_update_key(2, 250) catch { e => { SourceCache.close(move c0); SourceCache.close(move c1); fail e } }
+    let _b3: ChangeSet<CacheChange<u64, u64>> = c1.add_or_update_key(3, 300) catch { e => { SourceCache.close(move c0); SourceCache.close(move c1); fail e } }
+
+    // Except: sources[0] \ sources[1] -> initially {1: 100}.
+    let dyn_p: DynamicCacheCombinePipe<u64, u64, CacheConnection<u64, u64>> = DynamicCacheCombinePipe.new(.Except)
+    let p0: CacheConnection<u64, u64> = c0.connect() catch { e => {
+        let ps = dyn_p.into_pipes()
+        Vec.drain_with(move ps) { move p => CacheConnection.close(move p) }
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    let p1: CacheConnection<u64, u64> = c1.connect() catch { e => {
+        CacheConnection.close(move p0)
+        let ps = dyn_p.into_pipes()
+        Vec.drain_with(move ps) { move p => CacheConnection.close(move p) }
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    let _id0: u64 = dyn_p.add_source(0, move p0)
+    let _id1: u64 = dyn_p.add_source(1, move p1)
+
+    let view: ObservableCacheView<u64, u64, DynamicCacheCombinePipe<u64, u64, CacheConnection<u64, u64>>> = ObservableCacheView.new(move dyn_p)
+    let _n1: u64 = view.sync() catch { e => {
+        let dp = ObservableCacheView.into_pipe(move view)
+        let ps = dp.into_pipes()
+        Vec.drain_with(move ps) { move p => CacheConnection.close(move p) }
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    assert (view.keys() ?? []) == [1u64]
+    assert (view.lookup(1) ?? .None) == .Some(100)
+
+    // Move source 1 to index 0 WITHOUT destroying either source's mirrored state!
+    // Now Except is c1 \ c0 -> must be {3: 300} even though neither cache emitted new changes!
+    let dp_ref: DynamicCacheCombinePipe<u64, u64, CacheConnection<u64, u64>> = ObservableCacheView.into_pipe(move view)
+    assert dp_ref.move_source(1, 0)
+    let view2: ObservableCacheView<u64, u64, DynamicCacheCombinePipe<u64, u64, CacheConnection<u64, u64>>> = ObservableCacheView.new(move dp_ref)
+    // Wait: view2 starts fresh from the recompute delta; test directly via poll() on dp!
+    let dp2: DynamicCacheCombinePipe<u64, u64, CacheConnection<u64, u64>> = ObservableCacheView.into_pipe(move view2)
+    let moved_batches: Vec<ChangeSet<CacheChange<u64, u64>>> = dp2.poll() catch { e => {
+        let ps = dp2.into_pipes()
+        Vec.drain_with(move ps) { move p => CacheConnection.close(move p) }
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    let mirror: Map<u64, u64> = Map.new<u64, u64>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+    mirror.insert(1, 100)
+    let _p: u64 = order.push(1)
+    for b in move moved_batches {
+        apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+    }
+    assert order.to_vec() == [3u64]
+    assert mirror.get_cloned(3) == .Some(300)
+
+    let ps: Vec<CacheConnection<u64, u64>> = dp2.into_pipes()
+    Vec.drain_with(move ps) { move p => CacheConnection.close(move p) }
+    SourceCache.close(move c0)
+    SourceCache.close(move c1)
+}
+
+test "regression Bug #6: DynamicListCombinePipe.move_source preserves cached state in place" {
+    let l0: SourceList<u64> = SourceList.empty<u64>()
+    let l1: SourceList<u64> = SourceList.empty<u64>()
+    let _a0: ChangeSet<ListChange<u64>> = l0.add_range([10, 20]) catch { e => { SourceList.close(move l0); SourceList.close(move l1); fail e } }
+    let _a1: ChangeSet<ListChange<u64>> = l1.add_range([20, 30]) catch { e => { SourceList.close(move l0); SourceList.close(move l1); fail e } }
+
+    let dp: DynamicListCombinePipe<u64, ListConnection<u64>> = DynamicListCombinePipe.new(.Except)
+    let c0: ListConnection<u64> = l0.connect() catch { e => {
+        let ps = dp.into_pipes()
+        Vec.drain_with(move ps) { move p => ListConnection.close(move p) }
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    let c1: ListConnection<u64> = l1.connect() catch { e => {
+        ListConnection.close(move c0)
+        let ps = dp.into_pipes()
+        Vec.drain_with(move ps) { move p => ListConnection.close(move p) }
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    let _id0: u64 = dp.add_source(0, move c0)
+    let _id1: u64 = dp.add_source(1, move c1)
+
+    let items: Vec<u64> = []
+    let b1: Vec<ChangeSet<ListChange<u64>>> = dp.poll() catch { e => {
+        let ps = dp.into_pipes()
+        Vec.drain_with(move ps) { move p => ListConnection.close(move p) }
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    for b in move b1 {
+        apply_list_changes(mut items, b.changes.view_of())
+    }
+    assert items == [10u64]
+
+    // Move source 1 before source 0: now Except is l1 \ l0 == [30], preserving cached items!
+    assert dp.move_source(1, 0)
+    let b2: Vec<ChangeSet<ListChange<u64>>> = dp.poll() catch { e => {
+        let ps = dp.into_pipes()
+        Vec.drain_with(move ps) { move p => ListConnection.close(move p) }
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    for b in move b2 {
+        apply_list_changes(mut items, b.changes.view_of())
+    }
+    assert items == [30u64]
+
+    let ps: Vec<ListConnection<u64>> = dp.into_pipes()
+    Vec.drain_with(move ps) { move p => ListConnection.close(move p) }
+    SourceList.close(move l0)
+    SourceList.close(move l1)
+}
+
+test "regression ops_combine: preferred value winner, Move input, reverse recompute and Move emission" {
+    // 1. Preferred value on incremental update (source 1 updates shared key -> source 1 wins!)
+    let comb: CacheCombiner<u64, u64> = CacheCombiner.or(2)
+    let _c1: ChangeSet<CacheChange<u64, u64>> = comb.apply_source(
+        0,
+        ChangeSet.new([.Add { key: 1, current: 10, current_index: .Some(0) }], 1),
+    )
+    assert comb.lookup(1) == .Some(10)
+    let c2: ChangeSet<CacheChange<u64, u64>> = comb.apply_source(
+        1,
+        ChangeSet.new([.Add { key: 1, current: 99, current_index: .Some(0) }], 2),
+    )
+    assert comb.lookup(1) == .Some(99)
+    assert c2.len() == 1
+
+    // 2. CacheChange.Move input updates preferred value on incremental update!
+    let c3: ChangeSet<CacheChange<u64, u64>> = comb.apply_source(
+        0,
+        ChangeSet.new([.Move { key: 1, current: 77, current_index: 0, previous_index: 0 }], 3),
+    )
+    assert comb.lookup(1) == .Some(77)
+    assert c3.len() == 1
+
+    // 3. Recompute uses last source (rev) for Or/And/Xor, and emits .Move when key order changes!
+    let dyn_c: DynamicCacheCombiner<u64, u64> = DynamicCacheCombiner.new(.Or)
+    let id0: u64 = dyn_c.add_source(0)
+    let id1: u64 = dyn_c.add_source(1)
+    let _b0: ChangeSet<CacheChange<u64, u64>> = dyn_c.apply_child_batch(
+        id0,
+        ChangeSet.new([
+            .Add { key: 1, current: 10, current_index: .Some(0) },
+            .Add { key: 2, current: 20, current_index: .Some(1) },
+        ], 1),
+    )
+    let _b1: ChangeSet<CacheChange<u64, u64>> = dyn_c.apply_child_batch(
+        id1,
+        ChangeSet.new([
+            .Add { key: 3, current: 30, current_index: .Some(0) },
+            .Add { key: 1, current: 111, current_index: .Some(1) },
+        ], 2),
+    )
+    // Reorder sources: move id1 (keys [3, 1]) before id0 (keys [1, 2])
+    assert dyn_c.move_source(1, 0)
+    let recomp: ChangeSet<CacheChange<u64, u64>> = dyn_c.recompute(3)
+    // Recomputed key order must now be [3, 1, 2], with a .Move emitted, and key 1's value
+    // coming from the LAST source (now id0, value 10)!
+    assert dyn_c.keys() == [3u64, 1u64, 2u64]
+    assert dyn_c.lookup(1) == .Some(10)
+    let saw_move: bool = for ch in recomp.changes {
+        if ch is .Move { .. } {
+            break true
+        }
+    } else { false }
+    assert saw_move
+}
+
+test "regression ops_combine: reactive DynamicCacheCombineStreamPipe and DynamicListCombineStreamPipe" {
+    let c0: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let c1: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _e0: ChangeSet<CacheChange<u64, u64>> = c0.add_or_update_key(1, 10) catch { e => { SourceCache.close(move c0); SourceCache.close(move c1); fail e } }
+    let _e1: ChangeSet<CacheChange<u64, u64>> = c1.add_or_update_key(2, 20) catch { e => { SourceCache.close(move c0); SourceCache.close(move c1); fail e } }
+
+    let reg: CacheSourceRegistry<u64, u64> = CacheSourceRegistry.new<u64, u64>()
+    let r0: u64 = reg.register(c0)
+    let r1: u64 = reg.register(c1)
+
+    let active_ids: SourceList<u64> = SourceList.empty<u64>()
+    let _a0: ChangeSet<ListChange<u64>> = active_ids.push(r0) catch { e => {
+        CacheSourceRegistry.close(move reg)
+        SourceList.close(move active_ids)
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    let ids_conn: ListConnection<u64> = active_ids.connect() catch { e => {
+        CacheSourceRegistry.close(move reg)
+        SourceList.close(move active_ids)
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    let stream_pipe: DynamicCacheCombineStreamPipe<u64, u64, u64, ListConnection<u64>, CacheConnection<u64, u64>, CacheSourceRegistry<u64, u64>> = cache_or_dynamic(move ids_conn, move reg)
+    let view: ObservableCacheView<u64, u64, DynamicCacheCombineStreamPipe<u64, u64, u64, ListConnection<u64>, CacheConnection<u64, u64>, CacheSourceRegistry<u64, u64>>> = ObservableCacheView.new(move stream_pipe)
+    let _p1: u64 = view.sync() catch { e => {
+        let sp = ObservableCacheView.into_pipe(move view)
+        let (ic, rg) = sp.into_parts()
+        ListConnection.close(move ic)
+        CacheSourceRegistry.close(move rg)
+        SourceList.close(move active_ids)
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    assert (view.keys() ?? []) == [1u64]
+
+    let _a1: ChangeSet<ListChange<u64>> = active_ids.push(r1) catch { e => {
+        let sp = ObservableCacheView.into_pipe(move view)
+        let (ic, rg) = sp.into_parts()
+        ListConnection.close(move ic)
+        CacheSourceRegistry.close(move rg)
+        SourceList.close(move active_ids)
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    let _p2: u64 = view.sync() catch { e => {
+        let sp = ObservableCacheView.into_pipe(move view)
+        let (ic, rg) = sp.into_parts()
+        ListConnection.close(move ic)
+        CacheSourceRegistry.close(move rg)
+        SourceList.close(move active_ids)
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+        fail e
+    } }
+    assert (view.keys() ?? []) == [1u64, 2u64]
+
+    let sp = ObservableCacheView.into_pipe(move view)
+    let (ic, rg) = sp.into_parts()
+    ListConnection.close(move ic)
+    CacheSourceRegistry.close(move rg)
+    SourceList.close(move active_ids)
+    SourceCache.close(move c0)
+    SourceCache.close(move c1)
+
+    // Reactive list combiner
+    let l0: SourceList<u64> = SourceList.empty<u64>()
+    let l1: SourceList<u64> = SourceList.empty<u64>()
+    let _la0: ChangeSet<ListChange<u64>> = l0.add_range([1, 2]) catch { e => { SourceList.close(move l0); SourceList.close(move l1); fail e } }
+    let _la1: ChangeSet<ListChange<u64>> = l1.add_range([2, 3]) catch { e => { SourceList.close(move l0); SourceList.close(move l1); fail e } }
+    let lreg: ListSourceRegistry<u64> = ListSourceRegistry.new<u64>()
+    let lr0: u64 = lreg.register(l0)
+    let lr1: u64 = lreg.register(l1)
+    let lids: SourceList<u64> = SourceList.empty<u64>()
+    let _lia: ChangeSet<ListChange<u64>> = lids.add_range([lr0, lr1]) catch { e => {
+        ListSourceRegistry.close(move lreg)
+        SourceList.close(move lids)
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    let lconn: ListConnection<u64> = lids.connect() catch { e => {
+        ListSourceRegistry.close(move lreg)
+        SourceList.close(move lids)
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    let lpipe: DynamicListCombineStreamPipe<u64, u64, ListConnection<u64>, ListConnection<u64>, ListSourceRegistry<u64>> = list_except_dynamic(move lconn, move lreg)
+    let lview: ObservableListView<u64, DynamicListCombineStreamPipe<u64, u64, ListConnection<u64>, ListConnection<u64>, ListSourceRegistry<u64>>> = ObservableListView.new(move lpipe)
+    let _lp1: u64 = lview.sync() catch { e => {
+        let lp = ObservableListView.into_pipe(move lview)
+        let (lc, lg) = lp.into_parts()
+        ListConnection.close(move lc)
+        ListSourceRegistry.close(move lg)
+        SourceList.close(move lids)
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    assert (lview.items() ?? []) == [1u64]
+    let _lmv: ChangeSet<ListChange<u64>> = lids.move_item(1, 0) catch { e => {
+        let lp = ObservableListView.into_pipe(move lview)
+        let (lc, lg) = lp.into_parts()
+        ListConnection.close(move lc)
+        ListSourceRegistry.close(move lg)
+        SourceList.close(move lids)
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    let _lp2: u64 = lview.sync() catch { e => {
+        let lp = ObservableListView.into_pipe(move lview)
+        let (lc, lg) = lp.into_parts()
+        ListConnection.close(move lc)
+        ListSourceRegistry.close(move lg)
+        SourceList.close(move lids)
+        SourceList.close(move l0)
+        SourceList.close(move l1)
+        fail e
+    } }
+    assert (lview.items() ?? []) == [3u64]
+    let lp = ObservableListView.into_pipe(move lview)
+    let (lc, lg) = lp.into_parts()
+    ListConnection.close(move lc)
+    ListSourceRegistry.close(move lg)
+    SourceList.close(move lids)
+    SourceList.close(move l0)
+    SourceList.close(move l1)
+}
+
+// ============================================================================
+// Bug #7 + ops_join.blood tests
+// ============================================================================
+
+test "regression Bug #7: ops_join_reorder_result filters None mapper outputs and emits LIS 1 move" {
+    let left: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let right: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _l0: ChangeSet<CacheChange<u64, u64>> = left.edit { mut u =>
+        u.add_or_update_key(1, 10)
+        u.add_or_update_key(2, 20)
+        u.add_or_update_key(3, 30)
+        u.add_or_update_key(4, 40)
+        u.add_or_update_key(5, 50)
+    } catch { e => { SourceCache.close(move left); SourceCache.close(move right); fail e } }
+    let _r0: ChangeSet<CacheChange<u64, u64>> = right.edit { mut u =>
+        u.add_or_update_key(1, 1)
+        u.add_or_update_key(2, 2)
+        u.add_or_update_key(3, 3)
+        u.add_or_update_key(4, 4)
+        u.add_or_update_key(5, 5)
+    } catch { e => { SourceCache.close(move left); SourceCache.close(move right); fail e } }
+
+    // OpsRegSkipEvenJoinMapper returns .None for even keys (2, 4), so output keys are [1, 3, 5].
+    let lc: CacheConnection<u64, u64> = left.connect() catch { e => { SourceCache.close(move left); SourceCache.close(move right); fail e } }
+    let rc: CacheConnection<u64, u64> = right.connect() catch { e => { CacheConnection.close(move lc); SourceCache.close(move left); SourceCache.close(move right); fail e } }
+    let jp = inner_join(move lc, move rc, OpsRegSkipEvenJoinMapper {})
+    let b1: Vec<ChangeSet<CacheChange<u64, OpsRegJoinOut>>> = jp.poll() catch { e => {
+        let (a, b) = jp.into_parts()
+        CacheConnection.close(move a)
+        CacheConnection.close(move b)
+        SourceCache.close(move left)
+        SourceCache.close(move right)
+        fail e
+    } }
+    let mirror: Map<u64, OpsRegJoinOut> = Map.new<u64, OpsRegJoinOut>()
+    let order: KeyOrder<u64> = KeyOrder.new<u64>()
+    for b in move b1 {
+        apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+    }
+    assert order.to_vec() == [1u64, 3u64, 5u64]
+
+    // Move key 5 to index 0 in left -> desired is [5, 1, 2, 3, 4], filtered is [5, 1, 3].
+    // With LIS minimal moves, moving 5 to front emits EXACTLY 1 .Move (not 2!).
+    let _mv: ChangeSet<CacheChange<u64, u64>> = left.edit { mut u =>
+        let _ok: bool = u.move_key(5, 0)
+    } catch { e => {
+        let (a, b) = jp.into_parts()
+        CacheConnection.close(move a)
+        CacheConnection.close(move b)
+        SourceCache.close(move left)
+        SourceCache.close(move right)
+        fail e
+    } }
+    let b2: Vec<ChangeSet<CacheChange<u64, OpsRegJoinOut>>> = jp.poll() catch { e => {
+        let (a, b) = jp.into_parts()
+        CacheConnection.close(move a)
+        CacheConnection.close(move b)
+        SourceCache.close(move left)
+        SourceCache.close(move right)
+        fail e
+    } }
+    let move_count: u64 = 0
+    for b in move b2 {
+        for ch in b.changes {
+            if ch is .Move { .. } {
+                move_count += 1
+            }
+        }
+        apply_cache_changes(mut mirror, mut order, b.changes.view_of())
+    }
+    assert move_count == 1
+    assert order.to_vec() == [5u64, 1u64, 3u64]
+
+    let (a, b) = jp.into_parts()
+    CacheConnection.close(move a)
+    CacheConnection.close(move b)
+    SourceCache.close(move left)
+    SourceCache.close(move right)
+}
+
+test "regression ops_join: Left join polls right before left at startup (zero spurious Update)" {
+    let left: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let right: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _l0: ChangeSet<CacheChange<u64, u64>> = left.add_or_update_key(1, 10) catch { e => { SourceCache.close(move left); SourceCache.close(move right); fail e } }
+    let _r0: ChangeSet<CacheChange<u64, u64>> = right.add_or_update_key(1, 55) catch { e => { SourceCache.close(move left); SourceCache.close(move right); fail e } }
+
+    let lc: CacheConnection<u64, u64> = left.connect() catch { e => { SourceCache.close(move left); SourceCache.close(move right); fail e } }
+    let rc: CacheConnection<u64, u64> = right.connect() catch { e => { CacheConnection.close(move lc); SourceCache.close(move left); SourceCache.close(move right); fail e } }
+    let jp = left_join(move lc, move rc, OpsRegLeftJoinMapper {})
+    let batches: Vec<ChangeSet<CacheChange<u64, OpsRegJoinOut>>> = jp.poll() catch { e => {
+        let (a, b) = jp.into_parts()
+        CacheConnection.close(move a)
+        CacheConnection.close(move b)
+        SourceCache.close(move left)
+        SourceCache.close(move right)
+        fail e
+    } }
+    // Must emit exactly ONE batch with ONE Add(10, 55) — no Add(10, 999) + Update(10, 55)!
+    assert batches.len() == 1
+    assert batches[0].changes.len() == 1
+    assert batches[0].changes[0] == .Add { key: 1, current: OpsRegJoinOut { left_v: 10, right_v: 55 }, current_index: .Some(0) }
+
+    let (a, b) = jp.into_parts()
+    CacheConnection.close(move a)
+    CacheConnection.close(move b)
+    SourceCache.close(move left)
+    SourceCache.close(move right)
+}
+
+test "regression ops_join: CacheJoinMany move migrates groups and preserves emptied group Remove" {
+    let jm: CacheJoinMany<u64, u64, u64, OpsRegChild, u64> = CacheJoinMany.new(.Inner)
+    let _l1: ChangeSet<CacheChange<u64, u64>> = jm.apply_left(
+        ChangeSet.new([
+            .Add { key: 1, current: 10, current_index: .Some(0) },
+            .Add { key: 2, current: 20, current_index: .Some(1) },
+        ], 1),
+    ) { _k, lv, grp =>
+        let .Some(v) = lv else { return .None }
+        let s: u64 = v.to_owned()
+        for c in grp.items() {
+            s += c.score
+        }
+        .Some(s)
+    }
+    let _r1: ChangeSet<CacheChange<u64, u64>> = jm.apply_right(
+        ChangeSet.new([.Add { key: 100, current: OpsRegChild { id: 100, group: 1, score: 5 }, current_index: .Some(0) }], 2),
+        { ch => ch.group },
+    ) { _k, lv, grp =>
+        let .Some(v) = lv else { return .None }
+        let s: u64 = v.to_owned()
+        for c in grp.items() {
+            s += c.score
+        }
+        .Some(s)
+    }
+    let _drain1: Vec<GroupMemberBatch<u64, CacheChange<u64, OpsRegChild>>> = jm.drain_group_batches()
+    assert jm.lookup(1) == .Some(15)
+    assert jm.lookup(2) == .None
+
+    // Move right item 100 with updated group 2 -> must migrate from group 1 to group 2!
+    let _r2: ChangeSet<CacheChange<u64, u64>> = jm.apply_right(
+        ChangeSet.new([.Move { key: 100, current: OpsRegChild { id: 100, group: 2, score: 7 }, current_index: 0, previous_index: 0 }], 3),
+        { ch => ch.group },
+    ) { _k, lv, grp =>
+        let .Some(v) = lv else { return .None }
+        let s: u64 = v.to_owned()
+        for c in grp.items() {
+            s += c.score
+        }
+        .Some(s)
+    }
+    assert jm.lookup(1) == .None
+    assert jm.lookup(2) == .Some(27)
+    let _drain2: Vec<GroupMemberBatch<u64, CacheChange<u64, OpsRegChild>>> = jm.drain_group_batches()
+
+    // Remove left key 2, then remove right item 100 (group 2 becomes empty & unused).
+    // drain_group_batches MUST still deliver group 2's inner .Remove!
+    let _l2: ChangeSet<CacheChange<u64, u64>> = jm.apply_left(
+        ChangeSet.new([.Remove { key: 2, previous: 20, previous_index: .Some(1) }], 4),
+    ) { _k, lv, grp =>
+        let .Some(v) = lv else { return .None }
+        let s: u64 = v.to_owned()
+        for c in grp.items() {
+            s += c.score
+        }
+        .Some(s)
+    }
+    let _r3: ChangeSet<CacheChange<u64, u64>> = jm.apply_right(
+        ChangeSet.new([.Remove { key: 100, previous: OpsRegChild { id: 100, group: 2, score: 7 }, previous_index: .Some(0) }], 5),
+        { ch => ch.group },
+    ) { _k, lv, grp =>
+        let .Some(v) = lv else { return .None }
+        let s: u64 = v.to_owned()
+        for c in grp.items() {
+            s += c.score
+        }
+        .Some(s)
+    }
+    let retired: Vec<GroupMemberBatch<u64, CacheChange<u64, OpsRegChild>>> = jm.drain_group_batches()
+    let saw_group2_remove: bool = false
+    for gb in retired {
+        if gb.group_key == 2 {
+            for ch in gb.batch.changes {
+                if ch is .Remove { key: 100, .. } {
+                    saw_group2_remove = true
+                }
+            }
+        }
+    }
+    assert saw_group2_remove
+}
+
+// ============================================================================
+// Bug #8 + ops_limit.blood tests
+// ============================================================================
+
+test "regression Bug #8: SourceListLimiter and SourceCacheLimiter retry order, with_errors, and ValuePipe" {
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    let _a1: ChangeSet<ListChange<u64>> = list.add_range([1, 2, 3]) catch { e => { SourceList.close(move list); fail e } }
+    let lim: SourceListLimiter<u64> = limit_list_size_to_with_errors(list, 2) catch { e => { SourceList.close(move list); fail e } }
+
+    // Trigger NestedUpdate while holding list's lock during poll_expired:
+    // the error must be captured in lim.take_errors(), and oldest item (1) must stay oldest!
+    let _ed: ChangeSet<ListChange<u64>> = list.edit { mut u =>
+        let exp_res: Result<Vec<u64>, CollectionError> = try { lim.poll_expired()? }
+        assert exp_res == .Ok([])
+        // Add item 4 while still inside the lock
+        u.push(4)
+    } catch { e => { SourceListLimiter.close(move lim); SourceList.close(move list); fail e } }
+    let errs: Vec<CollectionError> = lim.take_errors()
+    assert errs.len() == 1
+    assert errs[0] == .NestedUpdate
+
+    // Now poll via ValuePipe<Vec<u64>>: MUST evict 1 and 2 (keeping 3 and 4) — proving 1 stayed oldest!
+    assert ValuePipe.has_pending(lim)
+    let batches: Vec<Vec<u64>> = ValuePipe.poll_values(mut lim) catch { _e => {
+        SourceListLimiter.close(move lim)
+        SourceList.close(move list)
+        assert false
+        []
+    } }
+    assert batches.len() == 1
+    assert batches[0] == [1u64, 2u64]
+    let remaining: Vec<u64> = list.items() catch { e => { SourceListLimiter.close(move lim); SourceList.close(move list); fail e } }
+    assert remaining == [3u64, 4u64]
+    SourceListLimiter.close(move lim)
+    SourceList.close(move list)
+
+    // Same for SourceCacheLimiter
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _ca: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+        u.add_or_update_key(10, 100)
+        u.add_or_update_key(20, 200)
+        u.add_or_update_key(30, 300)
+    } catch { e => { SourceCache.close(move cache); fail e } }
+    let clim: SourceCacheLimiter<u64, u64> = limit_cache_size_to_with_errors(cache, 2) catch { e => { SourceCache.close(move cache); fail e } }
+    let _ced: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+        let ev_res: Result<Vec<CacheEntry<u64, u64>>, CollectionError> = try { clim.poll_expired()? }
+        assert ev_res == .Ok([])
+        u.add_or_update_key(40, 400)
+    } catch { e => { SourceCacheLimiter.close(move clim); SourceCache.close(move cache); fail e } }
+    let cerrs: Vec<CollectionError> = clim.take_errors()
+    assert cerrs.len() == 1
+    assert cerrs[0] == .NestedUpdate
+    let cbatches: Vec<Vec<CacheEntry<u64, u64>>> = ValuePipe.poll_values(mut clim) catch { _e => {
+        SourceCacheLimiter.close(move clim)
+        SourceCache.close(move cache)
+        assert false
+        []
+    } }
+    assert cbatches.len() == 1
+    assert cbatches[0].len() == 2
+    assert cbatches[0][0].key == 10
+    assert cbatches[0][1].key == 20
+    SourceCacheLimiter.close(move clim)
+    SourceCache.close(move cache)
+}
+
+// ============================================================================
+// Bug #15 + ops_expire.blood tests
+// ============================================================================
+
+test "regression Bug #15: polling mode CacheExpirePipe and ListExpirePipe never expire eagerly on poll" {
+    let sched: ManualClock = ManualClock.new()
+    provide { ManualScheduler(sched.share_state()) } {
+        let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let _c1: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(1, 10) catch { e => { SourceCache.close(move cache); ManualClock.close(move sched); fail e } }
+        let conn: CacheConnection<u64, u64> = cache.connect() catch { e => { SourceCache.close(move cache); ManualClock.close(move sched); fail e } }
+        let exp = cache_expire_after_with_polling_fn(move conn, ops_reg_u64_ttl_50, 100)
+
+        let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = exp.poll() catch { e => {
+            CacheConnection.close(exp.close())
+            SourceCache.close(move cache)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        assert b1.len() == 1
+        assert exp.is_timer_armed()
+        let gen: u64 = exp.active_timer_generation()
+
+        // Advance time to 60ns (past TTL 50ns, BEFORE polling interval 100ns).
+        // poll() MUST NOT eagerly expire key 1!
+        let _due60: Vec<u64> = sched.advance_ns(60)
+        let b_mid: Vec<ChangeSet<CacheChange<u64, u64>>> = exp.poll() catch { e => {
+            CacheConnection.close(exp.close())
+            SourceCache.close(move cache)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        assert b_mid.is_empty()
+
+        // Advance to 100ns -> polling timer fires -> now key 1 expires!
+        let due100: Vec<u64> = sched.advance_ns(40)
+        assert due100 == [gen]
+        let fired: Option<ChangeSet<CacheChange<u64, u64>>> = exp.on_timer_fired(gen)
+        assert fired is .Some(_)
+
+        CacheConnection.close(exp.close())
+        SourceCache.close(move cache)
+
+        // Same for ListExpirePipe + SourceListExpirePipe + SourceCacheExpirePipe
+        let list: SourceList<u64> = SourceList.empty<u64>()
+        let _l1: ChangeSet<ListChange<u64>> = list.push(42) catch { e => { SourceList.close(move list); ManualClock.close(move sched); fail e } }
+        let lconn: ListConnection<u64> = list.connect() catch { e => { SourceList.close(move list); ManualClock.close(move sched); fail e } }
+        let lexp = list_expire_after_with_polling_fn(move lconn, ops_reg_u64_ttl_50, 100)
+        let _lb1: Vec<ChangeSet<ListChange<u64>>> = lexp.poll() catch { e => {
+            ListConnection.close(lexp.close())
+            SourceList.close(move list)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        let lgen: u64 = lexp.active_timer_generation()
+        let _ldue: Vec<u64> = sched.advance_ns(60)
+        let lb_mid: Vec<ChangeSet<ListChange<u64>>> = lexp.poll() catch { e => {
+            ListConnection.close(lexp.close())
+            SourceList.close(move list)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        assert lb_mid.is_empty()
+        let _ldue2: Vec<u64> = sched.advance_ns(40)
+        assert lexp.on_timer_fired(lgen) is .Some(_)
+        ListConnection.close(lexp.close())
+
+        // SourceListExpirePipe removes directly from SourceList
+        let slp: SourceListExpirePipe<u64, FnTtlSelector<u64>> = source_list_expire_after_fn(list, ops_reg_u64_ttl_50) catch { e => { SourceList.close(move list); ManualClock.close(move sched); fail e } }
+        let _sr0: Vec<u64> = slp.poll() catch { e => { slp.close(); SourceList.close(move list); ManualClock.close(move sched); fail e } }
+        let sgen: u64 = slp.active_timer_generation()
+        let _sadv: Vec<u64> = sched.advance_ns(50)
+        let removed: Vec<u64> = slp.on_timer_fired(sgen) catch { e => { slp.close(); SourceList.close(move list); ManualClock.close(move sched); fail e } }
+        assert removed == [42u64]
+        assert (list.len() catch { e => { slp.close(); SourceList.close(move list); ManualClock.close(move sched); fail e } }) == 0
+        slp.close()
+        SourceList.close(move list)
+
+        // ExpiryTimer.plan_now schedules at delay 0
+        let t: ExpiryTimer = ExpiryTimer.new(.None)
+        t.plan_now(Scheduler.now_ns())
+        assert t.is_armed()
+        let tgen: u64 = t.active_generation()
+        let due_now: Vec<u64> = sched.advance_ns(0)
+        assert due_now == [tgen]
+        t.close()
+    }
+    ManualClock.close(move sched)
+}
+
+// ============================================================================
+// Bug #17 + ops_tree.blood tests
+// ============================================================================
+
+test "regression Bug #17: CacheTree Move reorders siblings and 3-cycle indirect break re-attaches" {
+    let tree: CacheTree<u64, OpsRegNode> = CacheTree.new<u64, OpsRegNode>()
+    // Bug #17a: sibling reorder on Move
+    let _b1: ChangeSet<CacheChange<u64, TreeNode<u64, OpsRegNode>>> = tree.apply_roots(
+        ChangeSet.new([
+            .Add { key: 1, current: OpsRegNode { id: 1, parent: 0, tag: 1 }, current_index: .Some(0) },
+            .Add { key: 2, current: OpsRegNode { id: 2, parent: 1, tag: 1 }, current_index: .Some(1) },
+            .Add { key: 3, current: OpsRegNode { id: 3, parent: 1, tag: 1 }, current_index: .Some(2) },
+        ], 1),
+    ) { n => n.parent }
+    assert tree.children_keys(1) == [2u64, 3u64]
+
+    // Move child 3 before child 2 in source order -> parent 1's children must become [3, 2]!
+    let _b2: ChangeSet<CacheChange<u64, TreeNode<u64, OpsRegNode>>> = tree.apply_roots(
+        ChangeSet.new([
+            .Move { key: 3, current: OpsRegNode { id: 3, parent: 1, tag: 1 }, current_index: 1, previous_index: 2 },
+        ], 2),
+    ) { n => n.parent }
+    assert tree.children_keys(1) == [3u64, 2u64]
+
+    // Bug #17b: 3-node cycle 10->20->30->10 (adds: 10->20 attached, 30->10 attached, 20->30 blocked).
+    // Removing 10 (NOT direct parent of 20!) breaks the 3-cycle indirectly so 20 re-attaches under 30!
+    let cyc: CacheTree<u64, OpsRegNode> = CacheTree.new<u64, OpsRegNode>()
+    let _c1: ChangeSet<CacheChange<u64, TreeNode<u64, OpsRegNode>>> = cyc.apply_roots(
+        ChangeSet.new([
+            .Add { key: 10, current: OpsRegNode { id: 10, parent: 20, tag: 1 }, current_index: .Some(0) },
+            .Add { key: 20, current: OpsRegNode { id: 20, parent: 30, tag: 1 }, current_index: .Some(1) },
+            .Add { key: 30, current: OpsRegNode { id: 30, parent: 10, tag: 1 }, current_index: .Some(2) },
+        ], 1),
+    ) { n => n.parent }
+    assert cyc.has_cycle_edge()
+    assert cyc.parent_of(20) == .None
+
+    let _c2: ChangeSet<CacheChange<u64, TreeNode<u64, OpsRegNode>>> = cyc.apply_roots(
+        ChangeSet.new([
+            .Remove { key: 10, previous: OpsRegNode { id: 10, parent: 20, tag: 1 }, previous_index: .Some(0) },
+        ], 2),
+    ) { n => n.parent }
+    assert !cyc.has_cycle_edge()
+    assert cyc.parent_of(20) == .Some(30)
+    assert cyc.children_keys(30) == [20u64]
+}
+
+test "regression ops_tree: FilteredTreeStreamPipe reacts to ValuePipe predicate changes" {
+    let src: SourceCache<u64, OpsRegNode> = SourceCache.new<u64, OpsRegNode>()
+    let _a: ChangeSet<CacheChange<u64, OpsRegNode>> = src.edit { mut u =>
+        u.add_or_update_key(1, OpsRegNode { id: 1, parent: 0, tag: 5 })
+        u.add_or_update_key(2, OpsRegNode { id: 2, parent: 1, tag: 15 })
+    } catch { e => { SourceCache.close(move src); fail e } }
+    let pred_sig: Signal<OpsRegTreeTagPred> = Signal.new(OpsRegTreeTagPred { min_tag: 10 })
+    let pred_stream: SignalValueStream<OpsRegTreeTagPred> = Signal.values(pred_sig)
+    let conn: CacheConnection<u64, OpsRegNode> = src.connect() catch { e => {
+        SignalValueStream.close(move pred_stream)
+        Signal.close(move pred_sig)
+        SourceCache.close(move src)
+        fail e
+    } }
+    let ftp: FilteredTreeStreamPipe<CacheConnection<u64, OpsRegNode>, SignalValueStream<OpsRegTreeTagPred>, u64, OpsRegNode, OpsRegNodeParentSelector, OpsRegTreeTagPred> = transform_to_tree_with_predicate_stream(move conn, OpsRegNodeParentSelector {}, move pred_stream)
+    let view: ObservableCacheView<u64, TreeNode<u64, OpsRegNode>, FilteredTreeStreamPipe<CacheConnection<u64, OpsRegNode>, SignalValueStream<OpsRegTreeTagPred>, u64, OpsRegNode, OpsRegNodeParentSelector, OpsRegTreeTagPred>> = ObservableCacheView.new(move ftp)
+    let _p1: u64 = view.sync() catch { e => {
+        let p = ObservableCacheView.into_pipe(move view)
+        let (c, ps) = p.into_parts()
+        CacheConnection.close(move c)
+        SignalValueStream.close(move ps)
+        Signal.close(move pred_sig)
+        SourceCache.close(move src)
+        fail e
+    } }
+    assert (view.keys() ?? []) == [2u64]
+
+    // Lower predicate threshold via Signal -> next poll includes node 1 too!
+    let _set: Option<SignalChange<OpsRegTreeTagPred>> = pred_sig.set(OpsRegTreeTagPred { min_tag: 1 })
+    let _p2: u64 = view.sync() catch { e => {
+        let p = ObservableCacheView.into_pipe(move view)
+        let (c, ps) = p.into_parts()
+        CacheConnection.close(move c)
+        SignalValueStream.close(move ps)
+        Signal.close(move pred_sig)
+        SourceCache.close(move src)
+        fail e
+    } }
+    assert (view.keys() ?? []) == [1u64, 2u64]
+
+    let p = ObservableCacheView.into_pipe(move view)
+    let (c, ps) = p.into_parts()
+    CacheConnection.close(move c)
+    SignalValueStream.close(move ps)
+    Signal.close(move pred_sig)
+    SourceCache.close(move src)
+}
+
+// ============================================================================
+// Bug #5 + ops_populate.blood tests
+// ============================================================================
+
+test "regression Bug #5: adapter expiration, per-item ExpirationSelector, in-place CacheValueAdapter LRU, OrderedWriter, ErrorChannel, batch adapters" {
+    // 1. CacheValueAdapterState updates existing key in place (preserving key order) while LRU evicts oldest!
+    let cst: CacheValueAdapterState<u64, OpsRegItem> = CacheValueAdapterState.new(ChangeSetAdapterOptions.limit(2))
+    let _u1 = cst.upsert_value(OpsRegItem { id: 1, val: 10 }) { x => x.id }
+    let _u2 = cst.upsert_value(OpsRegItem { id: 2, val: 20 }) { x => x.id }
+    // Update key 1: must stay at index 0, but become most-recently-updated for LRU!
+    let u3 = cst.upsert_value(OpsRegItem { id: 1, val: 11 }) { x => x.id }
+    assert cst.keys() == [1u64, 2u64]
+    assert u3.changes[0] == .Update {
+        key: 1,
+        current: OpsRegItem { id: 1, val: 11 },
+        previous: OpsRegItem { id: 1, val: 10 },
+        current_index: .Some(0),
+        previous_index: .Some(0),
+    }
+    // Insert key 3 -> limit 2 -> key 2 (LRU) evicted, NOT key 1!
+    let _u4 = cst.upsert_value(OpsRegItem { id: 3, val: 30 }) { x => x.id }
+    assert cst.keys() == [1u64, 3u64]
+
+    // 2. Bug #5: ChangeSetAdapterOptions.with_expire_after genuinely evicts via Scheduler!
+    let sched: ManualClock = ManualClock.new()
+    provide { ManualScheduler(sched.share_state()) } {
+        let sig: Signal<OpsRegItem> = Signal.new(OpsRegItem { id: 1, val: 50 })
+        let vs: SignalValueStream<OpsRegItem> = Signal.values(sig)
+        let opts: ChangeSetAdapterOptions = ChangeSetAdapterOptions.default_options().with_expire_after(50, .None)
+        let adapter: ValueToListChangeSetPipe<SignalValueStream<OpsRegItem>, OpsRegItem> = to_list_change_set_with_options(move vs, opts)
+        let b1: Vec<ChangeSet<ListChange<OpsRegItem>>> = adapter.poll_scheduled() catch { e => {
+            adapter.close_timer()
+            SignalValueStream.close(adapter.into_upstream())
+            Signal.close(move sig)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        assert b1.len() == 1
+        assert adapter.is_timer_armed()
+        let gen: u64 = adapter.active_timer_generation()
+        let _adv: Vec<u64> = sched.advance_ns(50)
+        let exp: Option<ChangeSet<ListChange<OpsRegItem>>> = adapter.on_timer_fired(gen)
+        assert exp is .Some(_)
+        adapter.close_timer()
+        SignalValueStream.close(adapter.into_upstream())
+        Signal.close(move sig)
+
+        // Per-item ExpirationSelector on cache batch adapter
+        let bq: std.VecDeque<Vec<OpsRegItem>> = std.VecDeque.new<Vec<OpsRegItem>>()
+        bq.push_back([OpsRegItem { id: 1, val: 30 }, OpsRegItem { id: 2, val: 0 }])
+        let bpipe: OpsRegStaticVecPipe<Vec<OpsRegItem>> = OpsRegStaticVecPipe { batches: move bq }
+        let cadapt: ValueBatchToCacheChangeSetPipe<OpsRegStaticVecPipe<Vec<OpsRegItem>>, u64, OpsRegItem, OpsRegItemIdMapper> = to_cache_change_set_batches(move bpipe, OpsRegItemIdMapper {})
+        let cb1: Vec<ChangeSet<CacheChange<u64, OpsRegItem>>> = cadapt.poll_with_expiration_selector(FnExpirationSelector.new(ops_reg_item_ttl)) catch { e => {
+            let _u = cadapt.into_upstream()
+            ManualClock.close(move sched)
+            fail e
+        } }
+        assert cb1.len() == 1
+        let _adv2: Vec<u64> = sched.advance_ns(30)
+        let cb2: Vec<ChangeSet<CacheChange<u64, OpsRegItem>>> = cadapt.poll_with_expiration_selector(FnExpirationSelector.new(ops_reg_item_ttl)) catch { e => {
+            let _u = cadapt.into_upstream()
+            ManualClock.close(move sched)
+            fail e
+        } }
+        // Item 1 (ttl 30) expired; item 2 (ttl None) kept!
+        assert cb2.len() == 1
+        assert cb2[0].changes[0] is .Remove { key: 1, .. }
+        let _u = cadapt.into_upstream()
+    }
+    ManualClock.close(move sched)
+
+    // 3. OrderedWriter FIFO retry + Poisoned drop + latest_wins
+    let writer: OrderedWriter<u64> = OrderedWriter.new<u64>()
+    let applied: Vec<u64> = []
+    let n1: u64 = writer.submit(1) { _x => .Err(.Contended) }
+    assert n1 == 0
+    assert writer.pending_len() == 1
+    let n2: u64 = writer.submit(2) { x =>
+        applied.push(x)
+        .Ok(())
+    }
+    assert n2 == 2
+    assert applied == [1u64, 2u64]
+    assert writer.take_errors() == [CollectionError.Contended]
+
+    // 4. ErrorChannel + ErrorSubscription as ValuePipe<CollectionError>
+    let ech: ErrorChannel = ErrorChannel.new()
+    let esub: ErrorSubscription = ech.subscribe()
+    ech.report(.Contended)
+    ech.report(.NestedUpdate)
+    assert ValuePipe.has_pending(esub)
+    let eout: Vec<CollectionError> = ValuePipe.poll_values(mut esub) catch { _e => {
+        ErrorSubscription.close(move esub)
+        ErrorChannel.close(move ech)
+        assert false
+        []
+    } }
+    assert eout == [CollectionError.Contended, CollectionError.NestedUpdate]
+    ErrorSubscription.close(move esub)
+    ErrorChannel.close(move ech)
+
+    // 5. *_with_errors adapter captures upstream error
+    let fail_pipe: OpsRegFailingU64Pipe = OpsRegFailingU64Pipe { err: .Poisoned, fired: false }
+    let err_adapt: ValueToListChangeSetPipe<OpsRegFailingU64Pipe, u64> = to_list_change_set_with_errors(move fail_pipe, ChangeSetAdapterOptions.default_options())
+    let res_empty: Vec<ChangeSet<ListChange<u64>>> = err_adapt.poll() catch { _e => { assert false; [] } }
+    assert res_empty.is_empty()
+    assert err_adapt.take_errors() == [CollectionError.Poisoned]
+    let _fp = err_adapt.into_upstream()
+}
+
+// ============================================================================
+// ops_true_for, ops_stream_control, ops_side_effect, ops_ref_count tests
+// ============================================================================
+
+test "regression ops_true_for: value-only predicates and SourceCache convenience constructors" {
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let s0: Signal<u64> = Signal.new(20)
+    let s1: Signal<u64> = Signal.new(5)
+    let sigs: Vec<Signal<u64>> = Vec.new_linear<Signal<u64>>()
+    Vec.push_linear(mut sigs, s0.share())
+    Vec.push_linear(mut sigs, s1.share())
+    let factory: OpsRegSignalFactory = OpsRegSignalFactory { sigs }
+
+    let _a: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+        u.add_or_update_key(0, 100)
+        u.add_or_update_key(1, 200)
+    } catch { e => {
+        OpsRegSignalFactory.close(move factory)
+        Signal.close(move s0)
+        Signal.close(move s1)
+        SourceCache.close(move cache)
+        fail e
+    } }
+
+    let tf_all: CacheTrueForPipe<u64, u64, u64, CacheConnection<u64, u64>, SignalValueStream<u64>, OpsRegSignalFactory, ValueOnlyPredicate<u64, u64, FnPredicate<u64>>> = cache.true_for_all_value_linear(
+        move factory,
+        FnPredicate.new(ops_reg_gt_ten),
+        { move f => OpsRegSignalFactory.close(move f) },
+    ) catch { e => {
+        Signal.close(move s0)
+        Signal.close(move s1)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let v1: Vec<bool> = tf_all.poll({ move sub => SignalValueStream.close(move sub) }) catch { e => {
+        CacheConnection.close(tf_all.close({ move sub => SignalValueStream.close(move sub) }, { move f => OpsRegSignalFactory.close(move f) }))
+        Signal.close(move s0)
+        Signal.close(move s1)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    assert v1 == [false]
+
+    let _u1: Option<SignalChange<u64>> = s1.set(25)
+    let v2: Vec<bool> = tf_all.poll({ move sub => SignalValueStream.close(move sub) }) catch { e => {
+        CacheConnection.close(tf_all.close({ move sub => SignalValueStream.close(move sub) }, { move f => OpsRegSignalFactory.close(move f) }))
+        Signal.close(move s0)
+        Signal.close(move s1)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    assert v2 == [true]
+
+    CacheConnection.close(tf_all.close({ move sub => SignalValueStream.close(move sub) }, { move f => OpsRegSignalFactory.close(move f) }))
+    Signal.close(move s0)
+    Signal.close(move s1)
+    SourceCache.close(move cache)
+}
+
+test "regression ops_stream_control: into_upstream, BatchIfPipe error preservation, MonitorStatusPipe ValuePipe" {
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    let c1: ListConnection<u64> = list.connect() catch { e => { SourceList.close(move list); fail e } }
+    let ms: MonitorStatusPipe<ListConnection<u64>, ListChange<u64>> = monitor_status(move c1)
+    let st1: Vec<StreamStatus> = ValuePipe.poll_values(mut ms) catch { _e => {
+        ListConnection.close(ms.into_upstream())
+        SourceList.close(move list)
+        assert false
+        []
+    } }
+    assert st1 == [StreamStatus.Pending]
+    let _add: ChangeSet<ListChange<u64>> = list.push(1) catch { e => {
+        ListConnection.close(ms.into_upstream())
+        SourceList.close(move list)
+        fail e
+    } }
+    let st2: Vec<StreamStatus> = ValuePipe.poll_values(mut ms) catch { _e => {
+        ListConnection.close(ms.into_upstream())
+        SourceList.close(move list)
+        assert false
+        []
+    } }
+    assert st2 == [StreamStatus.Loaded]
+
+    // Test into_upstream() chain across all stream control pipes
+    let p_defer = defer_until_loaded(ms.into_upstream())
+    let p_skip = skip_initial(p_defer.into_upstream())
+    let p_cnt = batch_count(p_skip.into_upstream(), 2)
+    let p_buf = buffer_initial(p_cnt.into_upstream(), 10)
+    let p_timed = batch_timed(p_buf.into_upstream(), 10)
+    let c_back: ListConnection<u64> = p_timed.into_upstream()
+
+    // BatchIfPipe.poll preserves .Poisoned instead of turning it into .Disposed!
+    let sched: ManualClock = ManualClock.new()
+    provide { ManualScheduler(sched.share_state()) } {
+        let bif = batch_if(move c_back, OpsRegFailingBoolPipe { err: .Poisoned, fired: false }, false)
+        let res: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try { bif.poll()? }
+        assert res == .Err(.Poisoned)
+        let (up, _fp) = bif.close_into()
+        ListConnection.close(move up)
+    }
+    ManualClock.close(move sched)
+    SourceList.close(move list)
+}
+
+test "regression ops_side_effect and ops_ref_count: CloneIntoVecPipe, FlattenBufferResultPipe, same-version ref_count, RefCountPipe" {
+    // 1. ListCloneIntoVecPipe + into_upstream
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    let _a1: ChangeSet<ListChange<u64>> = list.add_range([10, 20]) catch { e => { SourceList.close(move list); fail e } }
+    let mirror: Shared<Mutex<Vec<u64>>> = Shared.new_mutex<Vec<u64>>([])
+    let lc: ListConnection<u64> = list.connect() catch { e => {
+        Shared.release_mutex(move mirror)
+        SourceList.close(move list)
+        fail e
+    } }
+    let cp: ListCloneIntoVecPipe<u64, ListConnection<u64>> = list_clone_into_vec(move lc, mirror)
+    let _batches: Vec<ChangeSet<ListChange<u64>>> = cp.poll() catch { e => {
+        ListConnection.close(cp.into_upstream())
+        Shared.release_mutex(move mirror)
+        SourceList.close(move list)
+        fail e
+    } }
+    let snap: Vec<u64> = Shared.with_mutex(mirror) { mut v => v.clone() }
+    assert snap == [10u64, 20u64]
+    ListConnection.close(cp.into_upstream())
+    Shared.release_mutex(move mirror)
+
+    // 2. ListFlattenBufferResultPipe as both ChangePipe and ValuePipe
+    let buf_q: std.VecDeque<Vec<ChangeSet<ListChange<u64>>>> = std.VecDeque.new<Vec<ChangeSet<ListChange<u64>>>>()
+    buf_q.push_back([
+        ChangeSet.new([.Add { index: 0, item: 1u64 }], 1),
+        ChangeSet.new([.Add { index: 1, item: 2u64 }], 2),
+    ])
+    let fbuf: ListFlattenBufferResultPipe<u64, OpsRegStaticVecPipe<Vec<ChangeSet<ListChange<u64>>>>> = list_flatten_buffer_result(OpsRegStaticVecPipe { batches: move buf_q })
+    let flat_vals: Vec<ChangeSet<ListChange<u64>>> = ValuePipe.poll_values(mut fbuf) catch { _e => { assert false; [] } }
+    assert flat_vals.len() == 1
+    assert flat_vals[0].version == 2
+    assert flat_vals[0].changes.len() == 2
+    let _fb_up = fbuf.into_upstream()
+
+    // 3. ListRefCountSub delivers post-snapshot live batch even with SAME version (version == snapshot_version)!
+    let hub: ListRefCountHub<u64> = ListRefCountHub.new<u64>()
+    let j1: ListRefCountJoin<u64> = hub.subscribe(1) catch { e => { ListRefCountHub.close(move hub); SourceList.close(move list); fail e } }
+    let ListRefCountJoin { subscription: sub1, should_start: _s1, generation: g1 } = j1
+    let _ok: bool = hub.finish_start(g1)
+    let _p1: bool = hub.publish(g1, ChangeSet.new([.Add { index: 0, item: 100 }], 5))
+    let _d1: Vec<ChangeSet<ListChange<u64>>> = sub1.poll()
+
+    // Late subscriber joins when hub.version == 5 (snapshot_version = 5)
+    let j2: ListRefCountJoin<u64> = hub.subscribe(2) catch { e => {
+        let _c = ListRefCountSub.close(move sub1)
+        ListRefCountHub.close(move hub)
+        SourceList.close(move list)
+        fail e
+    } }
+    let ListRefCountJoin { subscription: sub2, should_start: _s2, generation: _g2 } = j2
+    // Publish a live batch ALSO carrying version == 5! Must NOT be dropped!
+    let _p2: bool = hub.publish(g1, ChangeSet.new([.Add { index: 1, item: 200 }], 5))
+    let out2: Vec<ChangeSet<ListChange<u64>>> = sub2.poll()
+    let m2: Vec<u64> = []
+    for b in move out2 {
+        apply_list_changes(mut m2, b.changes.view_of())
+    }
+    assert m2 == [100u64, 200u64]
+    let _c1: bool = ListRefCountSub.close(move sub1)
+    let _c2: bool = ListRefCountSub.close(move sub2)
+    ListRefCountHub.close(move hub)
+
+    // 4. ListRefCountPipe multicasts one upstream to primary + secondary subscriber
+    let lc2: ListConnection<u64> = list.connect() catch { e => { SourceList.close(move list); fail e } }
+    let rcp: ListRefCountPipe<u64, ListConnection<u64>> = ref_count_list(move lc2)
+    let prim_b: Vec<ChangeSet<ListChange<u64>>> = rcp.poll() catch { e => {
+        ListConnection.close(rcp.into_upstream())
+        SourceList.close(move list)
+        fail e
+    } }
+    assert prim_b.len() == 1
+    let sec: ListRefCountSub<u64> = rcp.subscribe(2) catch { e => {
+        ListConnection.close(rcp.into_upstream())
+        SourceList.close(move list)
+        fail e
+    } }
+    let _a2: ChangeSet<ListChange<u64>> = list.push(30) catch { e => {
+        let _cs = ListRefCountSub.close(move sec)
+        ListConnection.close(rcp.into_upstream())
+        SourceList.close(move list)
+        fail e
+    } }
+    let _p_next: Vec<ChangeSet<ListChange<u64>>> = rcp.poll() catch { e => {
+        let _cs = ListRefCountSub.close(move sec)
+        ListConnection.close(rcp.into_upstream())
+        SourceList.close(move list)
+        fail e
+    } }
+    let sec_batches = sec.poll()
+    let sec_items: Vec<u64> = []
+    for b in move sec_batches {
+        apply_list_changes(mut sec_items, b.changes.view_of())
+    }
+    assert sec_items == [10u64, 20u64, 30u64]
+    let _cs = ListRefCountSub.close(move sec)
+    ListConnection.close(rcp.into_upstream())
+    SourceList.close(move list)
+}
+
+test "regression cache side-effect, flatten ValuePipe, SourceCacheExpirePipe, and CacheRefCountPipe" {
+    // 1. CacheCloneIntoVecPipe + into_upstream
+    let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let _c1: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+        u.add_or_update_key(1, 100)
+        u.add_or_update_key(2, 200)
+    } catch { e => { SourceCache.close(move cache); fail e } }
+    let mirror: Shared<Mutex<Vec<u64>>> = Shared.new_mutex<Vec<u64>>([])
+    let cc: CacheConnection<u64, u64> = cache.connect() catch { e => {
+        Shared.release_mutex(move mirror)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let ccp: CacheCloneIntoVecPipe<u64, u64, CacheConnection<u64, u64>> = cache_clone_into_vec(move cc, mirror)
+    let _cb1: Vec<ChangeSet<CacheChange<u64, u64>>> = ccp.poll() catch { e => {
+        CacheConnection.close(ccp.into_upstream())
+        Shared.release_mutex(move mirror)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let _c2: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(1, 150) catch { e => {
+        CacheConnection.close(ccp.into_upstream())
+        Shared.release_mutex(move mirror)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let _cb2: Vec<ChangeSet<CacheChange<u64, u64>>> = ccp.poll() catch { e => {
+        CacheConnection.close(ccp.into_upstream())
+        Shared.release_mutex(move mirror)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let snap: Vec<u64> = Shared.with_mutex(mirror) { mut v => v.clone() }
+    assert snap == [200u64, 150u64]
+    CacheConnection.close(ccp.into_upstream())
+    Shared.release_mutex(move mirror)
+
+    // 2. CacheFlattenBufferResultPipe as ValuePipe
+    let cbuf_q: std.VecDeque<Vec<ChangeSet<CacheChange<u64, u64>>>> = std.VecDeque.new<Vec<ChangeSet<CacheChange<u64, u64>>>>()
+    cbuf_q.push_back([
+        ChangeSet.new([.Add { key: 1u64, current: 10u64, current_index: .Some(0) }], 1),
+        ChangeSet.new([.Add { key: 2u64, current: 20u64, current_index: .Some(1) }], 2),
+    ])
+    let cfbuf: CacheFlattenBufferResultPipe<u64, u64, OpsRegStaticVecPipe<Vec<ChangeSet<CacheChange<u64, u64>>>>> =
+        cache_flatten_buffer_result(OpsRegStaticVecPipe { batches: move cbuf_q })
+    let cflat_vals: Vec<ChangeSet<CacheChange<u64, u64>>> = ValuePipe.poll_values(mut cfbuf) catch { _e => { assert false; [] } }
+    assert cflat_vals.len() == 1
+    assert cflat_vals[0].version == 2
+    assert cflat_vals[0].changes.len() == 2
+    let _cfb_up = cfbuf.into_upstream()
+
+    // 3. CacheFlattenChangesPipe and ListFlattenItemChangesPipe as ValuePipe
+    let cc2: CacheConnection<u64, u64> = cache.connect() catch { e => { SourceCache.close(move cache); fail e } }
+    let cfcp: CacheFlattenChangesPipe<CacheConnection<u64, u64>> = CacheFlattenChangesPipe.new(move cc2)
+    let cf_items: Vec<CacheChange<u64, u64>> = ValuePipe.poll_values(mut cfcp) catch { _e => {
+        CacheConnection.close(cfcp.into_upstream())
+        SourceCache.close(move cache)
+        assert false
+        []
+    } }
+    assert cf_items.len() == 2
+    CacheConnection.close(cfcp.into_upstream())
+
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    let _lp: ChangeSet<ListChange<u64>> = list.add_range([7, 8]) catch { e => { SourceList.close(move list); SourceCache.close(move cache); fail e } }
+    let lc: ListConnection<u64> = list.connect() catch { e => { SourceList.close(move list); SourceCache.close(move cache); fail e } }
+    let lfip: ListFlattenItemChangesPipe<u64, ListConnection<u64>> = ListFlattenItemChangesPipe.new(move lc, false)
+    let lf_items: Vec<ListItemChange<u64>> = ValuePipe.poll_values(mut lfip) catch { _e => {
+        ListConnection.close(lfip.into_upstream())
+        SourceList.close(move list)
+        SourceCache.close(move cache)
+        assert false
+        []
+    } }
+    assert lf_items.len() == 2
+    ListConnection.close(lfip.into_upstream())
+    SourceList.close(move list)
+
+    // 4. CacheRefCountSub delivers post-snapshot same-version batch + CacheRefCountPipe multicasts
+    let chub: CacheRefCountHub<u64, u64> = CacheRefCountHub.new<u64, u64>()
+    let cj1: CacheRefCountJoin<u64, u64> = chub.subscribe(1) catch { e => { CacheRefCountHub.close(move chub); SourceCache.close(move cache); fail e } }
+    let CacheRefCountJoin { subscription: csub1, should_start: _cs1, generation: cg1 } = cj1
+    let _cok: bool = chub.finish_start(cg1)
+    let _cp1: bool = chub.publish(cg1, ChangeSet.new([.Add { key: 1, current: 10, current_index: .Some(0) }], 9))
+    let _cd1 = csub1.poll()
+    let cj2: CacheRefCountJoin<u64, u64> = chub.subscribe(2) catch { e => {
+        let _c = CacheRefCountSub.close(move csub1)
+        CacheRefCountHub.close(move chub)
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let CacheRefCountJoin { subscription: csub2, should_start: _cs2, generation: _cg2 } = cj2
+    let _cp2: bool = chub.publish(cg1, ChangeSet.new([.Add { key: 2, current: 20, current_index: .Some(1) }], 9))
+    let cout2: Vec<ChangeSet<CacheChange<u64, u64>>> = csub2.poll()
+    let total_adds: u64 = 0
+    for b in cout2 {
+        total_adds += b.changes.len()
+    }
+    assert total_adds == 2
+    let _cc1 = CacheRefCountSub.close(move csub1)
+    let _cc2 = CacheRefCountSub.close(move csub2)
+    CacheRefCountHub.close(move chub)
+
+    let cc3: CacheConnection<u64, u64> = cache.connect() catch { e => { SourceCache.close(move cache); fail e } }
+    let crcp: CacheRefCountPipe<u64, u64, CacheConnection<u64, u64>> = ref_count_cache(move cc3)
+    let _prim: Vec<ChangeSet<CacheChange<u64, u64>>> = crcp.poll() catch { e => {
+        CacheConnection.close(crcp.into_upstream())
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let csec: CacheRefCountSub<u64, u64> = crcp.subscribe(2) catch { e => {
+        CacheConnection.close(crcp.into_upstream())
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let _c3: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(3, 300) catch { e => {
+        let _c = CacheRefCountSub.close(move csec)
+        CacheConnection.close(crcp.into_upstream())
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let _p2 = crcp.poll() catch { e => {
+        let _c = CacheRefCountSub.close(move csec)
+        CacheConnection.close(crcp.into_upstream())
+        SourceCache.close(move cache)
+        fail e
+    } }
+    let csec_b: Vec<ChangeSet<CacheChange<u64, u64>>> = csec.poll()
+    let csec_count: u64 = 0
+    for b in csec_b {
+        csec_count += b.changes.len()
+    }
+    assert csec_count == 3
+    let _ccsec = CacheRefCountSub.close(move csec)
+    CacheConnection.close(crcp.into_upstream())
+
+    // 5. SourceCacheExpirePipe removes directly from SourceCache
+    let sched: ManualClock = ManualClock.new()
+    provide { ManualScheduler(sched.share_state()) } {
+        let scp: SourceCacheExpirePipe<u64, u64, FnTtlSelector<u64>> = source_cache_expire_after_fn(cache, ops_reg_u64_ttl_50) catch { e => {
+            SourceCache.close(move cache)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        let _sr0: Vec<CacheEntry<u64, u64>> = scp.poll() catch { e => {
+            scp.close()
+            SourceCache.close(move cache)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        let sgen: u64 = scp.active_timer_generation()
+        let _adv: Vec<u64> = sched.advance_ns(50)
+        let evicted: Vec<CacheEntry<u64, u64>> = scp.on_timer_fired(sgen) catch { e => {
+            scp.close()
+            SourceCache.close(move cache)
+            ManualClock.close(move sched)
+            fail e
+        } }
+        assert evicted.len() == 3
+        assert (cache.count() catch { e => { scp.close(); SourceCache.close(move cache); ManualClock.close(move sched); fail e } }) == 0
+        scp.close()
+    }
+    ManualClock.close(move sched)
+    SourceCache.close(move cache)
+}

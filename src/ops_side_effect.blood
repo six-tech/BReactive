@@ -296,6 +296,10 @@ pub fn OnChangesPipe.into_pipe<P: ?Discard, A>(move p: OnChangesPipe<P, A>) -> P
     move pipe
 }
 
+pub fn OnChangesPipe.into_upstream<P: ?Discard, A>(move p: OnChangesPipe<P, A>) -> P {
+    OnChangesPipe.into_pipe(move p)
+}
+
 pub fn on_changes_fn<C, P: ChangePipe<C> + ?Discard>(
     move pipe: P,
     func: fn(ChangeSet<C>) -> (),
@@ -339,6 +343,10 @@ pub fn ForEachChangePipe.poll<C, P: ChangePipe<C> + ?Discard, A: ChangeAction<C>
 pub fn ForEachChangePipe.into_pipe<P: ?Discard, A>(move p: ForEachChangePipe<P, A>) -> P {
     let ForEachChangePipe { pipe, action: _a } = p
     move pipe
+}
+
+pub fn ForEachChangePipe.into_upstream<P: ?Discard, A>(move p: ForEachChangePipe<P, A>) -> P {
+    ForEachChangePipe.into_pipe(move p)
 }
 
 pub fn for_each_change_fn<C, P: ChangePipe<C> + ?Discard>(
@@ -391,6 +399,10 @@ pub fn ForEachItemChangePipe.into_pipe<T, P: ?Discard, A>(move p: ForEachItemCha
     move pipe
 }
 
+pub fn ForEachItemChangePipe.into_upstream<T, P: ?Discard, A>(move p: ForEachItemChangePipe<T, P, A>) -> P {
+    ForEachItemChangePipe.into_pipe(move p)
+}
+
 pub fn for_each_item_change_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
     move pipe: P,
     func: fn(ListItemChange<T>) -> (),
@@ -417,9 +429,9 @@ pub fn ListFlattenItemChangesPipe.has_pending<T, P: ChangePipe<ListChange<T>> + 
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn ListFlattenItemChangesPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard>(
+pub fn ListFlattenItemChangesPipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
     mut p: ListFlattenItemChangesPipe<T, P>,
-) -> Vec<ListItemChange<T>> fails { CollectionError } {
+) -> Vec<ListItemChange<T>> from {} fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
     }
@@ -431,9 +443,9 @@ pub fn ListFlattenItemChangesPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>
         let n: u64 = p.scratch.len()
         for j in 0..n {
             if p.strip_indexes {
-                out.push(p.scratch[j].to_without_indexes())
+                out.push(clone_detached(p.scratch[j].to_without_indexes()))
             } else {
-                out.push(p.scratch[j].clone())
+                out.push(clone_detached(p.scratch[j]))
             }
         }
     }
@@ -443,6 +455,20 @@ pub fn ListFlattenItemChangesPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>
 pub fn ListFlattenItemChangesPipe.into_pipe<T, P: ?Discard>(move p: ListFlattenItemChangesPipe<T, P>) -> P {
     let ListFlattenItemChangesPipe { pipe, strip_indexes: _st, scratch: _sc } = p
     move pipe
+}
+
+pub fn ListFlattenItemChangesPipe.into_upstream<T, P: ?Discard>(move p: ListFlattenItemChangesPipe<T, P>) -> P {
+    ListFlattenItemChangesPipe.into_pipe(move p)
+}
+
+impl<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<ListItemChange<T>> for ListFlattenItemChangesPipe<T, P> {
+    fn has_pending(s: ListFlattenItemChangesPipe<T, P>) -> bool {
+        ListFlattenItemChangesPipe.has_pending(s)
+    }
+
+    fn poll_values(mut s: ListFlattenItemChangesPipe<T, P>) -> Vec<ListItemChange<T>> fails { ReactiveError } {
+        ListFlattenItemChangesPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
 }
 
 pub linear struct CacheFlattenChangesPipe<P> {
@@ -478,6 +504,306 @@ pub fn CacheFlattenChangesPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Di
 pub fn CacheFlattenChangesPipe.into_pipe<P: ?Discard>(move p: CacheFlattenChangesPipe<P>) -> P {
     let CacheFlattenChangesPipe { pipe } = p
     move pipe
+}
+
+pub fn CacheFlattenChangesPipe.into_upstream<P: ?Discard>(move p: CacheFlattenChangesPipe<P>) -> P {
+    CacheFlattenChangesPipe.into_pipe(move p)
+}
+
+impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<CacheChange<K, T>> for CacheFlattenChangesPipe<P> {
+    fn has_pending(s: CacheFlattenChangesPipe<P>) -> bool {
+        ChangePipe.has_pending(s.pipe)
+    }
+
+    fn poll_values(mut s: CacheFlattenChangesPipe<P>) -> Vec<CacheChange<K, T>> fails { ReactiveError } {
+        CacheFlattenChangesPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Mirrors polled list change batches into a shared target Vec<T> before forwarding unchanged.
+pub linear struct ListCloneIntoVecPipe<T, P> {
+    priv pipe: P
+    priv target: Shared<Mutex<Vec<T>>>
+}
+
+pub fn ListCloneIntoVecPipe.new<T: std.Portable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    target: Shared<Mutex<Vec<T>>>,
+) -> ListCloneIntoVecPipe<T, P> {
+    ListCloneIntoVecPipe { pipe, target: target.share() }
+}
+
+pub fn list_clone_into_vec<T: std.Portable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    move pipe: P,
+    target: Shared<Mutex<Vec<T>>>,
+) -> ListCloneIntoVecPipe<T, P> {
+    ListCloneIntoVecPipe.new(move pipe, target)
+}
+
+pub fn ListCloneIntoVecPipe.has_pending<T: std.Portable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    p: ListCloneIntoVecPipe<T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+@inline
+priv fn side_effect_with_mutex<S: std.Portable>(
+    target: Shared<Mutex<S>>,
+    body: (mut S) -> (),
+) {
+    Shared.with_mutex(target, body)
+}
+
+priv fn side_effect_apply_list<T: std.Clone + std.Portable>(
+    target: Shared<Mutex<Vec<T>>>,
+    batch: ChangeSet<ListChange<T>>,
+) {
+    side_effect_with_mutex(target) { mut vec =>
+        apply_list_changes(mut vec, batch.changes.view_of())
+    }
+}
+
+pub fn ListCloneIntoVecPipe.poll<T: std.Clone + std.Portable, P: ChangePipe<ListChange<T>> + ?Discard>(
+    mut p: ListCloneIntoVecPipe<T, P>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for batch in move batches {
+        side_effect_apply_list(p.target, batch)
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn ListCloneIntoVecPipe.into_upstream<T: std.Portable, P: ?Discard>(move p: ListCloneIntoVecPipe<T, P>) -> P {
+    let ListCloneIntoVecPipe { pipe, target } = p
+    Shared.release_mutex(move target)
+    move pipe
+}
+
+impl<T: std.Clone + std.Portable, P: ChangePipe<ListChange<T>> + ?Discard> ChangePipe<ListChange<T>> for ListCloneIntoVecPipe<T, P> {
+    fn has_pending(s: ListCloneIntoVecPipe<T, P>) -> bool {
+        ListCloneIntoVecPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListCloneIntoVecPipe<T, P>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListCloneIntoVecPipe.poll(mut s)?
+    }
+}
+
+/// Mirrors polled cache change batches into a shared target Vec<T> before forwarding unchanged.
+pub linear struct CacheCloneIntoVecPipe<K, T, P> {
+    priv pipe: P
+    priv target: Shared<Mutex<Vec<T>>>
+    priv _phantom: Option<K>
+}
+
+pub fn CacheCloneIntoVecPipe.new<K, T: std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    target: Shared<Mutex<Vec<T>>>,
+) -> CacheCloneIntoVecPipe<K, T, P> {
+    CacheCloneIntoVecPipe { pipe, target: target.share(), _phantom: .None }
+}
+
+pub fn cache_clone_into_vec<K, T: std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+    target: Shared<Mutex<Vec<T>>>,
+) -> CacheCloneIntoVecPipe<K, T, P> {
+    CacheCloneIntoVecPipe.new(move pipe, target)
+}
+
+pub fn CacheCloneIntoVecPipe.has_pending<K, T: std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    p: CacheCloneIntoVecPipe<K, T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+priv fn side_effect_apply_cache<K, T: std.Clone + std.Eq + std.Portable>(
+    target: Shared<Mutex<Vec<T>>>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) {
+    side_effect_with_mutex(target) { mut vec =>
+        apply_cache_clone_changes(mut vec, batch.changes.view_of())
+    }
+}
+
+pub fn CacheCloneIntoVecPipe.poll<K, T: std.Clone + std.Eq + std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    mut p: CacheCloneIntoVecPipe<K, T, P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for batch in move batches {
+        side_effect_apply_cache(p.target, batch)
+        out.push(move batch)
+    }
+    out
+}
+
+pub fn CacheCloneIntoVecPipe.into_upstream<K, T: std.Portable, P: ?Discard>(move p: CacheCloneIntoVecPipe<K, T, P>) -> P {
+    let CacheCloneIntoVecPipe { pipe, target, _phantom: _ph } = p
+    Shared.release_mutex(move target)
+    move pipe
+}
+
+impl<K, T: std.Clone + std.Eq + std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheCloneIntoVecPipe<K, T, P> {
+    fn has_pending(s: CacheCloneIntoVecPipe<K, T, P>) -> bool {
+        CacheCloneIntoVecPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheCloneIntoVecPipe<K, T, P>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheCloneIntoVecPipe.poll(mut s)?
+    }
+}
+
+/// Flattens a ValuePipe of buffered Vec<ChangeSet<ListChange<T>>> back into ChangeSet<ListChange<T>>.
+pub linear struct ListFlattenBufferResultPipe<T, P> {
+    priv pipe: P
+    priv _phantom: Option<T>
+}
+
+pub fn ListFlattenBufferResultPipe.new<T, P: ValuePipe<Vec<ChangeSet<ListChange<T>>>> + ?Discard>(
+    move pipe: P,
+) -> ListFlattenBufferResultPipe<T, P> {
+    ListFlattenBufferResultPipe { pipe, _phantom: .None }
+}
+
+pub fn list_flatten_buffer_result<T, P: ValuePipe<Vec<ChangeSet<ListChange<T>>>> + ?Discard>(
+    move pipe: P,
+) -> ListFlattenBufferResultPipe<T, P> {
+    ListFlattenBufferResultPipe.new(move pipe)
+}
+
+pub fn ListFlattenBufferResultPipe.has_pending<T, P: ValuePipe<Vec<ChangeSet<ListChange<T>>>> + ?Discard>(
+    p: ListFlattenBufferResultPipe<T, P>,
+) -> bool {
+    ValuePipe.has_pending(p.pipe)
+}
+
+pub fn ListFlattenBufferResultPipe.poll<T: std.Clone, P: ValuePipe<Vec<ChangeSet<ListChange<T>>>> + ?Discard>(
+    mut p: ListFlattenBufferResultPipe<T, P>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if !ValuePipe.has_pending(p.pipe) {
+        return []
+    }
+    let buffers: Vec<Vec<ChangeSet<ListChange<T>>>> = ValuePipe.poll_values(mut p.pipe) catch {
+        err => match err {
+            .Poisoned => fail .Poisoned
+            .Cycle => fail .NestedUpdate
+            .Disposed => fail .Disposed
+            .External(_) => fail .Poisoned
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    for buf in move buffers {
+        if flatten_buffer(buf.view_of()) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+pub fn ListFlattenBufferResultPipe.into_upstream<T, P: ?Discard>(move p: ListFlattenBufferResultPipe<T, P>) -> P {
+    let ListFlattenBufferResultPipe { pipe, _phantom: _ph } = p
+    move pipe
+}
+
+impl<T: std.Clone, P: ValuePipe<Vec<ChangeSet<ListChange<T>>>> + ?Discard> ChangePipe<ListChange<T>> for ListFlattenBufferResultPipe<T, P> {
+    fn has_pending(s: ListFlattenBufferResultPipe<T, P>) -> bool {
+        ListFlattenBufferResultPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListFlattenBufferResultPipe<T, P>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListFlattenBufferResultPipe.poll(mut s)?
+    }
+}
+
+impl<T: std.Clone, P: ValuePipe<Vec<ChangeSet<ListChange<T>>>> + ?Discard> ValuePipe<ChangeSet<ListChange<T>>> for ListFlattenBufferResultPipe<T, P> {
+    fn has_pending(s: ListFlattenBufferResultPipe<T, P>) -> bool {
+        ListFlattenBufferResultPipe.has_pending(s)
+    }
+
+    fn poll_values(mut s: ListFlattenBufferResultPipe<T, P>) -> Vec<ChangeSet<ListChange<T>>> fails { ReactiveError } {
+        ListFlattenBufferResultPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Flattens a ValuePipe of buffered Vec<ChangeSet<CacheChange<K, T>>> back into ChangeSet<CacheChange<K, T>>.
+pub linear struct CacheFlattenBufferResultPipe<K, T, P> {
+    priv pipe: P
+    priv _phantom_k: Option<K>
+    priv _phantom_t: Option<T>
+}
+
+pub fn CacheFlattenBufferResultPipe.new<K, T, P: ValuePipe<Vec<ChangeSet<CacheChange<K, T>>>> + ?Discard>(
+    move pipe: P,
+) -> CacheFlattenBufferResultPipe<K, T, P> {
+    CacheFlattenBufferResultPipe { pipe, _phantom_k: .None, _phantom_t: .None }
+}
+
+pub fn cache_flatten_buffer_result<K, T, P: ValuePipe<Vec<ChangeSet<CacheChange<K, T>>>> + ?Discard>(
+    move pipe: P,
+) -> CacheFlattenBufferResultPipe<K, T, P> {
+    CacheFlattenBufferResultPipe.new(move pipe)
+}
+
+pub fn CacheFlattenBufferResultPipe.has_pending<K, T, P: ValuePipe<Vec<ChangeSet<CacheChange<K, T>>>> + ?Discard>(
+    p: CacheFlattenBufferResultPipe<K, T, P>,
+) -> bool {
+    ValuePipe.has_pending(p.pipe)
+}
+
+pub fn CacheFlattenBufferResultPipe.poll<K: std.Clone, T: std.Clone, P: ValuePipe<Vec<ChangeSet<CacheChange<K, T>>>> + ?Discard>(
+    mut p: CacheFlattenBufferResultPipe<K, T, P>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ValuePipe.has_pending(p.pipe) {
+        return []
+    }
+    let buffers: Vec<Vec<ChangeSet<CacheChange<K, T>>>> = ValuePipe.poll_values(mut p.pipe) catch {
+        err => match err {
+            .Poisoned => fail .Poisoned
+            .Cycle => fail .NestedUpdate
+            .Disposed => fail .Disposed
+            .External(_) => fail .Poisoned
+        }
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    for buf in move buffers {
+        if flatten_buffer(buf.view_of()) is .Some(cs) {
+            out.push(move cs)
+        }
+    }
+    out
+}
+
+pub fn CacheFlattenBufferResultPipe.into_upstream<K, T, P: ?Discard>(move p: CacheFlattenBufferResultPipe<K, T, P>) -> P {
+    let CacheFlattenBufferResultPipe { pipe, _phantom_k: _pk, _phantom_t: _pt } = p
+    move pipe
+}
+
+impl<K: std.Clone, T: std.Clone, P: ValuePipe<Vec<ChangeSet<CacheChange<K, T>>>> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheFlattenBufferResultPipe<K, T, P> {
+    fn has_pending(s: CacheFlattenBufferResultPipe<K, T, P>) -> bool {
+        CacheFlattenBufferResultPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheFlattenBufferResultPipe<K, T, P>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheFlattenBufferResultPipe.poll(mut s)?
+    }
+}
+
+impl<K: std.Clone, T: std.Clone, P: ValuePipe<Vec<ChangeSet<CacheChange<K, T>>>> + ?Discard> ValuePipe<ChangeSet<CacheChange<K, T>>> for CacheFlattenBufferResultPipe<K, T, P> {
+    fn has_pending(s: CacheFlattenBufferResultPipe<K, T, P>) -> bool {
+        CacheFlattenBufferResultPipe.has_pending(s)
+    }
+
+    fn poll_values(mut s: CacheFlattenBufferResultPipe<K, T, P>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { ReactiveError } {
+        CacheFlattenBufferResultPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
 }
 
 impl<C, P: ChangePipe<C> + ?Discard, A: BatchAction<C>> ChangePipe<C> for OnChangesPipe<P, A> {

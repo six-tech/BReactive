@@ -1,0 +1,326 @@
+namespace breactive
+
+// ============================================================================
+// Source Drivers & Change Stream Factories (port of collections/factory.rs)
+// Zero Arc<dyn Fn>: inline producer closures & linear resource handles.
+// ============================================================================
+
+/// Linear driver wrapping a SourceList<T> for feeding list change streams.
+pub linear struct ListSourceDriver<T> {
+    priv inner: SourceList<T>
+}
+
+pub fn ListSourceDriver.new<T: std.Portable>(move source: SourceList<T>) -> ListSourceDriver<T> {
+    ListSourceDriver { inner: move source }
+}
+
+pub fn ListSourceDriver.share<T: std.Portable>(d: ListSourceDriver<T>) -> ListSourceDriver<T> {
+    ListSourceDriver { inner: d.inner.share() }
+}
+
+/// Returns a shared handle to the underlying SourceList<T>.
+pub fn ListSourceDriver.source<T: std.Portable>(d: ListSourceDriver<T>) -> SourceList<T> {
+    d.inner.share()
+}
+
+pub fn ListSourceDriver.edit<T: std.Clone + std.Portable + std.Storable>(
+    d: ListSourceDriver<T>,
+    body: (mut ListUpdater<T>) -> (),
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    d.inner.edit(body)?
+}
+
+pub fn ListSourceDriver.add<T: std.Clone + std.Portable + std.Storable>(
+    d: ListSourceDriver<T>,
+    move item: T,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    d.inner.push(move item)?
+}
+
+pub fn ListSourceDriver.add_range<T: std.Clone + std.Portable + std.Storable>(
+    d: ListSourceDriver<T>,
+    move items: Vec<T>,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    d.inner.add_range(move items)?
+}
+
+pub fn ListSourceDriver.remove_at<T: std.Clone + std.Portable + std.Storable>(
+    d: ListSourceDriver<T>,
+    index: u64,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    d.inner.remove(index)?
+}
+
+pub fn ListSourceDriver.replace_at<T: std.Clone + std.Portable + std.Storable>(
+    d: ListSourceDriver<T>,
+    index: u64,
+    move item: T,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    d.inner.replace(index, move item)?
+}
+
+pub fn ListSourceDriver.clear<T: std.Clone + std.Portable + std.Storable>(
+    d: ListSourceDriver<T>,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    d.inner.clear()?
+}
+
+pub fn ListSourceDriver.close<T: std.Portable>(move d: ListSourceDriver<T>) {
+    let ListSourceDriver { inner } = d
+    SourceList.close(move inner)
+}
+
+/// Linear driver wrapping a SourceCache<K, T> for feeding cache change streams.
+pub linear struct CacheSourceDriver<K, T> {
+    priv inner: SourceCache<K, T>
+}
+
+pub fn CacheSourceDriver.new<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    move source: SourceCache<K, T>,
+) -> CacheSourceDriver<K, T> {
+    CacheSourceDriver { inner: move source }
+}
+
+pub fn CacheSourceDriver.share<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+) -> CacheSourceDriver<K, T> {
+    CacheSourceDriver { inner: d.inner.share() }
+}
+
+/// Returns a shared handle to the underlying SourceCache<K, T>.
+pub fn CacheSourceDriver.source<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+) -> SourceCache<K, T> {
+    d.inner.share()
+}
+
+pub fn CacheSourceDriver.edit<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+    body: (mut CacheUpdater<K, T>) -> (),
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    d.inner.edit(body)?
+}
+
+pub fn CacheSourceDriver.add_or_update<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+    move key: K,
+    move item: T,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    d.inner.add_or_update_key(move key, move item)?
+}
+
+pub fn CacheSourceDriver.add_or_update_with<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+    move item: T,
+    key_fn: T -> K,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    d.inner.add_or_update(move item, key_fn)?
+}
+
+pub fn CacheSourceDriver.remove_key<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+    key: K,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    d.inner.remove_key(key)?
+}
+
+pub fn CacheSourceDriver.clear<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    d: CacheSourceDriver<K, T>,
+) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    d.inner.clear()?
+}
+
+pub fn CacheSourceDriver.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    move d: CacheSourceDriver<K, T>,
+) {
+    let CacheSourceDriver { inner } = d
+    SourceCache.close(move inner)
+}
+
+// ============================================================================
+// Linear Change Stream Wrappers owning Source + Connection + Producer Subscription
+// ============================================================================
+
+/// Linear list change stream created by create_list_change_stream.
+/// Disposes the producer Subscription before closing the connection and backing SourceList.
+pub linear struct FactoryListStream<T> {
+    priv source: SourceList<T>
+    priv conn: ListConnection<T>
+    priv sub: Subscription
+}
+
+pub fn FactoryListStream.driver<T: std.Portable>(s: FactoryListStream<T>) -> ListSourceDriver<T> {
+    ListSourceDriver.new(s.source.share())
+}
+
+pub fn FactoryListStream.has_pending<T: std.Portable + std.Storable>(s: FactoryListStream<T>) -> bool {
+    ChangePipe.has_pending(s.conn)
+}
+
+pub fn FactoryListStream.poll_changes<T: std.Portable + std.Storable>(
+    mut s: FactoryListStream<T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    ChangePipe.poll_changes(mut s.conn)?
+}
+
+pub fn FactoryListStream.close<T: std.Portable>(move s: FactoryListStream<T>) {
+    let FactoryListStream { source, conn, sub } = s
+    Subscription.dispose(move sub)
+    ListConnection.close(move conn)
+    SourceList.close(move source)
+}
+
+impl<T: std.Portable + std.Storable> ChangePipe<ListChange<T>> for FactoryListStream<T> {
+    fn has_pending(s: FactoryListStream<T>) -> bool {
+        FactoryListStream.has_pending(s)
+    }
+
+    fn poll_changes(mut s: FactoryListStream<T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        FactoryListStream.poll_changes(mut s)?
+    }
+}
+
+impl<T: std.Portable> ClosePipe for FactoryListStream<T> {
+    fn close_pipe(move s: FactoryListStream<T>) {
+        FactoryListStream.close(move s)
+    }
+}
+
+/// Linear cache change stream created by create_cache_change_stream.
+/// Disposes the producer Subscription before closing the connection and backing SourceCache.
+pub linear struct FactoryCacheStream<K, T> {
+    priv source: SourceCache<K, T>
+    priv conn: CacheConnection<K, T>
+    priv sub: Subscription
+}
+
+pub fn FactoryCacheStream.driver<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    s: FactoryCacheStream<K, T>,
+) -> CacheSourceDriver<K, T> {
+    CacheSourceDriver.new(s.source.share())
+}
+
+pub fn FactoryCacheStream.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    s: FactoryCacheStream<K, T>,
+) -> bool {
+    ChangePipe.has_pending(s.conn)
+}
+
+pub fn FactoryCacheStream.poll_changes<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    mut s: FactoryCacheStream<K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    ChangePipe.poll_changes(mut s.conn)?
+}
+
+pub fn FactoryCacheStream.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    move s: FactoryCacheStream<K, T>,
+) {
+    let FactoryCacheStream { source, conn, sub } = s
+    Subscription.dispose(move sub)
+    CacheConnection.close(move conn)
+    SourceCache.close(move source)
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ChangePipe<CacheChange<K, T>> for FactoryCacheStream<K, T> {
+    fn has_pending(s: FactoryCacheStream<K, T>) -> bool {
+        FactoryCacheStream.has_pending(s)
+    }
+
+    fn poll_changes(mut s: FactoryCacheStream<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        FactoryCacheStream.poll_changes(mut s)?
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ClosePipe for FactoryCacheStream<K, T> {
+    fn close_pipe(move s: FactoryCacheStream<K, T>) {
+        FactoryCacheStream.close(move s)
+    }
+}
+
+// ============================================================================
+// Factory Constructors
+// ============================================================================
+
+/// Creates a list change stream backed by a fresh SourceList<T>, seeding or attaching
+/// its producer via an inline driver closure returning a teardown Subscription.
+/// Any driver failure cleanly closes the connection and backing source before propagating.
+pub fn create_list_change_stream<T: std.Clone + std.Portable + std.Storable>(
+    driver: (ListSourceDriver<T>) -> Result<Subscription, CollectionError>,
+) -> FactoryListStream<T> fails { CollectionError } {
+    let source: SourceList<T> = SourceList.empty<T>()
+    let conn: ListConnection<T> = source.connect() catch { e => {
+        SourceList.close(move source)
+        fail e
+    } }
+    let drv: ListSourceDriver<T> = ListSourceDriver.new(source.share())
+    match driver(drv) {
+        .Ok(sub) => {
+            ListSourceDriver.close(move drv)
+            FactoryListStream {
+                source: move source,
+                conn: move conn,
+                sub: move sub,
+            }
+        }
+        .Err(err) => {
+            ListSourceDriver.close(move drv)
+            ListConnection.close(move conn)
+            SourceList.close(move source)
+            fail err
+        }
+    }
+}
+
+/// Creates a fresh SourceList<T> wrapped in a ListSourceDriver<T> paired with its connected
+/// ListConnection<T> for imperative external driving.
+pub fn create_list_change_stream_with_driver<T: std.Clone + std.Portable + std.Storable>() -> (ListSourceDriver<T>, ListConnection<T>) fails { CollectionError } {
+    let source: SourceList<T> = SourceList.empty<T>()
+    let conn: ListConnection<T> = source.connect() catch { e => {
+        SourceList.close(move source)
+        fail e
+    } }
+    let drv: ListSourceDriver<T> = ListSourceDriver.new(move source)
+    (move drv, move conn)
+}
+
+/// Creates a cache change stream backed by a fresh SourceCache<K, T>, seeding or attaching
+/// its producer via an inline driver closure returning a teardown Subscription.
+/// Any driver failure cleanly closes the connection and backing source before propagating.
+pub fn create_cache_change_stream<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
+    driver: (CacheSourceDriver<K, T>) -> Result<Subscription, CollectionError>,
+) -> FactoryCacheStream<K, T> fails { CollectionError } {
+    let source: SourceCache<K, T> = SourceCache.new<K, T>()
+    let conn: CacheConnection<K, T> = source.connect() catch { e => {
+        SourceCache.close(move source)
+        fail e
+    } }
+    let drv: CacheSourceDriver<K, T> = CacheSourceDriver.new(source.share())
+    match driver(drv) {
+        .Ok(sub) => {
+            CacheSourceDriver.close(move drv)
+            FactoryCacheStream {
+                source: move source,
+                conn: move conn,
+                sub: move sub,
+            }
+        }
+        .Err(err) => {
+            CacheSourceDriver.close(move drv)
+            CacheConnection.close(move conn)
+            SourceCache.close(move source)
+            fail err
+        }
+    }
+}
+
+/// Creates a fresh SourceCache<K, T> wrapped in a CacheSourceDriver<K, T> paired with its connected
+/// CacheConnection<K, T> for imperative external driving.
+pub fn create_cache_change_stream_with_driver<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>() -> (CacheSourceDriver<K, T>, CacheConnection<K, T>) fails { CollectionError } {
+    let source: SourceCache<K, T> = SourceCache.new<K, T>()
+    let conn: CacheConnection<K, T> = source.connect() catch { e => {
+        SourceCache.close(move source)
+        fail e
+    } }
+    let drv: CacheSourceDriver<K, T> = CacheSourceDriver.new(move source)
+    (move drv, move conn)
+}

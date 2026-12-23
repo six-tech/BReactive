@@ -1,0 +1,980 @@
+namespace breactive
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FluentItem {
+    id: u64
+    alt_key: u64
+    group: u64
+    score: u64
+    pos: u64
+}
+
+impl IndexAware for FluentItem {
+    fn set_index(mut s: FluentItem, index: u64) {
+        s.pos = index
+    }
+}
+
+@derive(Copy)
+priv struct FlIdKey {}
+impl KeySelector<FluentItem, u64> for FlIdKey {
+    fn key(s: FlIdKey, item: FluentItem) -> u64 {
+        let _s: FlIdKey = s
+        item.id
+    }
+}
+
+@derive(Copy)
+priv struct FlAltKey {}
+impl KeySelector<FluentItem, u64> for FlAltKey {
+    fn key(s: FlAltKey, item: FluentItem) -> u64 {
+        let _s: FlAltKey = s
+        item.alt_key
+    }
+}
+
+@derive(Copy)
+priv struct FlScoreKey {}
+impl KeySelector<FluentItem, u64> for FlScoreKey {
+    fn key(s: FlScoreKey, item: FluentItem) -> u64 {
+        let _s: FlScoreKey = s
+        item.score
+    }
+}
+
+@derive(Copy)
+priv struct FlGroupKey {}
+impl KeySelector<FluentItem, u64> for FlGroupKey {
+    fn key(s: FlGroupKey, item: FluentItem) -> u64 {
+        let _s: FlGroupKey = s
+        item.group
+    }
+}
+
+@derive(Copy)
+priv struct FlSourceKeySum {}
+impl SourceKeyMapper<u64, FluentItem, u64> for FlSourceKeySum {
+    fn select_dest_key(s: FlSourceKeySum, key: u64, item: FluentItem) -> u64 {
+        let _s: FlSourceKeySum = s
+        key + item.alt_key
+    }
+}
+
+@derive(Copy)
+priv struct FlKeyedGroup {}
+impl CacheKeyedGroupSelector<u64, FluentItem, u64> for FlKeyedGroup {
+    fn group_key(s: FlKeyedGroup, item: FluentItem, key: u64) -> u64 {
+        let _s: FlKeyedGroup = s
+        (item.group * 10) + (key % 2)
+    }
+}
+
+@derive(Copy)
+priv struct FlMinScore {
+    min_score: u64
+}
+impl Predicate<FluentItem> for FlMinScore {
+    fn matches(s: FlMinScore, item: FluentItem) -> bool {
+        item.score >= s.min_score
+    }
+}
+
+@derive(Copy)
+priv struct FlStateMinScore {}
+impl StatePredicate<u64, FluentItem> for FlStateMinScore {
+    fn matches_state(s: FlStateMinScore, state: u64, item: FluentItem) -> bool {
+        let _s: FlStateMinScore = s
+        item.score >= state
+    }
+}
+
+@derive(Copy)
+priv struct FlByScoreAsc {}
+impl Comparer<FluentItem> for FlByScoreAsc {
+    fn cmp_items(s: FlByScoreAsc, a: FluentItem, b: FluentItem) -> Ordering {
+        let _s: FlByScoreAsc = s
+        a.score.cmp(b.score)
+    }
+}
+
+@derive(Copy)
+priv struct FlEvenScoreMapper {}
+impl OwnedMapper<FluentItem, Option<u64>> for FlEvenScoreMapper {
+    fn map_owned(s: FlEvenScoreMapper, item: FluentItem) -> Option<u64> {
+        let _s: FlEvenScoreMapper = s
+        if item.score % 2 == 0 {
+            .Some(item.score)
+        } else {
+            .None
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FlMulTwo {}
+impl OwnedMapper<u64, u64> for FlMulTwo {
+    fn map_owned(s: FlMulTwo, item: u64) -> u64 {
+        let _s: FlMulTwo = s
+        item * 2
+    }
+}
+
+@derive(Copy)
+priv struct FlOptHalfIfEven {}
+impl OwnedMapper<u64, Option<u64>> for FlOptHalfIfEven {
+    fn map_owned(s: FlOptHalfIfEven, item: u64) -> Option<u64> {
+        let _s: FlOptHalfIfEven = s
+        if item % 2 == 0 {
+            .Some(item / 2)
+        } else {
+            .None
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FlFallback99 {}
+impl ValueSupplier<u64> for FlFallback99 {
+    fn supply(s: FlFallback99) -> u64 {
+        let _s: FlFallback99 = s
+        99
+    }
+}
+
+@derive(Copy)
+priv struct FlOptFallback77 {}
+impl ValueSupplier<Option<u64>> for FlOptFallback77 {
+    fn supply(s: FlOptFallback77) -> Option<u64> {
+        let _s: FlOptFallback77 = s
+        .Some(77)
+    }
+}
+
+@derive(Copy)
+priv struct FlCellCounter {
+    hits: u64
+}
+
+impl ValueAction<u64> for FlCellCounter {
+    fn call_value(mut s: FlCellCounter, value: u64) {
+        s.hits += value
+    }
+}
+
+impl EmptyAction for FlCellCounter {
+    fn call_empty(mut s: FlCellCounter) {
+        s.hits += 1
+    }
+}
+
+@derive(Copy)
+priv struct FlListCounter {
+    hits: u64
+}
+
+impl BatchAction<ListChange<FluentItem>> for FlListCounter {
+    fn call_batch(mut s: FlListCounter, batch: ChangeSet<ListChange<FluentItem>>) {
+        s.hits += batch.changes.len()
+    }
+}
+
+impl ChangeAction<ListChange<FluentItem>> for FlListCounter {
+    fn call_change(mut s: FlListCounter, _ch: ListChange<FluentItem>) {
+        s.hits += 1
+    }
+}
+
+impl ItemChangeAction<FluentItem> for FlListCounter {
+    fn call_item_change(mut s: FlListCounter, _ch: ListItemChange<FluentItem>) {
+        s.hits += 1
+    }
+}
+
+@derive(Copy)
+priv struct FlCacheCounter {
+    hits: u64
+}
+
+impl BatchAction<CacheChange<u64, FluentItem>> for FlCacheCounter {
+    fn call_batch(mut s: FlCacheCounter, batch: ChangeSet<CacheChange<u64, FluentItem>>) {
+        s.hits += batch.changes.len()
+    }
+}
+
+impl ChangeAction<CacheChange<u64, FluentItem>> for FlCacheCounter {
+    fn call_change(mut s: FlCacheCounter, _ch: CacheChange<u64, FluentItem>) {
+        s.hits += 1
+    }
+}
+
+priv fn fl_item(id: u64, alt_key: u64, group: u64, score: u64) -> FluentItem {
+    FluentItem { id, alt_key, group, score, pos: 0 }
+}
+
+priv fn fl_item_id(item: FluentItem) -> u64 { item.id }
+priv fn fl_is_even(x: u64) -> bool { x % 2 == 0 }
+priv fn fl_same_mod3(a: u64, b: u64) -> bool { (a % 3) == (b % 3) }
+priv fn fl_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+// ============================================================================
+// 1. End-to-end ListStream fluent chains & single-call .close()
+// ============================================================================
+
+test "fluent parity: ListStream add_key -> filter -> sort_keyed -> remove_key -> reverse -> as_observable_list" {
+    let list: SourceList<FluentItem> = SourceList.new([
+        fl_item(1, 101, 1, 30),
+        fl_item(2, 102, 1, 5),
+        fl_item(3, 103, 2, 10),
+        fl_item(4, 104, 2, 20),
+    ])
+
+    let view_res = try {
+        list.stream()?
+            .add_key_fn(fl_item_id)
+            .filter(FlMinScore { min_score: 10 })
+            .sort_keyed(FlByScoreAsc {})
+            .remove_key()
+            .reverse()
+            .as_observable_list()
+    }
+    let .Ok(view) = view_res else {
+        SourceList.close(move list)
+        assert false
+        return
+    }
+
+    let items_res: Result<Vec<FluentItem>, CollectionError> = try { view.items()? }
+    assert items_res is .Ok(items) && items.len() == 3 && items[0].score == 30 && items[1].score == 20 && items[2].score == 10
+
+    let _p: Result<ChangeSet<ListChange<FluentItem>>, CollectionError> = try { list.push(fl_item(5, 105, 1, 25))? }
+    let items2_res: Result<Vec<FluentItem>, CollectionError> = try { view.items()? }
+    assert items2_res is .Ok(items2) && items2.len() == 4 && items2[0].score == 30 && items2[1].score == 25 && items2[2].score == 20 && items2[3].score == 10
+
+    view.close()
+    SourceList.close(move list)
+}
+
+test "fluent parity: ListStream filter_map, filter_with_state, reasons, sort_by_key, top, groups, stats, aggregates" {
+    let list: SourceList<FluentItem> = SourceList.new([
+        fl_item(1, 10, 1, 15),
+        fl_item(2, 20, 1, 20),
+        fl_item(3, 30, 2, 10),
+        fl_item(4, 40, 2, 24),
+    ])
+
+    // filter_map + top
+    let fm_res = try {
+        list.stream()?
+            .filter_map<FluentItem, u64, ListConnection<FluentItem>, FlEvenScoreMapper>(FlEvenScoreMapper {})
+            .top(2)?
+            .as_observable_list()
+    }
+    let .Ok(fm_view) = fm_res else {
+        SourceList.close(move list)
+        assert false
+        return
+    }
+    let fm_items: Result<Vec<u64>, CollectionError> = try { fm_view.items()? }
+    assert fm_items is .Ok(vs) && vs.len() == 2 && vs[0] == 20 && vs[1] == 10
+    fm_view.close()
+
+    // filter_with_state + sort_by_key + suppress_refresh + treat_moves_as_remove_add
+    let threshold_sig: Signal<u64> = Signal.new(20u64)
+    let fws_res = try {
+        let base = list.stream()?
+            .suppress_refresh()
+            .treat_moves_as_remove_add()
+            .filter_with_state(threshold_sig.value_stream(), FlStateMinScore {})
+        base.sort_by_key<
+            FluentItem,
+            u64,
+            ListFilterWithStatePipe<
+                ListTreatMovesAsRemoveAddPipe<ListWhereReasonsPipe<ListConnection<FluentItem>, FluentItem>, FluentItem>,
+                SignalValueStream<u64>,
+                u64,
+                FluentItem,
+                FlStateMinScore,
+            >,
+            FlScoreKey,
+        >(FlScoreKey {})
+            .as_observable_list()
+    }
+    let .Ok(fws_view) = fws_res else {
+        Signal.close(move threshold_sig)
+        SourceList.close(move list)
+        assert false
+        return
+    }
+    let fws1: Result<Vec<FluentItem>, CollectionError> = try { fws_view.items()? }
+    assert fws1 is .Ok(v1) && v1.len() == 2 && v1[0].score == 20 && v1[1].score == 24
+    let _sc: Option<SignalChange<u64>> = threshold_sig.set(15u64)
+    let fws2: Result<Vec<FluentItem>, CollectionError> = try { fws_view.items()? }
+    assert fws2 is .Ok(v2) && v2.len() == 3 && v2[0].score == 15
+    fws_view.close()
+    Signal.close(move threshold_sig)
+
+    // sort_by_key_descending + where_reasons_are + where_reasons_are_not + stream control + side effects + ref_count
+    let ctrl_res = try {
+        list.stream()?
+            .add_key_fn(fl_item_id)
+            .remove_key()
+            .where_reasons_are([.Add, .AddRange, .Replace, .Remove, .Move, .Clear])
+            .where_reasons_are_not([.Refresh])
+            .sort_by_key_descending<
+                FluentItem,
+                u64,
+                ListWhereReasonsPipe<
+                    ListWhereReasonsPipe<
+                        CacheRemoveKeyPipe<
+                            ListAddKeyPipe<ListConnection<FluentItem>, u64, FluentItem, FnKeySelector<FluentItem, u64>>,
+                            u64,
+                            FluentItem,
+                        >,
+                        FluentItem,
+                    >,
+                    FluentItem,
+                >,
+                FlScoreKey,
+            >(FlScoreKey {})
+            .start_with_empty()
+            .not_empty()
+            .defer_until_loaded()
+            .batch_count(1)
+            .on_changes(FlListCounter { hits: 0 })
+            .for_each_change(FlListCounter { hits: 0 })
+            .for_each_item_change(FlListCounter { hits: 0 })
+            .ref_count()
+    }
+    let .Ok(ctrl_stream) = ctrl_res else {
+        SourceList.close(move list)
+        assert false
+        return
+    }
+    assert ctrl_stream.has_pending()
+    let ctrl_batches: Result<Vec<ChangeSet<ListChange<FluentItem>>>, CollectionError> = try { ctrl_stream.poll_changes()? }
+    assert ctrl_batches is .Ok(bs) && !bs.is_empty()
+    ctrl_stream.close()
+
+    // skip_initial
+    let si_res = try { list.stream()?.skip_initial() }
+    let .Ok(si_stream) = si_res else {
+        SourceList.close(move list)
+        assert false
+        return
+    }
+    let si1: Result<Vec<ChangeSet<ListChange<FluentItem>>>, CollectionError> = try { si_stream.poll_changes()? }
+    assert si1 is .Ok(b1) && b1.is_empty()
+    let _p2: Result<ChangeSet<ListChange<FluentItem>>, CollectionError> = try { list.push(fl_item(5, 50, 1, 12))? }
+    let si2: Result<Vec<ChangeSet<ListChange<FluentItem>>>, CollectionError> = try { si_stream.poll_changes()? }
+    assert si2 is .Ok(b2) && b2.len() == 1
+    si_stream.close()
+
+    // group, group_immutable, group_by
+    let g1_res = try {
+        list.stream()?.group<FluentItem, u64, ListConnection<FluentItem>, FlGroupKey>(FlGroupKey {})
+    }
+    let .Ok(g1) = g1_res else { SourceList.close(move list); assert false; return }
+    let g1_b: Result<Vec<ChangeSet<ListChange<LiveListGroup<FluentItem, u64>>>>, CollectionError> = try { g1.poll_changes()? }
+    assert g1_b is .Ok(gb1) && !gb1.is_empty()
+    g1.close()
+
+    let g2_res = try {
+        list.stream()?.group_immutable<FluentItem, u64, ListConnection<FluentItem>, FlGroupKey>(FlGroupKey {})
+    }
+    let .Ok(g2) = g2_res else { SourceList.close(move list); assert false; return }
+    let g2_b: Result<Vec<ChangeSet<ListChange<ImmutableListGroup<FluentItem, u64>>>>, CollectionError> = try { g2.poll_changes()? }
+    assert g2_b is .Ok(gb2) && !gb2.is_empty()
+    g2.close()
+
+    let g3_res = try {
+        list.stream()?.group_by<FluentItem, u64, ListConnection<FluentItem>, FlGroupKey>(FlGroupKey {})
+    }
+    let .Ok(g3) = g3_res else { SourceList.close(move list); assert false; return }
+    let g3_b: Result<Vec<ChangeSet<ListChange<RayGroup<u64, FluentItem>>>>, CollectionError> = try { g3.poll_changes()? }
+    assert g3_b is .Ok(gb3) && !gb3.is_empty()
+    g3.close()
+
+    // collect_update_stats, count, is_empty, is_not_empty, to_collection
+    let stats_res = try { list.stream()?.collect_update_stats() }
+    let .Ok(stats_vs) = stats_res else { SourceList.close(move list); assert false; return }
+    let stats_vals: Result<Vec<ChangeSummary>, ReactiveError> = try { stats_vs.poll_values()? }
+    assert stats_vals is .Ok(sv) && sv.len() == 1 && sv[0].overall.adds == 5
+    stats_vs.close()
+
+    let cnt_res = try { list.stream()?.count() }
+    let .Ok(cnt_vs) = cnt_res else { SourceList.close(move list); assert false; return }
+    let cnt_vals: Result<Vec<u64>, ReactiveError> = try { cnt_vs.poll_values()? }
+    assert cnt_vals is .Ok(cv) && cv.len() == 1 && cv[0] == 5
+    cnt_vs.close()
+
+    let emp_res = try { list.stream()?.is_empty() }
+    let .Ok(emp_vs) = emp_res else { SourceList.close(move list); assert false; return }
+    let emp_vals: Result<Vec<bool>, ReactiveError> = try { emp_vs.poll_values()? }
+    assert emp_vals is .Ok(ev) && ev.len() == 1 && !ev[0]
+    emp_vs.close()
+
+    let nemp_res = try { list.stream()?.is_not_empty() }
+    let .Ok(nemp_vs) = nemp_res else { SourceList.close(move list); assert false; return }
+    let nemp_vals: Result<Vec<bool>, ReactiveError> = try { nemp_vs.poll_values()? }
+    assert nemp_vals is .Ok(nev) && nev.len() == 1 && nev[0]
+    nemp_vs.close()
+
+    let col_res = try { list.stream()?.to_collection() }
+    let .Ok(col_vs) = col_res else { SourceList.close(move list); assert false; return }
+    let col_vals: Result<Vec<Vec<FluentItem>>, ReactiveError> = try { col_vs.poll_values()? }
+    assert col_vals is .Ok(clv) && clv.len() == 1 && clv[0].len() == 5
+    col_vs.close()
+
+    SourceList.close(move list)
+}
+
+// ============================================================================
+// 2. End-to-end CacheStream fluent chains & single-call .close()
+// ============================================================================
+
+test "fluent parity: CacheStream change_key -> ignore_same_value_update -> suppress_refresh -> as_observable_list" {
+    let cache: SourceCache<u64, FluentItem> = SourceCache.new<u64, FluentItem>()
+    let _seed: Result<ChangeSet<CacheChange<u64, FluentItem>>, CollectionError> = try {
+        cache.add_or_update_range([
+            fl_item(1, 100, 1, 10),
+            fl_item(2, 200, 1, 20),
+            fl_item(3, 300, 2, 30),
+        ], fl_item_id)?
+    }
+
+    let view_res = try {
+        cache.stream()?
+            .change_key<u64, u64, FluentItem, CacheConnection<u64, FluentItem>, FlAltKey>(FlAltKey {})
+            .ignore_same_value_update()
+            .suppress_refresh()
+            .as_observable_list()
+    }
+    let .Ok(view) = view_res else {
+        SourceCache.close(move cache)
+        assert false
+        return
+    }
+    let items1: Result<Vec<FluentItem>, CollectionError> = try { view.items()? }
+    assert items1 is .Ok(v1) && v1.len() == 3
+
+    // Same-value update & refresh should not change items or emit duplicate changes
+    let _same: Result<ChangeSet<CacheChange<u64, FluentItem>>, CollectionError> = try {
+        cache.add_or_update(fl_item(1, 100, 1, 10), fl_item_id)?
+    }
+    let _ref: Result<ChangeSet<CacheChange<u64, FluentItem>>, CollectionError> = try {
+        cache.refresh_key(1)?
+    }
+    let _upd: Result<ChangeSet<CacheChange<u64, FluentItem>>, CollectionError> = try {
+        cache.add_or_update(fl_item(2, 200, 1, 99), fl_item_id)?
+    }
+    let items2: Result<Vec<FluentItem>, CollectionError> = try { view.items()? }
+    assert items2 is .Ok(v2) && v2.len() == 3 && v2[1].score == 99
+
+    view.close()
+    SourceCache.close(move cache)
+}
+
+test "fluent parity: CacheStream full operator coverage (watch, sort, top, group, index, stats, aggregates)" {
+    let cache: SourceCache<u64, FluentItem> = SourceCache.new<u64, FluentItem>()
+    let _seed: Result<ChangeSet<CacheChange<u64, FluentItem>>, CollectionError> = try {
+        cache.add_or_update_range([
+            fl_item(1, 10, 1, 30),
+            fl_item(2, 20, 1, 10),
+            fl_item(3, 30, 2, 20),
+            fl_item(4, 40, 2, 40),
+        ], fl_item_id)?
+    }
+
+    // change_key_with_source_key + start_with_item + ensure_unique_keys + treat_moves_as_remove_add + sort_keyed_by_key + top + update_index
+    let c1_res = try {
+        let s0 = cache.stream()?
+            .change_key_with_source_key<u64, u64, FluentItem, CacheConnection<u64, FluentItem>, FlSourceKeySum>(FlSourceKeySum {})
+            .start_with_item(999u64, fl_item(999, 0, 9, 5))
+            .ensure_unique_keys()
+            .treat_moves_as_remove_add()
+        let s1 = s0.sort_keyed_by_key<
+            u64,
+            FluentItem,
+            u64,
+            CacheTreatMovesAsRemoveAddPipe<
+                CacheEnsureUniqueKeysPipe<
+                    CacheStartWithItemPipe<
+                        ChangeKeyPipe<CacheConnection<u64, FluentItem>, u64, u64, FluentItem, FlSourceKeySum>,
+                        u64,
+                        FluentItem,
+                    >,
+                    u64,
+                    FluentItem,
+                >,
+                u64,
+                FluentItem,
+            >,
+            FlScoreKey,
+        >(FlScoreKey {})
+        let s2 = CacheStream.top(move s1, 3)?
+        s2.update_index().as_observable_cache()
+    }
+    let .Ok(c1_view) = c1_res else { SourceCache.close(move cache); assert false; return }
+    let c1_items: Result<Vec<FluentItem>, CollectionError> = try { c1_view.items()? }
+    assert c1_items is .Ok(v1) && v1.len() == 3 && v1[0].score == 5 && v1[0].pos == 0 && v1[1].score == 10 && v1[1].pos == 1 && v1[2].score == 20 && v1[2].pos == 2
+    c1_view.close()
+
+    // sort_to_list, sort_by_key, sort_by_key_descending, sort_keyed_by_key_descending
+    let stl_res = try { cache.stream()?.sort_to_list(FlByScoreAsc {}).as_observable_list() }
+    let .Ok(stl) = stl_res else { SourceCache.close(move cache); assert false; return }
+    let stl_v: Result<Vec<FluentItem>, CollectionError> = try { stl.items()? }
+    assert stl_v is .Ok(sv) && sv.len() == 4 && sv[0].score == 10 && sv[3].score == 40
+    stl.close()
+
+    let sbk_res = try {
+        cache.stream()?
+            .sort_by_key<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlScoreKey>(FlScoreKey {})
+            .as_observable_list()
+    }
+    let .Ok(sbk) = sbk_res else { SourceCache.close(move cache); assert false; return }
+    let sbk_v: Result<Vec<FluentItem>, CollectionError> = try { sbk.items()? }
+    assert sbk_v is .Ok(bv) && bv.len() == 4 && bv[0].score == 10
+    sbk.close()
+
+    let sbkd_res = try {
+        cache.stream()?
+            .sort_by_key_descending<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlScoreKey>(FlScoreKey {})
+            .as_observable_list()
+    }
+    let .Ok(sbkd) = sbkd_res else { SourceCache.close(move cache); assert false; return }
+    let sbkd_v: Result<Vec<FluentItem>, CollectionError> = try { sbkd.items()? }
+    assert sbkd_v is .Ok(bdv) && bdv.len() == 4 && bdv[0].score == 40
+    sbkd.close()
+
+    let skd_res = try {
+        cache.stream()?
+            .sort_keyed_by_key_descending<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlScoreKey>(FlScoreKey {})
+            .as_observable_cache()
+    }
+    let .Ok(skd) = skd_res else { SourceCache.close(move cache); assert false; return }
+    let skd_v: Result<Vec<FluentItem>, CollectionError> = try { skd.items()? }
+    assert skd_v is .Ok(kdv) && kdv.len() == 4 && kdv[0].score == 40
+    skd.close()
+
+    // filter_map & filter_with_state
+    let fm_res = try {
+        cache.stream()?
+            .filter_map<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlEvenScoreMapper>(FlEvenScoreMapper {})
+            .as_observable_cache()
+    }
+    let .Ok(fm) = fm_res else { SourceCache.close(move cache); assert false; return }
+    let fm_cnt: Result<u64, CollectionError> = try { fm.count()? }
+    assert fm_cnt is .Ok(4)
+    fm.close()
+
+    let min_sig: Signal<u64> = Signal.new(25u64)
+    let fws_res = try { cache.stream()?.filter_with_state(min_sig.value_stream(), FlStateMinScore {}).as_observable_cache() }
+    let .Ok(fws) = fws_res else { Signal.close(move min_sig); SourceCache.close(move cache); assert false; return }
+    let fws_cnt: Result<u64, CollectionError> = try { fws.count()? }
+    assert fws_cnt is .Ok(2)
+    fws.close()
+    Signal.close(move min_sig)
+
+    // watch, watch_value, watch_optional
+    let w_res = try { cache.stream()?.watch(2) }
+    let .Ok(w_stream) = w_res else { SourceCache.close(move cache); assert false; return }
+    let w_bs: Result<Vec<ChangeSet<CacheChange<u64, FluentItem>>>, CollectionError> = try { w_stream.poll_changes()? }
+    assert w_bs is .Ok(wbs) && wbs.len() == 1
+    w_stream.close()
+
+    let wv_res = try { cache.stream()?.watch_value(2) }
+    let .Ok(wv_stream) = wv_res else { SourceCache.close(move cache); assert false; return }
+    let wv_vs: Result<Vec<FluentItem>, ReactiveError> = try { wv_stream.poll_values()? }
+    assert wv_vs is .Ok(wvs) && wvs.len() == 1 && wvs[0].score == 10
+    wv_stream.close()
+
+    let wo_res = try { cache.stream()?.watch_optional(2) }
+    let .Ok(wo_stream) = wo_res else { SourceCache.close(move cache); assert false; return }
+    let wo_vs: Result<Vec<Option<FluentItem>>, ReactiveError> = try { wo_stream.poll_values()? }
+    assert wo_vs is .Ok(wos) && wos.len() == 1 && wos[0] is .Some(it) && it.id == 2
+    wo_stream.close()
+
+    // group, group_immutable, group_by, group_with_key
+    let cg1_res = try {
+        cache.stream()?.group<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlGroupKey>(FlGroupKey {})
+    }
+    let .Ok(cg1) = cg1_res else { SourceCache.close(move cache); assert false; return }
+    assert cg1.has_pending()
+    let _cg1_p: Result<Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, FluentItem, u64>>>>, CollectionError> = try { cg1.poll_changes()? }
+    cg1.close()
+
+    let cg2_res = try {
+        cache.stream()?.group_immutable<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlGroupKey>(FlGroupKey {})
+    }
+    let .Ok(cg2) = cg2_res else { SourceCache.close(move cache); assert false; return }
+    let _cg2_p: Result<Vec<ChangeSet<CacheChange<u64, ImmutableCacheGroup<u64, FluentItem, u64>>>>, CollectionError> = try { cg2.poll_changes()? }
+    cg2.close()
+
+    let cg3_res = try {
+        cache.stream()?.group_by<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlGroupKey>(FlGroupKey {})
+    }
+    let .Ok(cg3) = cg3_res else { SourceCache.close(move cache); assert false; return }
+    let _cg3_p: Result<Vec<ChangeSet<ListChange<RayGroup<u64, FluentItem>>>>, CollectionError> = try { cg3.poll_changes()? }
+    cg3.close()
+
+    let cg4_res = try {
+        cache.stream()?.group_with_key<u64, FluentItem, u64, CacheConnection<u64, FluentItem>, FlKeyedGroup>(FlKeyedGroup {})
+    }
+    let .Ok(cg4) = cg4_res else { SourceCache.close(move cache); assert false; return }
+    let _cg4_p: Result<Vec<ChangeSet<CacheChange<u64, LiveCacheGroup<u64, FluentItem, u64>>>>, CollectionError> = try { cg4.poll_changes()? }
+    cg4.close()
+
+    // where_reasons_are, where_reasons_are_not, stream control, side effects, ref_count
+    let cs_ctrl_res = try {
+        cache.stream()?
+            .where_reasons_are([.Add, .Update, .Remove, .Move, .Clear])
+            .where_reasons_are_not([.Refresh])
+            .start_with_empty()
+            .not_empty()
+            .defer_until_loaded()
+            .batch_count(1)
+            .on_changes(FlCacheCounter { hits: 0 })
+            .for_each_change(FlCacheCounter { hits: 0 })
+            .ref_count()
+    }
+    let .Ok(cs_ctrl) = cs_ctrl_res else { SourceCache.close(move cache); assert false; return }
+    let cs_b: Result<Vec<ChangeSet<CacheChange<u64, FluentItem>>>, CollectionError> = try { cs_ctrl.poll_changes()? }
+    assert cs_b is .Ok(cb) && !cb.is_empty()
+    cs_ctrl.close()
+
+    let csi_res = try { cache.stream()?.skip_initial() }
+    let .Ok(csi) = csi_res else { SourceCache.close(move cache); assert false; return }
+    let csi_b: Result<Vec<ChangeSet<CacheChange<u64, FluentItem>>>, CollectionError> = try { csi.poll_changes()? }
+    assert csi_b is .Ok(sb) && sb.is_empty()
+    csi.close()
+
+    // collect_update_stats, count, is_empty, is_not_empty, to_collection, query_when_changed
+    let st_res = try { cache.stream()?.collect_update_stats() }
+    let .Ok(st_vs) = st_res else { SourceCache.close(move cache); assert false; return }
+    let st_v: Result<Vec<ChangeSummary>, ReactiveError> = try { st_vs.poll_values()? }
+    assert st_v is .Ok(sv) && sv.len() == 1 && sv[0].overall.adds == 4
+    st_vs.close()
+
+    let cnt_res = try { cache.stream()?.count() }
+    let .Ok(cnt_vs) = cnt_res else { SourceCache.close(move cache); assert false; return }
+    let cnt_v: Result<Vec<u64>, ReactiveError> = try { cnt_vs.poll_values()? }
+    assert cnt_v is .Ok(cv) && cv.len() == 1 && cv[0] == 4
+    cnt_vs.close()
+
+    let e_res = try { cache.stream()?.is_empty() }
+    let .Ok(e_vs) = e_res else { SourceCache.close(move cache); assert false; return }
+    let e_v: Result<Vec<bool>, ReactiveError> = try { e_vs.poll_values()? }
+    assert e_v is .Ok(ev) && ev.len() == 1 && !ev[0]
+    e_vs.close()
+
+    let ne_res = try { cache.stream()?.is_not_empty() }
+    let .Ok(ne_vs) = ne_res else { SourceCache.close(move cache); assert false; return }
+    let ne_v: Result<Vec<bool>, ReactiveError> = try { ne_vs.poll_values()? }
+    assert ne_v is .Ok(nev) && nev.len() == 1 && nev[0]
+    ne_vs.close()
+
+    let tc_res = try { cache.stream()?.to_collection() }
+    let .Ok(tc_vs) = tc_res else { SourceCache.close(move cache); assert false; return }
+    let tc_v: Result<Vec<Vec<FluentItem>>, ReactiveError> = try { tc_vs.poll_values()? }
+    assert tc_v is .Ok(tcv) && tcv.len() == 1 && tcv[0].len() == 4
+    tc_vs.close()
+
+    let q_res = try { cache.stream()?.query_when_changed() }
+    let .Ok(q_vs) = q_res else { SourceCache.close(move cache); assert false; return }
+    let q_v: Result<Vec<CacheQuery<u64, FluentItem>>, ReactiveError> = try { q_vs.poll_values()? }
+    assert q_v is .Ok(qv) && qv.len() == 1 && qv[0].count() == 4
+    q_vs.close()
+
+    SourceCache.close(move cache)
+}
+
+// ============================================================================
+// 3. End-to-end ValueStream fluent chains, Option combinators & diff bridges
+// ============================================================================
+
+test "fluent parity: Signal/ReadSignal/EventStream ValueStream chains and single-call .close()" {
+    let sig: Signal<u64> = Signal.new(2u64)
+    let ro: ReadSignal<u64> = sig.read_only()
+
+    // Signal.value_stream().filter_fn().skip().take().pairwise()
+    let vs1 = sig.value_stream()
+        .filter_fn(fl_is_even)
+        .skip(1)
+        .take(3)
+        .pairwise()
+    let _s1 = sig.set(3u64)
+    let _s2 = sig.set(4u64)
+    let _s3 = sig.set(6u64)
+    let _s4 = sig.set(8u64)
+    let _s5 = sig.set(10u64)
+    let p1: Result<Vec<(u64, u64)>, ReactiveError> = try { vs1.poll_values()? }
+    assert p1 is .Ok(pairs) && pairs.len() == 2 && pairs[0] == (4, 6) && pairs[1] == (6, 8)
+    vs1.close()
+
+    // ReadSignal.value_stream().distinct_until_changed().scan().start_with()
+    let vs2 = ro.value_stream()
+        .distinct_until_changed()
+        .scan(0u64, FnAccumulator.new(fl_add_u64))
+        .start_with(1u64)
+    let _s6 = sig.replace(10u64)
+    let _s7 = sig.set(5u64)
+    let p2: Result<Vec<u64>, ReactiveError> = try { vs2.poll_values()? }
+    assert p2 is .Ok(vals2) && vals2.len() == 3 && vals2[0] == 1 && vals2[1] == 10 && vals2[2] == 15
+    vs2.close()
+
+    // EventStream.value_stream() + map, filter, filter_map, distinct_until_changed_by, first, take_until, merge, combine_latest, with_latest_from
+    let bus_a: EventBus<u64> = EventBus.new<u64>()
+    let bus_b: EventBus<u64> = EventBus.new<u64>()
+    let bus_stop: EventBus<u64> = EventBus.new<u64>()
+    let es_a: EventStream<u64> = bus_a.stream()
+    let es_b: EventStream<u64> = bus_b.stream()
+    let es_stop: EventStream<u64> = bus_stop.stream()
+
+    let vs_a = es_a.value_stream()
+        .filter(FnPredicate.new(fl_is_even))
+        .map<u64, u64, FilterPipe<EventMailbox<u64>, u64, FnPredicate<u64>>, FlMulTwo>(FlMulTwo {})
+        .distinct_until_changed_by(FnEquality.new(fl_same_mod3))
+        .take_until(es_stop.value_stream())
+    bus_a.emit(1u64)
+    bus_a.emit(2u64)
+    bus_a.emit(8u64)
+    bus_a.emit(4u64)
+    let pa: Result<Vec<u64>, ReactiveError> = try { vs_a.poll_values()? }
+    assert pa is .Ok(va) && va.len() == 2 && va[0] == 4 && va[1] == 8
+    bus_stop.emit(0u64)
+    bus_a.emit(6u64)
+    let pa2: Result<Vec<u64>, ReactiveError> = try { vs_a.poll_values()? }
+    assert pa2 is .Ok(va2) && va2.is_empty()
+    vs_a.close()
+
+    let vs_fm = es_a.value_stream().filter_map(FlOptHalfIfEven {}).first()
+    bus_a.emit(3u64)
+    bus_a.emit(10u64)
+    bus_a.emit(12u64)
+    let pfm: Result<Vec<u64>, ReactiveError> = try { vs_fm.poll_values()? }
+    assert pfm is .Ok(vfm) && vfm.len() == 1 && vfm[0] == 5
+    vs_fm.close()
+
+    let vs_merge = es_a.value_stream().merge(es_b.value_stream())
+    bus_a.emit(11u64)
+    bus_b.emit(22u64)
+    let pm: Result<Vec<u64>, ReactiveError> = try { vs_merge.poll_values()? }
+    assert pm is .Ok(vm) && vm.len() == 2 && vm[0] == 11 && vm[1] == 22
+    vs_merge.close()
+
+    let vs_cl = es_a.value_stream().combine_latest(es_b.value_stream(), FnValueCombiner.new(fl_add_u64))
+    bus_a.emit(10u64)
+    bus_b.emit(5u64)
+    let pcl1: Result<Vec<u64>, ReactiveError> = try { vs_cl.poll_values()? }
+    assert pcl1 is .Ok(vcl1) && vcl1.len() == 1 && vcl1[0] == 15
+    bus_a.emit(20u64)
+    let pcl2: Result<Vec<u64>, ReactiveError> = try { vs_cl.poll_values()? }
+    assert pcl2 is .Ok(vcl2) && vcl2.len() == 1 && vcl2[0] == 25
+    vs_cl.close()
+
+    let vs_wlf = es_a.value_stream().with_latest_from(es_b.value_stream(), FnValueCombiner.new(fl_add_u64))
+    bus_b.emit(100u64)
+    bus_a.emit(7u64)
+    let pwlf: Result<Vec<u64>, ReactiveError> = try { vs_wlf.poll_values()? }
+    assert pwlf is .Ok(vwlf) && vwlf.len() == 1 && vwlf[0] == 107
+    vs_wlf.close()
+
+    EventStream.close(move es_stop)
+    EventStream.close(move es_b)
+    EventStream.close(move es_a)
+    EventBus.close(move bus_stop)
+    EventBus.close(move bus_b)
+    EventBus.close(move bus_a)
+    ReadSignal.close(move ro)
+    Signal.close(move sig)
+}
+
+test "fluent parity: ValueStream Option combinators and edit_diff bridges" {
+    let bus: EventBus<Option<u64>> = EventBus.new<Option<u64>>()
+    let es: EventStream<Option<u64>> = bus.stream()
+
+    let s1 = es.value_stream()
+        .on_some(FlCellCounter { hits: 0 }, FlCellCounter { hits: 0 })
+        .on_none(NoopEmptyAction.new(), NoopValueAction.new<u64>())
+        .map_some<
+            u64,
+            u64,
+            OnNonePipe<OnSomePipe<EventMailbox<Option<u64>>, u64, FlCellCounter, FlCellCounter>, u64, NoopEmptyAction, NoopValueAction<u64>>,
+            FlMulTwo,
+        >(FlMulTwo {})
+        .filter_some()
+    let s2 = es.value_stream().unwrap_or(55u64)
+    let s3 = es.value_stream().unwrap_or_default()
+    let s4 = es.value_stream().convert_or<u64, u64, EventMailbox<Option<u64>>, FlMulTwo, FlFallback99>(FlMulTwo {}, FlFallback99 {})
+    let s5 = es.value_stream().or_else_option(FlOptFallback77 {})
+
+    bus.emit(.Some(10u64))
+    bus.emit(.None)
+    bus.emit(.Some(3u64))
+
+    let r1: Result<Vec<u64>, ReactiveError> = try { s1.poll_values()? }
+    assert r1 is .Ok(v1) && v1.len() == 2 && v1[0] == 20 && v1[1] == 6
+
+    let r2: Result<Vec<u64>, ReactiveError> = try { s2.poll_values()? }
+    assert r2 is .Ok(v2) && v2.len() == 3 && v2[0] == 10 && v2[1] == 55 && v2[2] == 3
+
+    let r3: Result<Vec<u64>, ReactiveError> = try { s3.poll_values()? }
+    assert r3 is .Ok(v3) && v3.len() == 3 && v3[0] == 10 && v3[1] == 0 && v3[2] == 3
+
+    let r4: Result<Vec<u64>, ReactiveError> = try { s4.poll_values()? }
+    assert r4 is .Ok(v4) && v4.len() == 3 && v4[0] == 20 && v4[1] == 99 && v4[2] == 6
+
+    let r5: Result<Vec<Option<u64>>, ReactiveError> = try { s5.poll_values()? }
+    assert r5 is .Ok(v5) && v5.len() == 3 && v5[1] is .Some(77)
+
+    s5.close()
+    s4.close()
+    s3.close()
+    s2.close()
+    s1.close()
+    EventStream.close(move es)
+    EventBus.close(move bus)
+
+    // ValueStream<Vec<T>> -> edit_diff_list() -> ListStream -> as_observable_list() + single-call .close()
+    let vec_sig: Signal<Vec<u64>> = Signal.new([1u64, 2u64, 3u64])
+    let lv = vec_sig.value_stream()
+        .edit_diff_list()
+        .reverse()
+        .as_observable_list()
+    let lv1: Result<Vec<u64>, CollectionError> = try { lv.items()? }
+    assert lv1 is .Ok(a1) && a1.len() == 3 && a1[0] == 3 && a1[2] == 1
+    let _upd1 = vec_sig.replace([1u64, 4u64, 3u64, 5u64])
+    let lv2: Result<Vec<u64>, CollectionError> = try { lv.items()? }
+    assert lv2 is .Ok(a2) && a2.len() == 4 && a2[0] == 5 && a2[1] == 3 && a2[2] == 4 && a2[3] == 1
+    lv.close()
+    Signal.close(move vec_sig)
+
+    // ValueStream<Vec<FluentItem>> -> edit_diff(key_selector) -> CacheStream -> as_observable_cache() + .close()
+    let item_sig: Signal<Vec<FluentItem>> = Signal.new([fl_item(1, 10, 1, 10), fl_item(2, 20, 1, 20)])
+    let cv = item_sig.value_stream()
+        .edit_diff<u64, FluentItem, SignalValueStream<Vec<FluentItem>>, FlIdKey>(FlIdKey {})
+        .as_observable_cache()
+    let cv1: Result<u64, CollectionError> = try { cv.count()? }
+    assert cv1 is .Ok(2)
+    let _upd2 = item_sig.replace([fl_item(2, 20, 1, 25), fl_item(3, 30, 2, 30)])
+    let cv2: Result<Vec<u64>, CollectionError> = try { cv.keys()? }
+    assert cv2 is .Ok(ks) && ks.len() == 2 && ks[0] == 2 && ks[1] == 3
+    cv.close()
+    Signal.close(move item_sig)
+
+    // ValueStream<Option<FluentItem>> -> edit_diff_optional(key_selector) -> CacheStream + .close()
+    let opt_sig: Signal<Option<FluentItem>> = Signal.new(.Some(fl_item(7, 70, 1, 70)))
+    let ocv = opt_sig.value_stream()
+        .edit_diff_optional<u64, FluentItem, SignalValueStream<Option<FluentItem>>, FlIdKey>(FlIdKey {})
+        .as_observable_cache()
+    let oc1: Result<u64, CollectionError> = try { ocv.count()? }
+    assert oc1 is .Ok(1)
+    let _upd3 = opt_sig.replace(.None)
+    let oc2: Result<u64, CollectionError> = try { ocv.count()? }
+    assert oc2 is .Ok(0)
+    ocv.close()
+    Signal.close(move opt_sig)
+}
+
+// ============================================================================
+// 4. drain_pipe / poll_all_changes on linear pipes + Wave 1 ClosePipe coverage
+// ============================================================================
+
+test "fluent parity: drain_pipe and poll_all_changes support linear streams and ClosePipe closes Wave 1 pipes" {
+    let list: SourceList<u64> = SourceList.new([1u64, 2u64, 3u64])
+    let ls_res = try { list.stream()?.filter_fn(fl_is_even) }
+    let .Ok(ls) = ls_res else { SourceList.close(move list); assert false; return }
+    let drained: Vec<ChangeSet<ListChange<u64>>> = []
+    let n_res: Result<u64, CollectionError> = try { drain_pipe(mut ls, mut drained)? }
+    assert n_res is .Ok(1) && drained.len() == 1
+    let _p = try { list.push(4u64)? }
+    let polled: Result<Vec<ChangeSet<ListChange<u64>>>, CollectionError> = try { poll_all_changes(mut ls)? }
+    assert polled is .Ok(pb) && pb.len() == 1
+    ls.close()
+
+    let cache: SourceCache<u64, FluentItem> = SourceCache.new<u64, FluentItem>()
+    let _a = try { cache.add_or_update(fl_item(1, 10, 1, 10), fl_item_id)? }
+    let cs_res = try { cache.stream()? }
+    let .Ok(cs) = cs_res else { SourceCache.close(move cache); SourceList.close(move list); assert false; return }
+    let c_drained: Vec<ChangeSet<CacheChange<u64, FluentItem>>> = []
+    let cn_res: Result<u64, CollectionError> = try { drain_pipe(mut cs, mut c_drained)? }
+    assert cn_res is .Ok(1) && c_drained.len() == 1
+    cs.close()
+
+    // Exercise ClosePipe directly across Wave 1 standalone pipes (source_cache watch, sort/page, merge, switch)
+    let w_conn_res: Result<CacheWatchConnection<u64, FluentItem>, CollectionError> = try { cache.watch(1)? }
+    match move w_conn_res {
+        .Ok(wc) => ClosePipe.close_pipe(move wc)
+        .Err(_) => assert false
+    }
+
+    let w_val_res: Result<CacheWatchValuePipe<u64, FluentItem>, CollectionError> = try { cache.watch_value(1)? }
+    match move w_val_res {
+        .Ok(wv) => ClosePipe.close_pipe(move wv)
+        .Err(_) => assert false
+    }
+
+    let w_opt_res: Result<CacheWatchOptionalPipe<u64, FluentItem>, CollectionError> = try { cache.watch_optional(1, true)? }
+    match move w_opt_res {
+        .Ok(wo) => ClosePipe.close_pipe(move wo)
+        .Err(_) => assert false
+    }
+
+    let sp_res: Result<CacheConnection<u64, FluentItem>, CollectionError> = try { cache.connect()? }
+    match move sp_res {
+        .Ok(c_conn) => {
+            let sp: CacheSortedPagePipe<CacheConnection<u64, FluentItem>, u64, FluentItem, FlByScoreAsc> =
+                sort_and_page_cache(move c_conn, FlByScoreAsc {}, PageRequest.new(0, 2))
+            ClosePipe.close_pipe(move sp)
+        }
+        .Err(_) => assert false
+    }
+
+    let sv_res: Result<CacheConnection<u64, FluentItem>, CollectionError> = try { cache.connect()? }
+    match move sv_res {
+        .Ok(c_conn) => {
+            let sv: CacheSortedVirtualizePipe<CacheConnection<u64, FluentItem>, u64, FluentItem, FlByScoreAsc> =
+                sort_and_virtualize_cache(move c_conn, FlByScoreAsc {}, VirtualRequest.new(0, 2))
+            ClosePipe.close_pipe(move sv)
+        }
+        .Err(_) => assert false
+    }
+
+    let m_left: Result<ListConnection<u64>, CollectionError> = try { list.connect()? }
+    let m_right: Result<ListConnection<u64>, CollectionError> = try { list.connect()? }
+    match move m_left {
+        .Ok(l1) => {
+            match move m_right {
+                .Ok(l2) => {
+                    let mp: ListMergePipe<ListConnection<u64>, ListConnection<u64>, u64> = ListMergePipe.new(move l1, move l2)
+                    ClosePipe.close_pipe(move mp)
+                }
+                .Err(_) => {
+                    ClosePipe.close_pipe(move l1)
+                    assert false
+                }
+            }
+        }
+        .Err(_) => {
+            match move m_right {
+                .Ok(l2) => ClosePipe.close_pipe(move l2)
+                .Err(_) => {}
+            }
+            assert false
+        }
+    }
+
+    let lsw: ListSourceSwitch<u64> = ListSourceSwitch.new<u64>()
+    ClosePipe.close_pipe(move lsw)
+    let csw: CacheSourceSwitch<u64, FluentItem> = CacheSourceSwitch.new<u64, FluentItem>()
+    ClosePipe.close_pipe(move csw)
+
+    let cnt_ch_res: Result<CountChangedPipe, CollectionError> = try { list.count_changed()? }
+    match move cnt_ch_res {
+        .Ok(ccp) => ClosePipe.close_pipe(move ccp)
+        .Err(_) => assert false
+    }
+
+    SourceCache.close(move cache)
+    SourceList.close(move list)
+}

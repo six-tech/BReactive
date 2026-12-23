@@ -246,14 +246,32 @@ pub fn AtomicComputed1.read_versioned_any<S1: AtomicScalar + std.Copy + std.Port
     }
 }
 
-impl<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ComputedMapper<S1, T>> Readable<T> for AtomicComputed1<S1, T, F> {
+impl<S1: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Eq + std.Portable, F: ComputedMapper<S1, T>> Readable<T> for AtomicComputed1<S1, T, F> {
     fn read_versioned(s: AtomicComputed1<S1, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
-        s.read_versioned_any(mut stack)?
+        s.read_versioned_with_stack(mut stack)?
     }
     fn version(s: AtomicComputed1<S1, T, F>) -> u64 fails { ReactiveError } {
         let stack: Vec<u64> = []
-        let vv: VersionedValue<T> = s.read_versioned_any(mut stack)?
+        let vv: VersionedValue<T> = s.read_versioned_with_stack(mut stack)?
         vv.version
+    }
+}
+
+impl<S1: std.Portable, T: std.Portable, F> Closeable for AtomicComputed1<S1, T, F> {
+    fn close_handle(move s: AtomicComputed1<S1, T, F>) {
+        AtomicComputed1.close(move s)
+    }
+}
+
+impl<T: std.Portable> Closeable for AtomicSignal<T> {
+    fn close_handle(move s: AtomicSignal<T>) {
+        AtomicSignal.close(move s)
+    }
+}
+
+impl<T: std.Portable> Closeable for ReadAtomicSignal<T> {
+    fn close_handle(move s: ReadAtomicSignal<T>) {
+        ReadAtomicSignal.close(move s)
     }
 }
 
@@ -297,7 +315,7 @@ pub fn AtomicComputed2.from_signals<A: AtomicScalar + std.Copy + std.Portable, B
     }
 }
 
-pub fn AtomicComputed2.from_diamond_1<S1: AtomicScalar + std.Copy + std.Portable, A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F1: ComputedMapper<S1, B>, F2: Combiner2<A, B, T>>(
+pub fn AtomicComputed2.from_diamond_1<S1: AtomicScalar + std.Copy + std.Portable, A: AtomicScalar + std.Copy + std.Portable, B: AtomicScalar + std.Copy + std.Eq + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F1: ComputedMapper<S1, B>, F2: Combiner2<A, B, T>>(
     move first: ReadAtomicSignal<A>,
     move second: AtomicComputed1<S1, B, F1>,
     move watches: Vec<EpochWatch>,
@@ -309,7 +327,7 @@ pub fn AtomicComputed2.from_diamond_1<S1: AtomicScalar + std.Copy + std.Portable
     let snap: Vec<u64> = snapshot_watches(watches)
     let va: VersionedValue<A> = first.read_versioned_value()
     let st_b: Vec<u64> = []
-    let vb_res: Result<VersionedValue<B>, ReactiveError> = try { second.read_versioned_any(mut st_b)? }
+    let vb_res: Result<VersionedValue<B>, ReactiveError> = try { second.read_versioned_with_stack(mut st_b)? }
     let vb: VersionedValue<B> = match vb_res {
         .Ok(v) => v
         .Err(e) => {
@@ -356,6 +374,12 @@ pub fn AtomicComputed2.changes<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?
     c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
 ) -> SignalChangeStream<T> {
     c.output.changes()
+}
+
+pub fn AtomicComputed2.values<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard>(
+    c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) -> SignalValueStream<T> {
+    c.output.values()
 }
 
 priv fn atomic_computed2_get_slow<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + std.Portable, B: std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard + Combiner2<A, B, T>>(
@@ -443,6 +467,17 @@ pub fn AtomicComputed2.close_signals<A: std.Portable, B: std.Portable, T: std.Po
     ReadAtomicSignal.close(move second)
 }
 
+pub fn AtomicComputed2.close<SrcA: ?Discard + Closeable, SrcB: ?Discard + Closeable, A: ?Discard, B: ?Discard, T: std.Portable, F>(
+    move c: AtomicComputed2<SrcA, SrcB, A, B, T, F>,
+) {
+    let AtomicComputed2 { id: _id, output, core, watches, first, second, combiner: _cb } = c
+    AtomicSignal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    Closeable.close_handle(move first)
+    Closeable.close_handle(move second)
+}
+
 impl<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + std.Portable, B: std.Copy + std.Portable, T: AtomicScalar + std.Copy + std.Portable, F: ?Discard + Combiner2<A, B, T>> Readable<T> for AtomicComputed2<SrcA, SrcB, A, B, T, F> {
     fn read_versioned(s: AtomicComputed2<SrcA, SrcB, A, B, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
         s.read_versioned_with_stack(mut stack)?
@@ -451,5 +486,11 @@ impl<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Copy + s
         let stack: Vec<u64> = []
         let vv: VersionedValue<T> = s.read_versioned_with_stack(mut stack)?
         vv.version
+    }
+}
+
+impl<SrcA: ?Discard + Closeable, SrcB: ?Discard + Closeable, A: ?Discard, B: ?Discard, T: std.Portable, F> Closeable for AtomicComputed2<SrcA, SrcB, A, B, T, F> {
+    fn close_handle(move s: AtomicComputed2<SrcA, SrcB, A, B, T, F>) {
+        AtomicComputed2.close(move s)
     }
 }

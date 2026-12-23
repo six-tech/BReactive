@@ -462,17 +462,18 @@ test "ft: CacheFilterOnObservable toggles keyed items, resets on update, ignores
         assert t3.changes == [.Remove { key: 2, previous: FtRow { id: 2, value: 20 }, previous_index: .Some(1) }]
     }
     let next_g1: u64 = 0
-    if f.apply_source(
+    // Under FilterRestart buffering, an in-place Update on an already-included key does NOT flicker .Remove.
+    assert f.apply_source(
         ChangeSet.new([.Update { key: 1, current: FtRow { id: 1, value: 11 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) }], 2),
         { k, _item, gen => { if k == 1 { next_g1 = gen } } },
-    ) is .Some(u1) {
-        assert u1.changes == [.Remove { key: 1, previous: FtRow { id: 1, value: 10 }, previous_index: .Some(0) }]
-    }
+    ) is .None
     // Old trigger generation is ignored
     assert f.toggle(1, g1, true) is .None
-    // New generation toggles updated item in
+    // New generation settles the FilterRestart in place as .Update
     if f.toggle(1, next_g1, true) is .Some(t4) {
-        assert t4.changes == [.Add { key: 1, current: FtRow { id: 1, value: 11 }, current_index: .Some(0) }]
+        assert t4.changes == [.Update { key: 1, current: FtRow { id: 1, value: 11 }, previous: FtRow { id: 1, value: 10 }, current_index: .Some(0), previous_index: .Some(0) }]
+    } else {
+        assert false
     }
     if f.apply_source(ChangeSet.new([.Clear { previous: [] }], 3), { _k, _i, _g => {} }) is .Some(c1) {
         assert c1.changes == [.Clear { previous: [CacheEntry.new(1, FtRow { id: 1, value: 11 })] }]
@@ -671,12 +672,10 @@ test "ft: CacheTransformInline updates projection in place" {
         { mut p, r => { p.updates += 1; p.last_value = r.value } },
     )
     match move ci_b2_opt {
-        .Some(b2) => assert b2.changes == [.Update {
+        .Some(b2) => assert b2.changes == [.Refresh {
             key: 1,
             current: FtInlineProj { label_id: 1, updates: 1, last_value: 25 },
-            previous: FtInlineProj { label_id: 1, updates: 0, last_value: 10 },
             current_index: .Some(0),
-            previous_index: .Some(0),
         }]
         .None => assert false
     }

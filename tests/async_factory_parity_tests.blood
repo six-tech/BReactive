@@ -1,0 +1,963 @@
+namespace breactive
+
+// ============================================================================
+// Comprehensive Parity Tests:
+// - Bug #14 (apply_cache_changes_to_updater .Refresh value propagation)
+// - factory.blood (ListSourceDriver, CacheSourceDriver, create_*_change_stream)
+// - Per-key CancelSource (KeyedCancelRegistry & pipe cancel_key)
+// - ListAsyncIds & ListAsyncTransformState with_previous
+// - CacheAsyncTransformState with_key / with_previous / force_transform / safe
+// - CacheAsyncTransformManyState *_by & *_safe_async*
+// - Live-child-stream transform_many_async_stream* & transform_many_safe_async_stream*
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct AfChildItem {
+    id: u64
+    score: u64
+}
+
+@derive(Copy)
+priv struct AfChildIdSelector {}
+
+impl KeySelector<AfChildItem, u64> for AfChildIdSelector {
+    fn key(_s: AfChildIdSelector, item: AfChildItem) -> u64 {
+        item.id
+    }
+}
+
+/// Higher score wins (Ordering.Less means preferred winner in Comparer<C>).
+@derive(Copy)
+priv struct AfMaxScoreComparer {}
+
+impl Comparer<AfChildItem> for AfMaxScoreComparer {
+    fn cmp_items(_s: AfMaxScoreComparer, a: AfChildItem, b: AfChildItem) -> Ordering {
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AfAddOneTask {}
+
+impl AsyncTransformTask<u64, u64> for AfAddOneTask {
+    fn run_task(_s: AfAddOneTask, item: u64, _cancel: std.tasks.CancelSource) -> u64 {
+        item + 1
+    }
+}
+
+@derive(Copy)
+priv struct AfKeyedAddTask {}
+
+impl AsyncKeyedTransformTask<u64, u64, u64> for AfKeyedAddTask {
+    fn run_keyed_task(_s: AfKeyedAddTask, item: u64, key: u64, _cancel: std.tasks.CancelSource) -> u64 {
+        key * 1000 + item
+    }
+}
+
+@derive(Copy)
+priv struct AfPrevAccumTask {}
+
+impl AsyncPreviousTransformTask<u64, u64, u64> for AfPrevAccumTask {
+    fn run_previous_task(_s: AfPrevAccumTask, item: u64, previous: Option<u64>, key: u64, _cancel: std.tasks.CancelSource) -> u64 {
+        let base: u64 = previous ?? 0u64
+        base + item + key
+    }
+}
+
+@derive(Copy)
+priv struct AfSafeKeyedTask {}
+
+impl AsyncKeyedFallibleTask<u64, u64, u64, str> for AfSafeKeyedTask {
+    fn try_run_keyed_task(_s: AfSafeKeyedTask, item: u64, key: u64, _cancel: std.tasks.CancelSource) -> Result<u64, str> {
+        if item == 0 {
+            .Err("zero_not_allowed")
+        } else {
+            .Ok(key * 100 + item)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AfSafePrevTask {}
+
+impl AsyncPreviousFallibleTask<u64, u64, u64, str> for AfSafePrevTask {
+    fn try_run_previous_task(_s: AfSafePrevTask, item: u64, previous: Option<u64>, key: u64, _cancel: std.tasks.CancelSource) -> Result<u64, str> {
+        if item == 999 {
+            .Err("poison_item")
+        } else {
+            let prev: u64 = previous ?? 0u64
+            .Ok(prev + item + key)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AfSafeBasicTask {}
+
+impl AsyncFallibleTask<u64, u64, str> for AfSafeBasicTask {
+    fn try_run_task(_s: AfSafeBasicTask, item: u64, _cancel: std.tasks.CancelSource) -> Result<u64, str> {
+        if item % 2 == 1 {
+            .Err("odd_item")
+        } else {
+            .Ok(item * 10)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AfListPrevTask {}
+
+impl AsyncListPreviousTask<u64, u64> for AfListPrevTask {
+    fn run_list_task(_s: AfListPrevTask, item: u64, previous: Option<u64>, index: u64, _cancel: std.tasks.CancelSource) -> u64 {
+        let prev: u64 = previous ?? 0u64
+        prev * 10 + item + index
+    }
+}
+
+@derive(Copy)
+priv struct AfManyOverlapTask {}
+
+impl AsyncManyTask<u64, AfChildItem> for AfManyOverlapTask {
+    fn run_many_task(_s: AfManyOverlapTask, item: u64, _cancel: std.tasks.CancelSource) -> Vec<AfChildItem> {
+        // Every parent emits shared child id 100 with score = item, plus a unique child id = item.
+        [
+            AfChildItem { id: 100, score: item },
+            AfChildItem { id: item, score: item * 2 },
+        ]
+    }
+}
+
+@derive(Copy)
+priv struct AfManySafeOverlapTask {}
+
+impl AsyncManySafeTask<u64, u64, AfChildItem, str> for AfManySafeOverlapTask {
+    fn try_run_many_task(_s: AfManySafeOverlapTask, item: u64, key: u64, _cancel: std.tasks.CancelSource) -> Result<Vec<AfChildItem>, str> {
+        if item == 0 {
+            .Err("empty_parent")
+        } else {
+            .Ok([
+                AfChildItem { id: 100, score: item },
+                AfChildItem { id: key * 10, score: item },
+            ])
+        }
+    }
+}
+
+/// Infallible linear child pipe carrying an optional initial snapshot plus live CacheChangesPipe.
+priv linear struct AfLiveChildPipe {
+    initial: Option<ChangeSet<CacheChange<u64, AfChildItem>>>
+    live: CacheChangesPipe<u64, AfChildItem>
+}
+
+impl ChangePipe<CacheChange<u64, AfChildItem>> for AfLiveChildPipe {
+    fn has_pending(s: AfLiveChildPipe) -> bool {
+        (s.initial is .Some(_)) || ChangePipe.has_pending(s.live)
+    }
+
+    fn poll_changes(mut s: AfLiveChildPipe) -> Vec<ChangeSet<CacheChange<u64, AfChildItem>>> fails { CollectionError } {
+        let out: Vec<ChangeSet<CacheChange<u64, AfChildItem>>> = []
+        if std.mem.take(mut s.initial) is .Some(snap) {
+            out.push(move snap)
+        }
+        if ChangePipe.has_pending(s.live) {
+            let live_batches: Vec<ChangeSet<CacheChange<u64, AfChildItem>>> = ChangePipe.poll_changes(mut s.live)?
+            Vec.append_move(mut out, move live_batches)
+        }
+        out
+    }
+}
+
+impl ClosePipe for AfLiveChildPipe {
+    fn close_pipe(move s: AfLiveChildPipe) {
+        let AfLiveChildPipe { initial: _i, live } = s
+        ClosePipe.close_pipe(move live)
+    }
+}
+
+/// Live-child-stream linear task connecting to pre-created SourceCaches by index (0 or 1).
+priv linear struct AfLiveStreamTask {
+    c0: SourceCache<u64, AfChildItem>
+    c1: SourceCache<u64, AfChildItem>
+}
+
+impl AsyncManyStreamTask<u64, u64, AfLiveChildPipe> for AfLiveStreamTask {
+    fn share_stream_task(s: AfLiveStreamTask) -> AfLiveStreamTask {
+        AfLiveStreamTask { c0: s.c0.share(), c1: s.c1.share() }
+    }
+
+    fn close_stream_task(move s: AfLiveStreamTask) {
+        let AfLiveStreamTask { c0, c1 } = s
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+    }
+
+    fn run_many_stream_task(s: AfLiveStreamTask, item: u64, _key: u64, _cancel: std.tasks.CancelSource) -> AfLiveChildPipe {
+        let target: SourceCache<u64, AfChildItem> = if item == 0 { s.c0.share() } else { s.c1.share() }
+        let live: CacheChangesPipe<u64, AfChildItem> = target.changes()
+        let snap_opt: Option<ChangeSet<CacheChange<u64, AfChildItem>>> = match (try { target.key_values()? }) {
+            .Ok(entries) => {
+                if entries.is_empty() {
+                    .None
+                } else {
+                    let cs: Vec<CacheChange<u64, AfChildItem>> = []
+                    for i in 0..entries.len() {
+                        cs.push(.Add {
+                            key: entries[i].key,
+                            current: entries[i].value,
+                            current_index: .Some(i),
+                        })
+                    }
+                    .Some(ChangeSet.new(move cs, 1))
+                }
+            }
+            .Err(_) => .None
+        }
+        SourceCache.close(move target)
+        AfLiveChildPipe { initial: move snap_opt, live: move live }
+    }
+}
+
+/// Fallible live-child-stream linear task failing when item == 999.
+priv linear struct AfLiveSafeStreamTask {
+    c0: SourceCache<u64, AfChildItem>
+    c1: SourceCache<u64, AfChildItem>
+}
+
+impl AsyncManySafeStreamTask<u64, u64, CacheConnection<u64, AfChildItem>, str> for AfLiveSafeStreamTask {
+    fn share_safe_stream_task(s: AfLiveSafeStreamTask) -> AfLiveSafeStreamTask {
+        AfLiveSafeStreamTask { c0: s.c0.share(), c1: s.c1.share() }
+    }
+
+    fn close_safe_stream_task(move s: AfLiveSafeStreamTask) {
+        let AfLiveSafeStreamTask { c0, c1 } = s
+        SourceCache.close(move c0)
+        SourceCache.close(move c1)
+    }
+
+    fn try_run_many_stream_task(s: AfLiveSafeStreamTask, item: u64, _key: u64, _cancel: std.tasks.CancelSource) -> Result<CacheConnection<u64, AfChildItem>, str> {
+        if item == 999 {
+            return .Err("bad_stream_parent")
+        }
+        let target: SourceCache<u64, AfChildItem> = if item == 0 { s.c0.share() } else { s.c1.share() }
+        let res: Result<CacheConnection<u64, AfChildItem>, CollectionError> = try { target.connect()? }
+        SourceCache.close(move target)
+        match move res {
+            .Ok(conn) => .Ok(move conn)
+            .Err(_) => .Err("connect_failed")
+        }
+    }
+}
+
+// ============================================================================
+// 1. Bug #14: apply_cache_changes_to_updater propagates Refresh updated value
+// ============================================================================
+
+test "af: bug14 apply_cache_changes_to_updater propagates updated Refresh value" {
+    let src: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let dst: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+    let run_res: Result<(), CollectionError> = try {
+        let _s1: ChangeSet<CacheChange<u64, u64>> = src.add_or_update_key(1, 10)?
+        let conn: CacheConnection<u64, u64> = src.connect()?
+        let c_res: Result<(), CollectionError> = try {
+            let n1: u64 = populate_cache_into(mut conn, dst)?
+            assert n1 == 1
+            assert dst.lookup(1)? == .Some(10)
+
+            // Refresh with an updated value on source must propagate 777 into destination!
+            let _s2: ChangeSet<CacheChange<u64, u64>> = src.refresh_key_with(1, 777)?
+            let n2: u64 = populate_cache_into(mut conn, dst)?
+            assert n2 == 1
+            assert dst.lookup(1)? == .Some(777)
+        }
+        CacheConnection.close(move conn)
+        c_res?
+    }
+    SourceCache.close(move dst)
+    SourceCache.close(move src)
+    run_res?
+}
+
+// ============================================================================
+// 2. factory.blood: ListSourceDriver, CacheSourceDriver, create_*_change_stream
+// ============================================================================
+
+test "af: factory create_list_change_stream seeds disposes subscription and handles driver errors" {
+    let disposed_count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let run_res: Result<(), CollectionError> = try {
+        let stream: FactoryListStream<u64> = create_list_change_stream { drv =>
+            try {
+                let _b1: ChangeSet<ListChange<u64>> = drv.add(10)?
+                let _b2: ChangeSet<ListChange<u64>> = drv.add_range([20, 30])?
+                let _b3: ChangeSet<ListChange<u64>> = drv.replace_at(1, 25)?
+                let _b4: ChangeSet<ListChange<u64>> = drv.remove_at(0)?
+                Subscription.from_counter(disposed_count.share())
+            }
+        }?
+        let s_res: Result<(), CollectionError> = try {
+            assert ChangePipe.has_pending(stream)
+            let batches: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut stream)?
+            let mat: Vec<u64> = []
+            for b in move batches {
+                apply_list_changes(mut mat, b.changes.view_of())
+            }
+            assert mat == [25u64, 30u64]
+
+            // Follow-up mutations via stream.driver()
+            let extra_drv: ListSourceDriver<u64> = stream.driver()
+            let d_res: Result<(), CollectionError> = try {
+                let _b5: ChangeSet<ListChange<u64>> = extra_drv.edit { mut u =>
+                    u.push(40)
+                }?
+                let _b6: ChangeSet<ListChange<u64>> = extra_drv.clear()?
+            }
+            ListSourceDriver.close(move extra_drv)
+            d_res?
+
+            let more: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut stream)?
+            for b in move more {
+                apply_list_changes(mut mat, b.changes.view_of())
+            }
+            assert mat.is_empty()
+        }
+        assert disposed_count.with { p => p.value.load(.Acquire) } == 0
+        ClosePipe.close_pipe(move stream)
+        assert disposed_count.with { p => p.value.load(.Acquire) } == 1
+        s_res?
+
+        // Driver error propagates cleanly without leaking resources.
+        let err_res: Result<FactoryListStream<u64>, CollectionError> = try {
+            create_list_change_stream { _drv => .Err(.Disposed) }?
+        }
+        match move err_res {
+            .Ok(unexpected) => {
+                ClosePipe.close_pipe(move unexpected)
+                assert false
+            }
+            .Err(e) => assert e == .Disposed
+        }
+    }
+    Shared.release(move disposed_count)
+    run_res?
+}
+
+test "af: factory create_list_change_stream_with_driver and create_cache_change_stream_with_driver" {
+    let (ldrv, lconn) = create_list_change_stream_with_driver<u64>()?
+    let l_res: Result<(), CollectionError> = try {
+        let _b1: ChangeSet<ListChange<u64>> = ldrv.add(1)?
+        let _b2: ChangeSet<ListChange<u64>> = ldrv.add_range([2, 3])?
+        let lsrc: SourceList<u64> = ldrv.source()
+        let snap_res: Result<Vec<u64>, CollectionError> = try { lsrc.items()? }
+        SourceList.close(move lsrc)
+        assert snap_res? == [1u64, 2u64, 3u64]
+
+        let batches: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut lconn)?
+        let mat: Vec<u64> = []
+        for b in move batches {
+            apply_list_changes(mut mat, b.changes.view_of())
+        }
+        assert mat == [1u64, 2u64, 3u64]
+    }
+    ClosePipe.close_pipe(move lconn)
+    ListSourceDriver.close(move ldrv)
+    l_res?
+
+    let disposed_count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let c_res: Result<(), CollectionError> = try {
+        let cstream: FactoryCacheStream<u64, u64> = create_cache_change_stream { drv =>
+            try {
+                let _c1: ChangeSet<CacheChange<u64, u64>> = drv.add_or_update(1, 100)?
+                let _c2: ChangeSet<CacheChange<u64, u64>> = drv.add_or_update(2, 200)?
+                let _c3: ChangeSet<CacheChange<u64, u64>> = drv.remove_key(1)?
+                Subscription.from_counter(disposed_count.share())
+            }
+        }?
+        let cs_res: Result<(), CollectionError> = try {
+            let batches: Vec<ChangeSet<CacheChange<u64, u64>>> = ChangePipe.poll_changes(mut cstream)?
+            let items: Map<u64, u64> = Map.new<u64, u64>()
+            let order: KeyOrder<u64> = KeyOrder.new<u64>()
+            for b in move batches {
+                apply_cache_changes(mut items, mut order, b.changes.view_of())
+            }
+            assert items.len() == 1 && items.get_cloned(2) == .Some(200)
+        }
+        ClosePipe.close_pipe(move cstream)
+        assert disposed_count.with { p => p.value.load(.Acquire) } == 1
+        cs_res?
+
+        let (cdrv, cconn) = create_cache_change_stream_with_driver<u64, u64>()?
+        let cd_res: Result<(), CollectionError> = try {
+            let _e1: ChangeSet<CacheChange<u64, u64>> = cdrv.add_or_update(10, 1000)?
+            let _e2: ChangeSet<CacheChange<u64, u64>> = cdrv.edit { mut u =>
+                u.add_or_update_key(20, 2000)
+            }?
+            let csrc: SourceCache<u64, u64> = cdrv.source()
+            let cnt_res: Result<u64, CollectionError> = try { csrc.count()? }
+            SourceCache.close(move csrc)
+            assert cnt_res? == 2
+            let _e3: ChangeSet<CacheChange<u64, u64>> = cdrv.clear()?
+            let batches: Vec<ChangeSet<CacheChange<u64, u64>>> = ChangePipe.poll_changes(mut cconn)?
+            let items: Map<u64, u64> = Map.new<u64, u64>()
+            let order: KeyOrder<u64> = KeyOrder.new<u64>()
+            for b in move batches {
+                apply_cache_changes(mut items, mut order, b.changes.view_of())
+            }
+            assert items.is_empty()
+        }
+        ClosePipe.close_pipe(move cconn)
+        CacheSourceDriver.close(move cdrv)
+        cd_res?
+    }
+    Shared.release(move disposed_count)
+    c_res?
+}
+
+// ============================================================================
+// 3. Per-Key CancelSource Isolation & TransformAsyncOptions.transform_on_refresh()
+// ============================================================================
+
+test "af: KeyedCancelRegistry cancels only targeted key leaving unrelated tokens active" {
+    provide { std.tasks.PoolTasks } {
+        let reg: KeyedCancelRegistry<u64> = KeyedCancelRegistry.new<u64>()
+        let cs1: std.tasks.CancelSource = reg.register_key(1)
+        let cs2: std.tasks.CancelSource = reg.register_key(2)
+        let cs3: std.tasks.CancelSource = reg.register_key(3)
+        assert reg.active_count() == 3
+
+        let n_cancelled: u64 = reg.cancel_key(2)
+        assert n_cancelled == 1
+        assert !cs1.is_cancelled() && !cs1.token().is_cancelled()
+        assert cs2.is_cancelled() && cs2.token().is_cancelled()
+        assert !cs3.is_cancelled() && !cs3.token().is_cancelled()
+        assert reg.active_count() == 2
+
+        // Re-registering key 1 supersedes only the previous handle for key 1.
+        let cs1_v2: std.tasks.CancelSource = reg.register_key(1)
+        assert cs1.is_cancelled()
+        assert !cs1_v2.is_cancelled()
+        assert !cs3.is_cancelled()
+
+        reg.cancel_all()
+        assert cs1_v2.is_cancelled()
+        assert cs3.is_cancelled()
+
+        std.tasks.CancelSource.close(move cs1)
+        std.tasks.CancelSource.close(move cs1_v2)
+        std.tasks.CancelSource.close(move cs2)
+        std.tasks.CancelSource.close(move cs3)
+        KeyedCancelRegistry.close(move reg)
+    }
+}
+
+test "af: TransformAsyncOptions.transform_on_refresh and pipe cancel_key plus into_upstream" {
+    provide { std.tasks.PoolTasks } {
+        let opts: TransformAsyncOptions = TransformAsyncOptions.transform_on_refresh()
+        assert opts.transform_on_refresh
+        assert opts.maximum_concurrency is .None
+
+        let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let res: Result<(), CollectionError> = try {
+            let _e1: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(1, 10)?
+            let ap = CacheAsyncTransformPipe.new(
+                cache.connect()?,
+                AfAddOneTask {},
+                opts,
+            )
+            let t1: std.tasks.CancelSource = ap.register_key_cancel(1u64)
+            let t2: std.tasks.CancelSource = ap.register_key_cancel(2u64)
+            let ap_res: Result<(), CollectionError> = try {
+                let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = ap.poll()?
+                assert b1.len() == 1
+                assert b1[0].changes == [.Add { key: 1, current: 11, current_index: .Some(0) }]
+
+                // Refresh with updated value re-runs transform when transform_on_refresh() is enabled.
+                let _r1: ChangeSet<CacheChange<u64, u64>> = cache.refresh_key_with(1, 50)?
+                let b2: Vec<ChangeSet<CacheChange<u64, u64>>> = ap.poll()?
+                assert b2.len() == 1
+                assert b2[0].changes == [.Update { key: 1, current: 51, previous: 11, current_index: .Some(0), previous_index: .Some(0) }]
+
+                // Per-key cancel cancels only key 1's CancelSource.
+                let c_n: u64 = ap.cancel_key(1)
+                assert c_n == 1
+                assert t1.is_cancelled() && !t2.is_cancelled()
+            }
+            std.tasks.CancelSource.close(move t1)
+            std.tasks.CancelSource.close(move t2)
+            let up: CacheConnection<u64, u64> = CacheAsyncTransformPipe.into_upstream(move ap)
+            ClosePipe.close_pipe(move up)
+            ap_res?
+        }
+        SourceCache.close(move cache)
+        res?
+    }
+}
+
+// ============================================================================
+// 4. ListAsyncIds & ListAsyncTransformState with_previous
+// ============================================================================
+
+test "af: ListAsyncIds supersession and ListAsyncTransformState apply_batch_with_previous" {
+    provide { std.tasks.PoolTasks } {
+        let ids: ListAsyncIds = ListAsyncIds.new()
+        let cancel: AsyncCancellation<u64> = AsyncCancellation.new<u64>()
+        let s1: u64 = cancel.next_message()
+        let b1: ChangeSet<ListChange<u64>> = ChangeSet.new([.AddRange { index: 0, items: [10, 20, 30] }], 1)
+        let c1: Vec<Vec<u64>> = ids.apply(b1, s1, mut cancel, false)
+        assert ids.len() == 3
+        let id0: u64 = c1[0][0]
+        let id1: u64 = c1[0][1]
+        let id2: u64 = c1[0][2]
+        assert ids.id_at(1) == .Some(id1)
+
+        // Move index 2 to 0, then remove index 0 (which is id2) -> only id2 is superseded!
+        let s2: u64 = cancel.next_message()
+        let b2: ChangeSet<ListChange<u64>> = ChangeSet.new([
+            .Move { from: 2, to: 0, item: 30 },
+            .Remove { index: 0, old: 30 },
+        ], 2)
+        let _c2: Vec<Vec<u64>> = ids.apply(b2, s2, mut cancel, false)
+        assert cancel.is_superseded(id2, s1)
+        assert !cancel.is_superseded(id0, s1)
+        assert !cancel.is_superseded(id1, s1)
+        assert ids.len() == 2
+
+        // ListAsyncTransformState with_previous & Layer B pipe
+        let list: SourceList<u64> = SourceList.new<u64>([5, 7])
+        let res: Result<(), CollectionError> = try {
+            let lp = transform_list_async_with_previous(
+                list.connect()?,
+                AfListPrevTask {},
+                TransformAsyncOptions.transform_on_refresh(),
+            )
+            let lp_res: Result<(), CollectionError> = try {
+                // Initial: idx 0 -> 0*10 + 5 + 0 = 5; idx 1 -> 0*10 + 7 + 1 = 8
+                let out1: Vec<ChangeSet<ListChange<u64>>> = lp.poll()?
+                assert out1.len() == 1
+                assert out1[0].changes == [.AddRange { index: 0, items: [5, 8] }]
+
+                // Replace idx 1 with 3 -> prev=8 -> 8*10 + 3 + 1 = 84
+                let _u1: ChangeSet<ListChange<u64>> = list.replace(1, 3)?
+                let out2: Vec<ChangeSet<ListChange<u64>>> = lp.poll()?
+                assert out2.len() == 1
+                assert out2[0].changes == [.Replace { index: 1, old: 8, new: 84 }]
+
+                // Same-batch Add + Replace passes previous output from Add into Replace.
+                let _u2: ChangeSet<ListChange<u64>> = list.edit { mut u =>
+                    u.push(2)
+                    let _old: Option<u64> = u.replace(2, 4)
+                }?
+                // idx 2 Add(2): prev=0 -> 0 + 2 + 2 = 4; then Replace(2, 4): prev=4 -> 4*10 + 4 + 2 = 46
+                let out3: Vec<ChangeSet<ListChange<u64>>> = lp.poll()?
+                assert out3.len() == 1
+                assert out3[0].changes == [
+                    .Add { index: 2, item: 4 },
+                    .Replace { index: 2, old: 4, new: 46 },
+                ]
+            }
+            ClosePipe.close_pipe(move lp)
+            lp_res?
+        }
+        SourceList.close(move list)
+        res?
+    }
+}
+
+// ============================================================================
+// 5. CacheAsyncTransformState: with_key, with_previous, force_transform & safe
+// ============================================================================
+
+test "af: CacheAsyncTransform with_key with_previous and force_transform" {
+    provide { std.tasks.PoolTasks } {
+        let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let res: Result<(), CollectionError> = try {
+            let _e1: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+                u.add_or_update_key(1, 10)
+                u.add_or_update_key(2, 20)
+            }?
+            let kp = transform_async_with_key(
+                cache.connect()?,
+                AfKeyedAddTask {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let kp_res: Result<(), CollectionError> = try {
+                let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = kp.poll()?
+                assert b1.len() == 1
+                assert b1[0].changes == [
+                    .Add { key: 1, current: 1010, current_index: .Some(0) },
+                    .Add { key: 2, current: 2020, current_index: .Some(1) },
+                ]
+            }
+            ClosePipe.close_pipe(move kp)
+            kp_res?
+
+            let pp = transform_async_with_previous_forced(
+                cache.connect()?,
+                AfPrevAccumTask {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let pp_res: Result<(), CollectionError> = try {
+                // Initial: key 1 -> 0+10+1=11; key 2 -> 0+20+2=22
+                let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = pp.poll()?
+                assert b1.len() == 1
+                assert b1[0].changes == [
+                    .Add { key: 1, current: 11, current_index: .Some(0) },
+                    .Add { key: 2, current: 22, current_index: .Some(1) },
+                ]
+
+                // Update key 1 to 5 -> prev=11 -> 11 + 5 + 1 = 17
+                let _u1: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(1, 5)?
+                let b2: Vec<ChangeSet<CacheChange<u64, u64>>> = pp.poll()?
+                assert b2.len() == 1
+                assert b2[0].changes == [
+                    .Update { key: 1, current: 17, previous: 11, current_index: .Some(0), previous_index: .Some(0) },
+                ]
+
+                // Force transform ONLY key 2 -> prev=22 -> 22 + 20 + 2 = 44
+                let b3: Vec<ChangeSet<CacheChange<u64, u64>>> = pp.force_transform { _item, k => k == 2 }
+                assert b3.len() == 1
+                assert b3[0].changes == [
+                    .Update { key: 2, current: 44, previous: 22, current_index: .Some(1), previous_index: .Some(1) },
+                ]
+            }
+            ClosePipe.close_pipe(move pp)
+            pp_res?
+        }
+        SourceCache.close(move cache)
+        res?
+    }
+}
+
+test "af: CacheAsyncTransform safe basic with_key with_previous and force_transform_safe" {
+    provide { std.tasks.PoolTasks } {
+        let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let res: Result<(), CollectionError> = try {
+            let _e1: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+                u.add_or_update_key(1, 2)
+                u.add_or_update_key(2, 3)
+            }?
+            // Basic safe pipe
+            let sp = transform_safe_async(
+                cache.connect()?,
+                AfSafeBasicTask {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let sp_res: Result<(), CollectionError> = try {
+                let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = sp.poll()?
+                assert b1.len() == 1
+                assert b1[0].changes == [.Add { key: 1, current: 20, current_index: .Some(0) }]
+                let errs: Vec<TransformError<u64, u64, str>> = sp.take_errors()
+                assert errs.len() == 1 && errs[0].key == 2 && errs[0].error == "odd_item"
+            }
+            ClosePipe.close_pipe(move sp)
+            sp_res?
+
+            // Keyed safe pipe
+            let _e2: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(3, 0)?
+            let skp = transform_safe_async_with_key(
+                cache.connect()?,
+                AfSafeKeyedTask {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let skp_res: Result<(), CollectionError> = try {
+                let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = skp.poll()?
+                assert b1.len() == 1
+                assert b1[0].changes == [
+                    .Add { key: 1, current: 102, current_index: .Some(0) },
+                    .Add { key: 2, current: 203, current_index: .Some(1) },
+                ]
+                let errs: Vec<TransformError<u64, u64, str>> = skp.take_errors()
+                assert errs.len() == 1 && errs[0].key == 3 && errs[0].error == "zero_not_allowed"
+            }
+            ClosePipe.close_pipe(move skp)
+            skp_res?
+
+            // Previous + forced safe pipe
+            let _e3: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(3, 999)?
+            let spp = transform_safe_async_with_previous_forced(
+                cache.connect()?,
+                AfSafePrevTask {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let spp_res: Result<(), CollectionError> = try {
+                // key 1: 0+2+1=3, key 2: 0+3+2=5, key 3: Err("poison_item")
+                let b1: Vec<ChangeSet<CacheChange<u64, u64>>> = spp.poll()?
+                assert b1.len() == 1
+                assert b1[0].changes == [
+                    .Add { key: 1, current: 3, current_index: .Some(0) },
+                    .Add { key: 2, current: 5, current_index: .Some(1) },
+                ]
+                let errs1: Vec<TransformError<u64, u64, str>> = spp.take_errors()
+                assert errs1.len() == 1 && errs1[0].key == 3
+
+                // Force transform keys 1 and 3: key 1 updates 3 -> 3+2+1=6; key 3 errors again.
+                let b2: Vec<ChangeSet<CacheChange<u64, u64>>> = spp.force_transform_safe { _item, k => k == 1 || k == 3 }
+                assert b2.len() == 1
+                assert b2[0].changes == [
+                    .Update { key: 1, current: 6, previous: 3, current_index: .Some(0), previous_index: .Some(0) },
+                ]
+                let errs2: Vec<TransformError<u64, u64, str>> = spp.take_errors()
+                assert errs2.len() == 1 && errs2[0].key == 3 && errs2[0].error == "poison_item"
+            }
+            ClosePipe.close_pipe(move spp)
+            spp_res?
+        }
+        SourceCache.close(move cache)
+        res?
+    }
+}
+
+// ============================================================================
+// 6. CacheAsyncTransformManyState: *_by (Comparer) & *_safe_async*
+// ============================================================================
+
+test "af: transform_many_async_by and transform_many_safe_async_by resolve duplicates and route errors" {
+    provide { std.tasks.PoolTasks } {
+        let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let res: Result<(), CollectionError> = try {
+            let _e1: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+                u.add_or_update_key(1, 10)
+                u.add_or_update_key(2, 50)
+            }?
+            // Custom Comparer picks higher score (50 > 10) for shared child id 100!
+            let mp = transform_many_async_by_with_options(
+                cache.connect()?,
+                AfManyOverlapTask {},
+                AfChildIdSelector {},
+                AfMaxScoreComparer {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let mp_res: Result<(), CollectionError> = try {
+                let items: Map<u64, AfChildItem> = Map.new<u64, AfChildItem>()
+                let order: KeyOrder<u64> = KeyOrder.new<u64>()
+                for b in mp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 50 })
+                assert items.get_cloned(10) == .Some(AfChildItem { id: 10, score: 20 })
+                assert items.get_cloned(50) == .Some(AfChildItem { id: 50, score: 100 })
+
+                // Removing winning parent 2 falls back to parent 1's score 10!
+                let _rm: ChangeSet<CacheChange<u64, u64>> = cache.remove_key(2)?
+                for b in mp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 10 })
+                assert items.get_cloned(50) is .None
+            }
+            ClosePipe.close_pipe(move mp)
+            mp_res?
+
+            // Fallible transform_many_safe_async_by: parent 3 fails (item == 0), parent 1 & 2 succeed.
+            let _e2: ChangeSet<CacheChange<u64, u64>> = cache.edit { mut u =>
+                u.add_or_update_key(2, 40)
+                u.add_or_update_key(3, 0)
+            }?
+            let msp = transform_many_safe_async_by_with_options(
+                cache.connect()?,
+                AfManySafeOverlapTask {},
+                AfChildIdSelector {},
+                AfMaxScoreComparer {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let msp_res: Result<(), CollectionError> = try {
+                let items: Map<u64, AfChildItem> = Map.new<u64, AfChildItem>()
+                let order: KeyOrder<u64> = KeyOrder.new<u64>()
+                for b in msp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 40 })
+                assert items.get_cloned(10) == .Some(AfChildItem { id: 10, score: 10 })
+                assert items.get_cloned(20) == .Some(AfChildItem { id: 20, score: 40 })
+                let errs: Vec<TransformError<u64, u64, str>> = msp.take_errors()
+                assert errs.len() == 1 && errs[0].key == 3 && errs[0].error == "empty_parent"
+
+                // Updating parent 2 to failing value 0 drops its children and falls back to parent 1!
+                let _u2: ChangeSet<CacheChange<u64, u64>> = cache.add_or_update_key(2, 0)?
+                for b in msp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 10 })
+                assert items.get_cloned(20) is .None
+                let errs2: Vec<TransformError<u64, u64, str>> = msp.take_errors()
+                assert errs2.len() == 1 && errs2[0].key == 2
+            }
+            ClosePipe.close_pipe(move msp)
+            msp_res?
+        }
+        SourceCache.close(move cache)
+        res?
+    }
+}
+
+// ============================================================================
+// 7. Live-Child-Stream transform_many_async_stream* & transform_many_safe_async_stream*
+// ============================================================================
+
+test "af: live-child-stream transform_many_async_stream forwards live child mutations and disposes cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let parents: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let child0: SourceCache<u64, AfChildItem> = SourceCache.new<u64, AfChildItem>()
+        let child1: SourceCache<u64, AfChildItem> = SourceCache.new<u64, AfChildItem>()
+        let task: AfLiveStreamTask = AfLiveStreamTask { c0: child0.share(), c1: child1.share() }
+        let res: Result<(), CollectionError> = try {
+            let _c0: ChangeSet<CacheChange<u64, AfChildItem>> = child0.add_or_update_key(100, AfChildItem { id: 100, score: 10 })?
+            let _c1: ChangeSet<CacheChange<u64, AfChildItem>> = child1.edit { mut u =>
+                u.add_or_update_key(100, AfChildItem { id: 100, score: 50 })
+                u.add_or_update_key(200, AfChildItem { id: 200, score: 5 })
+            }?
+            let _p1: ChangeSet<CacheChange<u64, u64>> = parents.edit { mut u =>
+                u.add_or_update_key(1, 0)
+                u.add_or_update_key(2, 1)
+            }?
+
+            // 7a. First-parent-wins live stream
+            let sp = transform_many_async_stream_with_options(
+                parents.connect()?,
+                AsyncManyStreamTask.share_stream_task(task),
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let sp_res: Result<(), CollectionError> = try {
+                let items: Map<u64, AfChildItem> = Map.new<u64, AfChildItem>()
+                let order: KeyOrder<u64> = KeyOrder.new<u64>()
+                for b in sp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert sp.active_child_count() == 2
+                // Parent 1 (child0) came first -> wins shared child key 100 with score 10.
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 10 })
+                assert items.get_cloned(200) == .Some(AfChildItem { id: 200, score: 5 })
+
+                // Live mutation on child0 propagates via poll_children()!
+                let _m1: ChangeSet<CacheChange<u64, AfChildItem>> = child0.add_or_update_key(100, AfChildItem { id: 100, score: 25 })?
+                assert sp.has_pending()
+                for b in sp.poll_children()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 25 })
+
+                // Removing parent 1 disposes its child pipe and promotes parent 2's value (score 50)!
+                let _rp: ChangeSet<CacheChange<u64, u64>> = parents.remove_key(1)?
+                for b in sp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert sp.active_child_count() == 1
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 50 })
+            }
+            ClosePipe.close_pipe(move sp)
+            sp_res?
+
+            // 7b. Comparer live stream (higher score wins dynamically on live child updates!)
+            let _p_re: ChangeSet<CacheChange<u64, u64>> = parents.add_or_update_key(1, 0)?
+            let sbp = transform_many_async_stream_by_with_options(
+                parents.connect()?,
+                AsyncManyStreamTask.share_stream_task(task),
+                AfMaxScoreComparer {},
+                TransformAsyncOptions.new(.Some(2), false),
+            )
+            let sbp_res: Result<(), CollectionError> = try {
+                let items: Map<u64, AfChildItem> = Map.new<u64, AfChildItem>()
+                let order: KeyOrder<u64> = KeyOrder.new<u64>()
+                for b in sbp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                // child1 has 50 > child0's 25 -> 50 wins
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 50 })
+                // Live update child0 to 90 -> child0 overtakes child1!
+                let _m2: ChangeSet<CacheChange<u64, AfChildItem>> = child0.add_or_update_key(100, AfChildItem { id: 100, score: 90 })?
+                for b in sbp.poll_children()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 90 })
+            }
+            ClosePipe.close_pipe(move sbp)
+            sbp_res?
+        }
+        AsyncManyStreamTask.close_stream_task(move task)
+        SourceCache.close(move child1)
+        SourceCache.close(move child0)
+        SourceCache.close(move parents)
+        res?
+    }
+}
+
+test "af: live-child-stream transform_many_safe_async_stream and _by route errors while streaming healthy children" {
+    provide { std.tasks.PoolTasks } {
+        let parents: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
+        let child0: SourceCache<u64, AfChildItem> = SourceCache.new<u64, AfChildItem>()
+        let child1: SourceCache<u64, AfChildItem> = SourceCache.new<u64, AfChildItem>()
+        let safe_task: AfLiveSafeStreamTask = AfLiveSafeStreamTask { c0: child0.share(), c1: child1.share() }
+        let res: Result<(), CollectionError> = try {
+            let _c0: ChangeSet<CacheChange<u64, AfChildItem>> = child0.add_or_update_key(100, AfChildItem { id: 100, score: 30 })?
+            let _c1: ChangeSet<CacheChange<u64, AfChildItem>> = child1.add_or_update_key(100, AfChildItem { id: 100, score: 80 })?
+            let _p1: ChangeSet<CacheChange<u64, u64>> = parents.edit { mut u =>
+                u.add_or_update_key(1, 0)
+                u.add_or_update_key(2, 999)
+                u.add_or_update_key(3, 1)
+            }?
+
+            // Safe stream (first-parent-wins)
+            let ssp = transform_many_safe_async_stream(
+                parents.connect()?,
+                AsyncManySafeStreamTask.share_safe_stream_task(safe_task),
+            )
+            let ssp_res: Result<(), CollectionError> = try {
+                let items: Map<u64, AfChildItem> = Map.new<u64, AfChildItem>()
+                let order: KeyOrder<u64> = KeyOrder.new<u64>()
+                for b in ssp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert ssp.active_child_count() == 2
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 30 })
+                let errs: Vec<TransformError<u64, u64, str>> = ssp.take_errors()
+                assert errs.len() == 1 && errs[0].key == 2 && errs[0].error == "bad_stream_parent"
+            }
+            ClosePipe.close_pipe(move ssp)
+            ssp_res?
+
+            // Safe stream with Comparer (max score wins + live child mutation + error routing)
+            let ssbp = transform_many_safe_async_stream_by(
+                parents.connect()?,
+                AsyncManySafeStreamTask.share_safe_stream_task(safe_task),
+                AfMaxScoreComparer {},
+            )
+            let ssbp_res: Result<(), CollectionError> = try {
+                let items: Map<u64, AfChildItem> = Map.new<u64, AfChildItem>()
+                let order: KeyOrder<u64> = KeyOrder.new<u64>()
+                for b in ssbp.poll()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert ssbp.active_child_count() == 2
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 80 })
+                let errs: Vec<TransformError<u64, u64, str>> = ssbp.take_errors()
+                assert errs.len() == 1 && errs[0].key == 2 && errs[0].error == "bad_stream_parent"
+
+                // Live mutation on child0 raises score above 80 -> propagates!
+                let _m1: ChangeSet<CacheChange<u64, AfChildItem>> = child0.add_or_update_key(100, AfChildItem { id: 100, score: 120 })?
+                for b in ssbp.poll_children()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(100) == .Some(AfChildItem { id: 100, score: 120 })
+
+                // Live child add propagates too!
+                let _m2: ChangeSet<CacheChange<u64, AfChildItem>> = child1.add_or_update_key(300, AfChildItem { id: 300, score: 7 })?
+                for b in ssbp.poll_children()? {
+                    apply_cache_changes(mut items, mut order, b.changes.view_of())
+                }
+                assert items.get_cloned(300) == .Some(AfChildItem { id: 300, score: 7 })
+            }
+            let up: CacheConnection<u64, u64> = CacheAsyncTransformManySafeStreamByPipe.into_upstream(move ssbp)
+            ClosePipe.close_pipe(move up)
+            ssbp_res?
+        }
+        AsyncManySafeStreamTask.close_safe_stream_task(move safe_task)
+        SourceCache.close(move child1)
+        SourceCache.close(move child0)
+        SourceCache.close(move parents)
+        res?
+    }
+}

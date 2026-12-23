@@ -90,6 +90,32 @@ impl<T: std.Clone> OwnedMapper<T, Option<str>> for FnOwnedMapper<T, Option<str>>
     }
 }
 
+impl OwnedMapper<ReactiveError, ReactiveError> for FnOwnedMapper<ReactiveError, ReactiveError> {
+    fn map_owned(s: FnOwnedMapper<ReactiveError, ReactiveError>, item: ReactiveError) -> ReactiveError {
+        let f: fn(ReactiveError) -> ReactiveError = s.func
+        let res: ReactiveError = f(item.clone())
+        res.clone()
+    }
+}
+
+impl OwnedMapper<ReactiveError, CommandError> for FnOwnedMapper<ReactiveError, CommandError> {
+    fn map_owned(s: FnOwnedMapper<ReactiveError, CommandError>, item: ReactiveError) -> CommandError {
+        let f: fn(ReactiveError) -> CommandError = s.func
+        let res: CommandError = f(item.clone())
+        res.clone()
+    }
+}
+
+/// Built-in error converter lifting ReactiveError into CommandError.Reactive.
+@derive(Copy)
+pub struct ReactiveToCommandErr {}
+
+impl OwnedMapper<ReactiveError, CommandError> for ReactiveToCommandErr {
+    fn map_owned(_s: ReactiveToCommandErr, item: ReactiveError) -> CommandError {
+        CommandError.Reactive(item.clone())
+    }
+}
+
 /// Two-input combiner functor trait for combine_latest and with_latest_from.
 pub trait ValueCombiner<A, B, R> {
     fn combine(s: Self, a: A, b: B) -> R from {}
@@ -192,6 +218,10 @@ impl<T: std.Storable> ValuePipe<T> for VecValuePipe<T> {
     fn poll_values(mut s: VecValuePipe<T>) -> Vec<T> fails { ReactiveError } {
         std.mem.take(mut s.items)
     }
+}
+
+impl<T> Closeable for VecValuePipe<T> {
+    fn close_handle(move _s: VecValuePipe<T>) {}
 }
 
 impl<T: std.Portable + std.Storable> ValuePipe<T> for SignalValueStream<T> {
@@ -681,27 +711,31 @@ pub fn PairwiseState.apply<T: std.Clone + std.Storable>(mut st: PairwiseState<T>
     out
 }
 
-/// 18-19. share / share_replay hub backed by DeliveryQueue<T>.
+/// 18-19. share / share_replay hub backed by sequenced DeliveryQueue<(u64, T)>.
 /// Single shared upstream connection generation; ignores stale predecessor pushes;
-/// tears down when last subscriber leaves; share_replay stores latest value until reset.
+/// tears down when last subscriber leaves; share_replay tracks monotonic seq so a concurrent
+/// subscribe + publish can NEVER deliver the same item twice (Bug #9 fix).
 @derive(Copy)
 priv struct ShareHubInner<T> {
     generation: u64
     active_subs: u64
     upstream_connected: bool
+    next_seq: u64
+    latest_seq: u64
     latest: Option<T>
     replay: bool
 }
 
 pub linear struct ShareHub<T> {
     priv inner: Shared<Mutex<ShareHubInner<T>>>
-    priv queue: DeliveryQueue<T>
+    priv queue: DeliveryQueue<(u64, T)>
 }
 
 pub linear struct ShareSubscriber<T> {
     priv hub: ShareHub<T>
-    priv mailbox: DeliveryMailbox<T>
+    priv mailbox: DeliveryMailbox<(u64, T)>
     priv replay_pending: Option<T>
+    priv replay_seq: u64
     priv active: bool
 }
 
@@ -711,10 +745,12 @@ pub fn ShareHub.new<T: std.Portable>(replay: bool) -> ShareHub<T> {
             generation: 0,
             active_subs: 0,
             upstream_connected: false,
+            next_seq: 0,
+            latest_seq: 0,
             latest: .None,
             replay,
         }),
-        queue: DeliveryQueue.new<T>(),
+        queue: DeliveryQueue.new<(u64, T)>(),
     }
 }
 
@@ -745,14 +781,14 @@ pub fn ShareHub.subscriber_count<T: std.Portable>(h: ShareHub<T>) -> u64 {
 
 /// Subscribes to the shared hub; returns (subscriber, Some(new_gen) if caller should connect upstream).
 pub fn ShareHub.subscribe<T: std.Clone + std.Portable + std.Storable>(h: ShareHub<T>) -> (ShareSubscriber<T>, Option<u64>) {
-    let mailbox: DeliveryMailbox<T> = h.queue.subscribe()
-    let rp_ch: std.sync.Channel<T> = std.sync.Channel.new<T>(1)
-    let rp_sink: std.sync.Sink<T> = rp_ch.sink()
+    let mailbox: DeliveryMailbox<(u64, T)> = h.queue.subscribe()
+    let rp_ch: std.sync.Channel<(u64, T)> = std.sync.Channel.new<(u64, T)>(1)
+    let rp_sink: std.sync.Sink<(u64, T)> = rp_ch.sink()
     let connect_gen: Option<u64> = Shared.with_mutex(h.inner) { mut st =>
         st.active_subs += 1
         if st.replay {
             if st.latest is .Some(v) {
-                let _r: std.Result<(), std.sync.SendError<T>> = rp_sink.try_send(v.clone())
+                let _r: std.Result<(), std.sync.SendError<(u64, T)>> = rp_sink.try_send((st.latest_seq, v.clone()))
             }
         }
         if !st.upstream_connected {
@@ -765,15 +801,16 @@ pub fn ShareHub.subscribe<T: std.Clone + std.Portable + std.Storable>(h: ShareHu
         }
     }
     std.sync.Sink.release(move rp_sink)
-    let replay_pending: Option<T> = match rp_ch.try_recv() {
-        .Ok(v) => .Some(move v)
-        .Err(_) => .None
+    let (replay_seq, replay_pending): (u64, Option<T>) = match rp_ch.try_recv() {
+        .Ok((seq, v)) => (seq, .Some(move v))
+        .Err(_) => (0u64, .None)
     }
     std.sync.Channel.release(move rp_ch)
     let sub: ShareSubscriber<T> = ShareSubscriber {
         hub: h.share(),
         mailbox: move mailbox,
         replay_pending: move replay_pending,
+        replay_seq,
         active: true,
     }
     (move sub, connect_gen)
@@ -791,33 +828,52 @@ pub fn ShareHub.fail_connect<T: std.Portable>(h: ShareHub<T>, gen: u64) {
 
 /// Publishes an item from upstream connection gen; stale generations are silently ignored.
 pub fn ShareHub.publish<T: std.Clone + std.Portable>(h: ShareHub<T>, gen: u64, move value: T) -> bool {
-    let accepted: bool = Shared.with_mutex(h.inner) { mut st =>
+    let item_seq: u64 = Shared.with_mutex(h.inner) { mut st =>
         if !st.upstream_connected || st.generation != gen {
-            return false
+            return 0u64
         }
+        st.next_seq = st.next_seq.wrapping_add(1)
+        if st.next_seq == 0 {
+            st.next_seq = 1
+        }
+        let seq: u64 = st.next_seq
         if st.replay {
             st.latest = .Some(value.clone())
+            st.latest_seq = seq
         }
+        seq
+    }
+    if item_seq != 0 {
+        h.queue.push((item_seq, move value))
         true
+    } else {
+        false
     }
-    if accepted {
-        h.queue.push(move value)
-    }
-    accepted
 }
 
 pub fn ShareSubscriber.has_pending<T: std.Portable>(s: ShareSubscriber<T>) -> bool {
-    s.active && (s.replay_pending.is_some() || s.mailbox.has_pending())
+    s.active && s.mailbox.is_alive() && (s.replay_pending.is_some() || s.mailbox.has_pending())
 }
 
 pub fn ShareSubscriber.pop<T: std.Portable + std.Storable>(mut s: ShareSubscriber<T>) -> Option<T> {
-    if !s.active {
+    if !s.active || !s.mailbox.is_alive() {
+        s.replay_pending = .None
         return .None
     }
     if std.mem.replace(mut s.replay_pending, .None) is .Some(v) {
         return .Some(move v)
     }
-    s.mailbox.pop()
+    loop {
+        match s.mailbox.pop() {
+            .Some((seq, v)) => {
+                if seq > s.replay_seq {
+                    s.replay_seq = seq
+                    return .Some(move v)
+                }
+            }
+            .None => return .None
+        }
+    }
 }
 
 pub fn ShareSubscriber.drain_into<T: std.Portable + std.Storable>(mut s: ShareSubscriber<T>, mut out: Vec<T>) -> u64 {
@@ -833,8 +889,12 @@ pub fn ShareSubscriber.drain_into<T: std.Portable + std.Storable>(mut s: ShareSu
     }
 }
 
+pub fn ShareSubscriber.unsubscribe_handle<T: std.Portable>(s: ShareSubscriber<T>) -> Subscription {
+    s.mailbox.unsubscribe_handle()
+}
+
 pub fn ShareSubscriber.close<T: std.Portable>(move s: ShareSubscriber<T>) {
-    let ShareSubscriber { hub, mailbox, replay_pending: _rp, active } = s
+    let ShareSubscriber { hub, mailbox, replay_pending: _rp, replay_seq: _rs, active } = s
     DeliveryMailbox.close(move mailbox)
     if active {
         Shared.with_mutex(hub.inner) { mut st =>
@@ -844,11 +904,18 @@ pub fn ShareSubscriber.close<T: std.Portable>(move s: ShareSubscriber<T>) {
             if st.active_subs == 0 {
                 st.upstream_connected = false
                 st.latest = .None
+                st.latest_seq = 0
                 st.generation = st.generation.wrapping_add(1)
             }
         }
     }
     ShareHub.close(move hub)
+}
+
+impl<T: std.Portable> Closeable for ShareSubscriber<T> {
+    fn close_handle(move s: ShareSubscriber<T>) {
+        ShareSubscriber.close(move s)
+    }
 }
 
 /// 20. debounce: emits the last value of each burst after quiet_ns with no newer item.
@@ -1004,6 +1071,7 @@ pub fn SampleState.close<T>(mut st: SampleState<T>) needs { Scheduler } {
 
 // ============================================================================
 // Layer B: Connected ValuePipe<T> Adapters parameterized by Functor Traits
+// All Layer B adapters support linear upstream pipes (`?Discard`) and expose `into_upstream` / `into_upstreams`.
 // ============================================================================
 
 /// Connected map ValuePipe wrapper.
@@ -1014,23 +1082,23 @@ pub struct MapPipe<P, T, U, M> {
     priv _tag: u8
 }
 
-pub fn MapPipe.new<P: ValuePipe<T>, T, U, M: OwnedMapper<T, U>>(move upstream: P, move mapper: M) -> MapPipe<P, T, U, M> {
+pub fn MapPipe.new<P: ?Discard + ValuePipe<T>, T, U, M: OwnedMapper<T, U>>(move upstream: P, move mapper: M) -> MapPipe<P, T, U, M> {
     MapPipe { upstream: move upstream, mapper: move mapper, state: MapState.new<U>(), _tag: 0 }
 }
 
-pub fn MapPipe.from_u64_fn<P: ValuePipe<T>, T>(move upstream: P, func: fn(T) -> u64) -> MapPipe<P, T, u64, FnOwnedMapper<T, u64>> {
+pub fn MapPipe.from_u64_fn<P: ?Discard + ValuePipe<T>, T>(move upstream: P, func: fn(T) -> u64) -> MapPipe<P, T, u64, FnOwnedMapper<T, u64>> {
     MapPipe.new(move upstream, FnOwnedMapper.new(func))
 }
 
-pub fn MapPipe.from_str_fn<P: ValuePipe<T>, T>(move upstream: P, func: fn(T) -> str) -> MapPipe<P, T, str, FnOwnedMapper<T, str>> {
+pub fn MapPipe.from_str_fn<P: ?Discard + ValuePipe<T>, T>(move upstream: P, func: fn(T) -> str) -> MapPipe<P, T, str, FnOwnedMapper<T, str>> {
     MapPipe.new(move upstream, FnOwnedMapper.new(func))
 }
 
-pub fn MapPipe.has_pending<P: ValuePipe<T>, T, U, M>(s: MapPipe<P, T, U, M>) -> bool {
+pub fn MapPipe.has_pending<P: ?Discard + ValuePipe<T>, T, U, M>(s: MapPipe<P, T, U, M>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn MapPipe.poll<P: ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, U>>(mut s: MapPipe<P, T, U, M>) -> Vec<U> fails { ReactiveError } {
+pub fn MapPipe.poll<P: ?Discard + ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, U>>(mut s: MapPipe<P, T, U, M>) -> Vec<U> fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
     let out: Vec<U> = std.mem.take(mut s.state.scratch)
     out.clear()
@@ -1040,7 +1108,12 @@ pub fn MapPipe.poll<P: ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, U>>(m
     out
 }
 
-impl<P: ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, U>> ValuePipe<U> for MapPipe<P, T, U, M> {
+pub fn MapPipe.into_upstream<P: ?Discard, T, U, M>(move s: MapPipe<P, T, U, M>) -> P {
+    let MapPipe { upstream, mapper: _m, state: _st, _tag: _t } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, U>> ValuePipe<U> for MapPipe<P, T, U, M> {
     fn has_pending(s: MapPipe<P, T, U, M>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1063,25 +1136,25 @@ pub struct MapErrPipe<P, T, E, F, M> {
     priv _tag: u8
 }
 
-pub fn MapErrPipe.new<P: ValuePipe<Result<T, E>>, T, E, F, M: OwnedMapper<E, F>>(
+pub fn MapErrPipe.new<P: ?Discard + ValuePipe<Result<T, E>>, T, E, F, M: OwnedMapper<E, F>>(
     move upstream: P,
     move mapper: M,
 ) -> MapErrPipe<P, T, E, F, M> {
     MapErrPipe { upstream: move upstream, mapper: move mapper, state: MapErrState.new<T, F>(), _tag: 0 }
 }
 
-pub fn MapErrPipe.from_str_fn<P: ValuePipe<Result<T, E>>, T: std.Storable, E>(
+pub fn MapErrPipe.from_str_fn<P: ?Discard + ValuePipe<Result<T, E>>, T: std.Storable, E>(
     move upstream: P,
     func: fn(E) -> str,
 ) -> MapErrPipe<P, T, E, str, FnOwnedMapper<E, str>> {
     MapErrPipe.new(move upstream, FnOwnedMapper.new(func))
 }
 
-pub fn MapErrPipe.has_pending<P: ValuePipe<Result<T, E>>, T, E, F, M>(s: MapErrPipe<P, T, E, F, M>) -> bool {
+pub fn MapErrPipe.has_pending<P: ?Discard + ValuePipe<Result<T, E>>, T, E, F, M>(s: MapErrPipe<P, T, E, F, M>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn MapErrPipe.poll<P: ValuePipe<Result<T, E>>, T: std.Storable, E, F: std.Storable, M: OwnedMapper<E, F>>(
+pub fn MapErrPipe.poll<P: ?Discard + ValuePipe<Result<T, E>>, T: std.Storable, E, F: std.Storable, M: OwnedMapper<E, F>>(
     mut s: MapErrPipe<P, T, E, F, M>,
 ) -> Vec<Result<T, F>> fails { ReactiveError } {
     let batch: Vec<Result<T, E>> = s.upstream.poll_values()?
@@ -1097,7 +1170,12 @@ pub fn MapErrPipe.poll<P: ValuePipe<Result<T, E>>, T: std.Storable, E, F: std.St
     out
 }
 
-impl<P: ValuePipe<Result<T, E>>, T: std.Storable, E, F: std.Storable, M: OwnedMapper<E, F>> ValuePipe<Result<T, F>> for MapErrPipe<P, T, E, F, M> {
+pub fn MapErrPipe.into_upstream<P: ?Discard, T, E, F, M>(move s: MapErrPipe<P, T, E, F, M>) -> P {
+    let MapErrPipe { upstream, mapper: _m, state: _st, _tag: _t } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<Result<T, E>>, T: std.Storable, E, F: std.Storable, M: OwnedMapper<E, F>> ValuePipe<Result<T, F>> for MapErrPipe<P, T, E, F, M> {
     fn has_pending(s: MapErrPipe<P, T, E, F, M>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1116,6 +1194,101 @@ impl<P: ValuePipe<Result<T, E>>, T: std.Storable, E, F: std.Storable, M: OwnedMa
     }
 }
 
+/// Connected stream-level ReactiveError mapper (transforms poll failures via OwnedMapper).
+@derive(Copy)
+pub struct MapStreamErrPipe<P, T, M> {
+    priv upstream: P
+    priv mapper: M
+    priv _tag: u8
+}
+
+pub fn MapStreamErrPipe.new<P: ?Discard + ValuePipe<T>, T, M: OwnedMapper<ReactiveError, ReactiveError>>(
+    move upstream: P,
+    move mapper: M,
+) -> MapStreamErrPipe<P, T, M> {
+    MapStreamErrPipe { upstream: move upstream, mapper: move mapper, _tag: 0 }
+}
+
+pub fn map_stream_err<T, P: ?Discard + ValuePipe<T>, M: OwnedMapper<ReactiveError, ReactiveError>>(
+    move upstream: P,
+    move mapper: M,
+) -> MapStreamErrPipe<P, T, M> {
+    MapStreamErrPipe.new(move upstream, move mapper)
+}
+
+pub fn MapStreamErrPipe.from_fn<P: ?Discard + ValuePipe<T>, T>(
+    move upstream: P,
+    func: fn(ReactiveError) -> ReactiveError,
+) -> MapStreamErrPipe<P, T, FnOwnedMapper<ReactiveError, ReactiveError>> {
+    MapStreamErrPipe.new(move upstream, FnOwnedMapper.new(func))
+}
+
+pub fn MapStreamErrPipe.has_pending<P: ?Discard + ValuePipe<T>, T, M>(s: MapStreamErrPipe<P, T, M>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn MapStreamErrPipe.poll<P: ?Discard + ValuePipe<T>, T, M: OwnedMapper<ReactiveError, ReactiveError>>(
+    mut s: MapStreamErrPipe<P, T, M>,
+) -> Vec<T> fails { ReactiveError } {
+    let res: Result<Vec<T>, ReactiveError> = try { s.upstream.poll_values()? }
+    match res {
+        .Ok(batch) => move batch
+        .Err(err) => fail OwnedMapper.map_owned(s.mapper, err)
+    }
+}
+
+pub fn MapStreamErrPipe.into_upstream<P: ?Discard, T, M>(move s: MapStreamErrPipe<P, T, M>) -> P {
+    let MapStreamErrPipe { upstream, mapper: _m, _tag: _t } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T, M: OwnedMapper<ReactiveError, ReactiveError>> ValuePipe<T> for MapStreamErrPipe<P, T, M> {
+    fn has_pending(s: MapStreamErrPipe<P, T, M>) -> bool {
+        ValuePipe.has_pending(s.upstream)
+    }
+    fn poll_values(mut s: MapStreamErrPipe<P, T, M>) -> Vec<T> fails { ReactiveError } {
+        let res: Result<Vec<T>, ReactiveError> = try { s.upstream.poll_values()? }
+        match res {
+            .Ok(batch) => move batch
+            .Err(err) => fail OwnedMapper.map_owned(s.mapper, err)
+        }
+    }
+}
+
+/// Converts ReactiveError poll failures into an arbitrary target error type E via OwnedMapper.
+@derive(Copy)
+pub struct ErrIntoPipe<P, T, E, M> {
+    priv upstream: P
+    priv mapper: M
+    priv _tag: u8
+}
+
+pub fn ErrIntoPipe.new<P: ?Discard + ValuePipe<T>, T, E, M: OwnedMapper<ReactiveError, E>>(
+    move upstream: P,
+    move mapper: M,
+) -> ErrIntoPipe<P, T, E, M> {
+    ErrIntoPipe { upstream: move upstream, mapper: move mapper, _tag: 0 }
+}
+
+pub fn ErrIntoPipe.has_pending<P: ?Discard + ValuePipe<T>, T, E, M>(s: ErrIntoPipe<P, T, E, M>) -> bool {
+    ValuePipe.has_pending(s.upstream)
+}
+
+pub fn ErrIntoPipe.poll<P: ?Discard + ValuePipe<T>, T, E, M: OwnedMapper<ReactiveError, E>>(
+    mut s: ErrIntoPipe<P, T, E, M>,
+) -> Result<Vec<T>, E> {
+    let res: Result<Vec<T>, ReactiveError> = try { s.upstream.poll_values()? }
+    match res {
+        .Ok(batch) => .Ok(move batch)
+        .Err(err) => .Err(OwnedMapper.map_owned(s.mapper, err))
+    }
+}
+
+pub fn ErrIntoPipe.into_upstream<P: ?Discard, T, E, M>(move s: ErrIntoPipe<P, T, E, M>) -> P {
+    let ErrIntoPipe { upstream, mapper: _m, _tag: _t } = s
+    move upstream
+}
+
 /// Connected start_with ValuePipe wrapper.
 @derive(Copy)
 pub struct StartWithPipe<P, T> {
@@ -1123,20 +1296,25 @@ pub struct StartWithPipe<P, T> {
     priv state: StartWithState<T>
 }
 
-pub fn StartWithPipe.new<P: ValuePipe<T>, T>(move upstream: P, move initial: T) -> StartWithPipe<P, T> {
+pub fn StartWithPipe.new<P: ?Discard + ValuePipe<T>, T>(move upstream: P, move initial: T) -> StartWithPipe<P, T> {
     StartWithPipe { upstream: move upstream, state: StartWithState.new(move initial) }
 }
 
-pub fn StartWithPipe.has_pending<P: ValuePipe<T>, T>(s: StartWithPipe<P, T>) -> bool {
+pub fn StartWithPipe.has_pending<P: ?Discard + ValuePipe<T>, T>(s: StartWithPipe<P, T>) -> bool {
     s.state.has_initial() || ValuePipe.has_pending(s.upstream)
 }
 
-pub fn StartWithPipe.poll<P: ValuePipe<T>, T: std.Storable>(mut s: StartWithPipe<P, T>) -> Vec<T> fails { ReactiveError } {
+pub fn StartWithPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Storable>(mut s: StartWithPipe<P, T>) -> Vec<T> fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
     s.state.apply(move batch)
 }
 
-impl<P: ValuePipe<T>, T: std.Storable> ValuePipe<T> for StartWithPipe<P, T> {
+pub fn StartWithPipe.into_upstream<P: ?Discard, T>(move s: StartWithPipe<P, T>) -> P {
+    let StartWithPipe { upstream, state: _st } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T: std.Storable> ValuePipe<T> for StartWithPipe<P, T> {
     fn has_pending(s: StartWithPipe<P, T>) -> bool {
         s.state.has_initial() || ValuePipe.has_pending(s.upstream)
     }
@@ -1171,6 +1349,11 @@ pub fn FilterPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Storable, F: Predicate
     s.state.apply(move batch) { item => p.matches(item) }
 }
 
+pub fn FilterPipe.into_upstream<P: ?Discard, T, F>(move s: FilterPipe<P, T, F>) -> P {
+    let FilterPipe { upstream, pred: _p, state: _st } = s
+    move upstream
+}
+
 impl<P: ?Discard + ValuePipe<T>, T: std.Storable, F: Predicate<T>> ValuePipe<T> for FilterPipe<P, T, F> {
     fn has_pending(s: FilterPipe<P, T, F>) -> bool {
         ValuePipe.has_pending(s.upstream)
@@ -1190,25 +1373,25 @@ pub struct FilterMapPipe<P, T, U, M> {
     priv _tag: u8
 }
 
-pub fn FilterMapPipe.new<P: ValuePipe<T>, T, U, M: OwnedMapper<T, Option<U>>>(
+pub fn FilterMapPipe.new<P: ?Discard + ValuePipe<T>, T, U, M: OwnedMapper<T, Option<U>>>(
     move upstream: P,
     move mapper: M,
 ) -> FilterMapPipe<P, T, U, M> {
     FilterMapPipe { upstream: move upstream, mapper: move mapper, state: FilterMapState.new<U>(), _tag: 0 }
 }
 
-pub fn FilterMapPipe.from_u64_fn<P: ValuePipe<T>, T>(
+pub fn FilterMapPipe.from_u64_fn<P: ?Discard + ValuePipe<T>, T>(
     move upstream: P,
     func: fn(T) -> Option<u64>,
 ) -> FilterMapPipe<P, T, u64, FnOwnedMapper<T, Option<u64>>> {
     FilterMapPipe.new(move upstream, FnOwnedMapper.new(func))
 }
 
-pub fn FilterMapPipe.has_pending<P: ValuePipe<T>, T, U, M>(s: FilterMapPipe<P, T, U, M>) -> bool {
+pub fn FilterMapPipe.has_pending<P: ?Discard + ValuePipe<T>, T, U, M>(s: FilterMapPipe<P, T, U, M>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn FilterMapPipe.poll<P: ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, Option<U>>>(
+pub fn FilterMapPipe.poll<P: ?Discard + ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, Option<U>>>(
     mut s: FilterMapPipe<P, T, U, M>,
 ) -> Vec<U> fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
@@ -1222,7 +1405,12 @@ pub fn FilterMapPipe.poll<P: ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T,
     out
 }
 
-impl<P: ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, Option<U>>> ValuePipe<U> for FilterMapPipe<P, T, U, M> {
+pub fn FilterMapPipe.into_upstream<P: ?Discard, T, U, M>(move s: FilterMapPipe<P, T, U, M>) -> P {
+    let FilterMapPipe { upstream, mapper: _m, state: _st, _tag: _t } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T, U: std.Storable, M: OwnedMapper<T, Option<U>>> ValuePipe<U> for FilterMapPipe<P, T, U, M> {
     fn has_pending(s: FilterMapPipe<P, T, U, M>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1259,6 +1447,11 @@ pub fn DistinctPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Eq>(mut 
     s.state.apply(move batch)
 }
 
+pub fn DistinctPipe.into_upstream<P: ?Discard, T>(move s: DistinctPipe<P, T>) -> P {
+    let DistinctPipe { upstream, state: _st } = s
+    move upstream
+}
+
 impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Eq> ValuePipe<T> for DistinctPipe<P, T> {
     fn has_pending(s: DistinctPipe<P, T>) -> bool {
         ValuePipe.has_pending(s.upstream)
@@ -1277,25 +1470,25 @@ pub struct DistinctByPipe<P, T, E> {
     priv state: DistinctState<T>
 }
 
-pub fn DistinctByPipe.new<P: ValuePipe<T>, T: std.Clone, E: ValueEquality<T>>(
+pub fn DistinctByPipe.new<P: ?Discard + ValuePipe<T>, T: std.Clone, E: ValueEquality<T>>(
     move upstream: P,
     move equal: E,
 ) -> DistinctByPipe<P, T, E> {
     DistinctByPipe { upstream: move upstream, equal: move equal, state: DistinctState.new<T>() }
 }
 
-pub fn DistinctByPipe.from_fn<P: ValuePipe<T>, T: std.Clone>(
+pub fn DistinctByPipe.from_fn<P: ?Discard + ValuePipe<T>, T: std.Clone>(
     move upstream: P,
     func: fn(T, T) -> bool,
 ) -> DistinctByPipe<P, T, FnEquality<T>> {
     DistinctByPipe.new(move upstream, FnEquality.new(func))
 }
 
-pub fn DistinctByPipe.has_pending<P: ValuePipe<T>, T, E>(s: DistinctByPipe<P, T, E>) -> bool {
+pub fn DistinctByPipe.has_pending<P: ?Discard + ValuePipe<T>, T, E>(s: DistinctByPipe<P, T, E>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn DistinctByPipe.poll<P: ValuePipe<T>, T: std.Clone, E: ValueEquality<T>>(
+pub fn DistinctByPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone, E: ValueEquality<T>>(
     mut s: DistinctByPipe<P, T, E>,
 ) -> Vec<T> fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
@@ -1303,7 +1496,12 @@ pub fn DistinctByPipe.poll<P: ValuePipe<T>, T: std.Clone, E: ValueEquality<T>>(
     s.state.apply_by(move batch) { a, b => eq.same(a, b) }
 }
 
-impl<P: ValuePipe<T>, T: std.Clone, E: ValueEquality<T>> ValuePipe<T> for DistinctByPipe<P, T, E> {
+pub fn DistinctByPipe.into_upstream<P: ?Discard, T, E>(move s: DistinctByPipe<P, T, E>) -> P {
+    let DistinctByPipe { upstream, equal: _e, state: _st } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone, E: ValueEquality<T>> ValuePipe<T> for DistinctByPipe<P, T, E> {
     fn has_pending(s: DistinctByPipe<P, T, E>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1335,6 +1533,11 @@ pub fn SkipPipe.poll<P: ?Discard + ValuePipe<T>, T>(mut s: SkipPipe<P, T>) -> Ve
     s.state.apply(move batch)
 }
 
+pub fn SkipPipe.into_upstream<P: ?Discard, T>(move s: SkipPipe<P, T>) -> P {
+    let SkipPipe { upstream, state: _st, _tag: _t } = s
+    move upstream
+}
+
 impl<P: ?Discard + ValuePipe<T>, T> ValuePipe<T> for SkipPipe<P, T> {
     fn has_pending(s: SkipPipe<P, T>) -> bool {
         ValuePipe.has_pending(s.upstream)
@@ -1353,23 +1556,27 @@ pub struct TakePipe<P, T> {
     priv _tag: u8
 }
 
-pub fn TakePipe.new<P: ValuePipe<T>, T>(move upstream: P, count: u64) -> TakePipe<P, T> {
+pub fn TakePipe.new<P: ?Discard + ValuePipe<T>, T>(move upstream: P, count: u64) -> TakePipe<P, T> {
     TakePipe { upstream: move upstream, state: TakeState.new(count), _tag: 0 }
 }
 
-pub fn TakePipe.first<P: ValuePipe<T>, T>(move upstream: P) -> TakePipe<P, T> {
+pub fn TakePipe.first<P: ?Discard + ValuePipe<T>, T>(move upstream: P) -> TakePipe<P, T> {
     TakePipe.new(move upstream, 1)
 }
 
-pub fn TakePipe.is_ended<P, T>(s: TakePipe<P, T>) -> bool {
+pub fn TakePipe.is_ended<P: ?Discard, T>(s: TakePipe<P, T>) -> bool {
     s.state.is_ended()
 }
 
-pub fn TakePipe.has_pending<P: ValuePipe<T>, T>(s: TakePipe<P, T>) -> bool {
+pub fn TakePipe.is_completed<P: ?Discard, T>(s: TakePipe<P, T>) -> bool {
+    s.state.is_ended()
+}
+
+pub fn TakePipe.has_pending<P: ?Discard + ValuePipe<T>, T>(s: TakePipe<P, T>) -> bool {
     !s.state.is_ended() && ValuePipe.has_pending(s.upstream)
 }
 
-pub fn TakePipe.poll<P: ValuePipe<T>, T>(mut s: TakePipe<P, T>) -> Vec<T> fails { ReactiveError } {
+pub fn TakePipe.poll<P: ?Discard + ValuePipe<T>, T>(mut s: TakePipe<P, T>) -> Vec<T> fails { ReactiveError } {
     if s.state.is_ended() {
         return []
     }
@@ -1377,7 +1584,12 @@ pub fn TakePipe.poll<P: ValuePipe<T>, T>(mut s: TakePipe<P, T>) -> Vec<T> fails 
     s.state.apply(move batch)
 }
 
-impl<P: ValuePipe<T>, T> ValuePipe<T> for TakePipe<P, T> {
+pub fn TakePipe.into_upstream<P: ?Discard, T>(move s: TakePipe<P, T>) -> P {
+    let TakePipe { upstream, state: _st, _tag: _t } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T> ValuePipe<T> for TakePipe<P, T> {
     fn has_pending(s: TakePipe<P, T>) -> bool {
         !s.state.is_ended() && ValuePipe.has_pending(s.upstream)
     }
@@ -1415,6 +1627,10 @@ pub fn TakeUntilPipe.is_ended<P: ?Discard, N: ?Discard, T, U>(s: TakeUntilPipe<P
     s.state.is_ended()
 }
 
+pub fn TakeUntilPipe.is_completed<P: ?Discard, N: ?Discard, T, U>(s: TakeUntilPipe<P, N, T, U>) -> bool {
+    s.state.is_ended()
+}
+
 pub fn TakeUntilPipe.has_pending<P: ?Discard + ValuePipe<T>, N: ?Discard + ValuePipe<U>, T, U>(s: TakeUntilPipe<P, N, T, U>) -> bool {
     !s.state.is_ended() && (ValuePipe.has_pending(s.notifier) || ValuePipe.has_pending(s.upstream))
 }
@@ -1428,6 +1644,11 @@ pub fn TakeUntilPipe.poll<P: ?Discard + ValuePipe<T>, N: ?Discard + ValuePipe<U>
         return []
     }
     s.upstream.poll_values()?
+}
+
+pub fn TakeUntilPipe.into_upstreams<P: ?Discard, N: ?Discard, T, U>(move s: TakeUntilPipe<P, N, T, U>) -> (P, N) {
+    let TakeUntilPipe { upstream, notifier, state: _st, _tag: _t } = s
+    (move upstream, move notifier)
 }
 
 impl<P: ?Discard + ValuePipe<T>, N: ?Discard + ValuePipe<U>, T, U> ValuePipe<T> for TakeUntilPipe<P, N, T, U> {
@@ -1455,21 +1676,26 @@ pub struct MergePipe<P1, P2, T> {
     priv state: MergeState<T>
 }
 
-pub fn MergePipe.new<P1: ValuePipe<T>, P2: ValuePipe<T>, T>(move left: P1, move right: P2) -> MergePipe<P1, P2, T> {
+pub fn MergePipe.new<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<T>, T>(move left: P1, move right: P2) -> MergePipe<P1, P2, T> {
     MergePipe { left: move left, right: move right, state: MergeState.new<T>() }
 }
 
-pub fn MergePipe.has_pending<P1: ValuePipe<T>, P2: ValuePipe<T>, T>(s: MergePipe<P1, P2, T>) -> bool {
+pub fn MergePipe.has_pending<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<T>, T>(s: MergePipe<P1, P2, T>) -> bool {
     ValuePipe.has_pending(s.left) || ValuePipe.has_pending(s.right)
 }
 
-pub fn MergePipe.poll<P1: ValuePipe<T>, P2: ValuePipe<T>, T>(mut s: MergePipe<P1, P2, T>) -> Vec<T> fails { ReactiveError } {
+pub fn MergePipe.poll<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<T>, T>(mut s: MergePipe<P1, P2, T>) -> Vec<T> fails { ReactiveError } {
     let lb: Vec<T> = s.left.poll_values()?
     let rb: Vec<T> = s.right.poll_values()?
     s.state.apply(move lb, move rb)
 }
 
-impl<P1: ValuePipe<T>, P2: ValuePipe<T>, T> ValuePipe<T> for MergePipe<P1, P2, T> {
+pub fn MergePipe.into_upstreams<P1: ?Discard, P2: ?Discard, T>(move s: MergePipe<P1, P2, T>) -> (P1, P2) {
+    let MergePipe { left, right, state: _st } = s
+    (move left, move right)
+}
+
+impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<T>, T> ValuePipe<T> for MergePipe<P1, P2, T> {
     fn has_pending(s: MergePipe<P1, P2, T>) -> bool {
         ValuePipe.has_pending(s.left) || ValuePipe.has_pending(s.right)
     }
@@ -1490,7 +1716,7 @@ pub struct CombineLatestPipe<P1, P2, T, U, R, C> {
     priv _tag: u8
 }
 
-pub fn CombineLatestPipe.new<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
+pub fn CombineLatestPipe.new<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
     move left: P1,
     move right: P2,
     move combiner: C,
@@ -1504,7 +1730,7 @@ pub fn CombineLatestPipe.new<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U
     }
 }
 
-pub fn CombineLatestPipe.from_u64_fn<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone>(
+pub fn CombineLatestPipe.from_u64_fn<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone>(
     move left: P1,
     move right: P2,
     func: fn(T, U) -> u64,
@@ -1512,7 +1738,7 @@ pub fn CombineLatestPipe.from_u64_fn<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.
     CombineLatestPipe.new(move left, move right, FnValueCombiner.new(func))
 }
 
-pub fn CombineLatestPipe.from_str_fn<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone>(
+pub fn CombineLatestPipe.from_str_fn<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone>(
     move left: P1,
     move right: P2,
     func: fn(T, U) -> str,
@@ -1520,11 +1746,11 @@ pub fn CombineLatestPipe.from_str_fn<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.
     CombineLatestPipe.new(move left, move right, FnValueCombiner.new(func))
 }
 
-pub fn CombineLatestPipe.has_pending<P1: ValuePipe<T>, P2: ValuePipe<U>, T, U, R, C>(s: CombineLatestPipe<P1, P2, T, U, R, C>) -> bool {
+pub fn CombineLatestPipe.has_pending<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T, U, R, C>(s: CombineLatestPipe<P1, P2, T, U, R, C>) -> bool {
     ValuePipe.has_pending(s.left) || ValuePipe.has_pending(s.right)
 }
 
-pub fn CombineLatestPipe.poll<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
+pub fn CombineLatestPipe.poll<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
     mut s: CombineLatestPipe<P1, P2, T, U, R, C>,
 ) -> Vec<R> fails { ReactiveError } {
     let lb: Vec<T> = s.left.poll_values()?
@@ -1545,7 +1771,12 @@ pub fn CombineLatestPipe.poll<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, 
     out
 }
 
-impl<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for CombineLatestPipe<P1, P2, T, U, R, C> {
+pub fn CombineLatestPipe.into_upstreams<P1: ?Discard, P2: ?Discard, T, U, R, C>(move s: CombineLatestPipe<P1, P2, T, U, R, C>) -> (P1, P2) {
+    let CombineLatestPipe { left, right, combiner: _c, state: _st, _tag: _t } = s
+    (move left, move right)
+}
+
+impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for CombineLatestPipe<P1, P2, T, U, R, C> {
     fn has_pending(s: CombineLatestPipe<P1, P2, T, U, R, C>) -> bool {
         ValuePipe.has_pending(s.left) || ValuePipe.has_pending(s.right)
     }
@@ -1579,7 +1810,7 @@ pub struct WithLatestFromPipe<P1, P2, T, U, R, C> {
     priv _tag: u8
 }
 
-pub fn WithLatestFromPipe.new<P1: ValuePipe<T>, P2: ValuePipe<U>, T, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
+pub fn WithLatestFromPipe.new<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
     move primary: P1,
     move other: P2,
     move combiner: C,
@@ -1593,7 +1824,7 @@ pub fn WithLatestFromPipe.new<P1: ValuePipe<T>, P2: ValuePipe<U>, T, U: std.Clon
     }
 }
 
-pub fn WithLatestFromPipe.from_str_fn<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone>(
+pub fn WithLatestFromPipe.from_str_fn<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone>(
     move primary: P1,
     move other: P2,
     func: fn(T, U) -> str,
@@ -1601,11 +1832,11 @@ pub fn WithLatestFromPipe.from_str_fn<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std
     WithLatestFromPipe.new(move primary, move other, FnValueCombiner.new(func))
 }
 
-pub fn WithLatestFromPipe.has_pending<P1: ValuePipe<T>, P2: ValuePipe<U>, T, U, R, C>(s: WithLatestFromPipe<P1, P2, T, U, R, C>) -> bool {
+pub fn WithLatestFromPipe.has_pending<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T, U, R, C>(s: WithLatestFromPipe<P1, P2, T, U, R, C>) -> bool {
     ValuePipe.has_pending(s.primary) || ValuePipe.has_pending(s.other)
 }
 
-pub fn WithLatestFromPipe.poll<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
+pub fn WithLatestFromPipe.poll<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>>(
     mut s: WithLatestFromPipe<P1, P2, T, U, R, C>,
 ) -> Vec<R> fails { ReactiveError } {
     let ob: Vec<U> = s.other.poll_values()?
@@ -1622,7 +1853,12 @@ pub fn WithLatestFromPipe.poll<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone,
     out
 }
 
-impl<P1: ValuePipe<T>, P2: ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for WithLatestFromPipe<P1, P2, T, U, R, C> {
+pub fn WithLatestFromPipe.into_upstreams<P1: ?Discard, P2: ?Discard, T, U, R, C>(move s: WithLatestFromPipe<P1, P2, T, U, R, C>) -> (P1, P2) {
+    let WithLatestFromPipe { primary, other, combiner: _c, state: _st, _tag: _t } = s
+    (move primary, move other)
+}
+
+impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for WithLatestFromPipe<P1, P2, T, U, R, C> {
     fn has_pending(s: WithLatestFromPipe<P1, P2, T, U, R, C>) -> bool {
         ValuePipe.has_pending(s.primary) || ValuePipe.has_pending(s.other)
     }
@@ -1651,7 +1887,7 @@ pub struct ScanPipe<P, T, A, F> {
     priv _tag: u8
 }
 
-pub fn ScanPipe.new<P: ValuePipe<T>, T, A: std.Clone, F: ValueAccumulator<A, T>>(
+pub fn ScanPipe.new<P: ?Discard + ValuePipe<T>, T, A: std.Clone, F: ValueAccumulator<A, T>>(
     move upstream: P,
     move seed: A,
     move accum: F,
@@ -1659,7 +1895,7 @@ pub fn ScanPipe.new<P: ValuePipe<T>, T, A: std.Clone, F: ValueAccumulator<A, T>>
     ScanPipe { upstream: move upstream, accum: move accum, state: ScanState.new(move seed), _tag: 0 }
 }
 
-pub fn ScanPipe.from_u64_fn<P: ValuePipe<T>, T: std.Clone>(
+pub fn ScanPipe.from_u64_fn<P: ?Discard + ValuePipe<T>, T: std.Clone>(
     move upstream: P,
     seed: u64,
     func: fn(u64, T) -> u64,
@@ -1667,11 +1903,11 @@ pub fn ScanPipe.from_u64_fn<P: ValuePipe<T>, T: std.Clone>(
     ScanPipe.new(move upstream, seed, FnAccumulator.new(func))
 }
 
-pub fn ScanPipe.has_pending<P: ValuePipe<T>, T, A, F>(s: ScanPipe<P, T, A, F>) -> bool {
+pub fn ScanPipe.has_pending<P: ?Discard + ValuePipe<T>, T, A, F>(s: ScanPipe<P, T, A, F>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn ScanPipe.poll<P: ValuePipe<T>, T: std.Clone, A: std.Clone, F: ValueAccumulator<A, T>>(
+pub fn ScanPipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone, A: std.Clone, F: ValueAccumulator<A, T>>(
     mut s: ScanPipe<P, T, A, F>,
 ) -> Vec<A> fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
@@ -1684,7 +1920,12 @@ pub fn ScanPipe.poll<P: ValuePipe<T>, T: std.Clone, A: std.Clone, F: ValueAccumu
     out
 }
 
-impl<P: ValuePipe<T>, T: std.Clone, A: std.Clone, F: ValueAccumulator<A, T>> ValuePipe<A> for ScanPipe<P, T, A, F> {
+pub fn ScanPipe.into_upstream<P: ?Discard, T, A, F>(move s: ScanPipe<P, T, A, F>) -> P {
+    let ScanPipe { upstream, accum: _a, state: _st, _tag: _t } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone, A: std.Clone, F: ValueAccumulator<A, T>> ValuePipe<A> for ScanPipe<P, T, A, F> {
     fn has_pending(s: ScanPipe<P, T, A, F>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1707,20 +1948,25 @@ pub struct PairwisePipe<P, T> {
     priv state: PairwiseState<T>
 }
 
-pub fn PairwisePipe.new<P: ValuePipe<T>, T: std.Clone>(move upstream: P) -> PairwisePipe<P, T> {
+pub fn PairwisePipe.new<P: ?Discard + ValuePipe<T>, T: std.Clone>(move upstream: P) -> PairwisePipe<P, T> {
     PairwisePipe { upstream: move upstream, state: PairwiseState.new<T>() }
 }
 
-pub fn PairwisePipe.has_pending<P: ValuePipe<T>, T>(s: PairwisePipe<P, T>) -> bool {
+pub fn PairwisePipe.has_pending<P: ?Discard + ValuePipe<T>, T>(s: PairwisePipe<P, T>) -> bool {
     ValuePipe.has_pending(s.upstream)
 }
 
-pub fn PairwisePipe.poll<P: ValuePipe<T>, T: std.Clone + std.Storable>(mut s: PairwisePipe<P, T>) -> Vec<(T, T)> fails { ReactiveError } {
+pub fn PairwisePipe.poll<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable>(mut s: PairwisePipe<P, T>) -> Vec<(T, T)> fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
     s.state.apply(move batch)
 }
 
-impl<P: ValuePipe<T>, T: std.Clone + std.Storable> ValuePipe<(T, T)> for PairwisePipe<P, T> {
+pub fn PairwisePipe.into_upstream<P: ?Discard, T>(move s: PairwisePipe<P, T>) -> P {
+    let PairwisePipe { upstream, state: _st } = s
+    move upstream
+}
+
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable> ValuePipe<(T, T)> for PairwisePipe<P, T> {
     fn has_pending(s: PairwisePipe<P, T>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1748,11 +1994,11 @@ pub struct DebouncePipe<P, T> {
     priv state: DebounceState<T>
 }
 
-pub fn DebouncePipe.new<P: ValuePipe<T>, T>(move upstream: P, quiet_ns: u64) -> DebouncePipe<P, T> {
+pub fn DebouncePipe.new<P: ?Discard + ValuePipe<T>, T>(move upstream: P, quiet_ns: u64) -> DebouncePipe<P, T> {
     DebouncePipe { upstream: move upstream, state: DebounceState.new<T>(quiet_ns) }
 }
 
-pub fn DebouncePipe.poll<P: ValuePipe<T>, T>(mut s: DebouncePipe<P, T>) -> Vec<T> needs { Scheduler } fails { ReactiveError } {
+pub fn DebouncePipe.poll<P: ?Discard + ValuePipe<T>, T>(mut s: DebouncePipe<P, T>) -> Vec<T> needs { Scheduler } fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
     if batch.is_empty() {
         return []
@@ -1760,16 +2006,21 @@ pub fn DebouncePipe.poll<P: ValuePipe<T>, T>(mut s: DebouncePipe<P, T>) -> Vec<T
     s.state.ingest(move batch)
 }
 
-pub fn DebouncePipe.fire<P, T: std.Storable>(mut s: DebouncePipe<P, T>, task_id: u64) -> Option<T> {
+pub fn DebouncePipe.fire<P: ?Discard, T: std.Storable>(mut s: DebouncePipe<P, T>, task_id: u64) -> Option<T> {
     s.state.fire(task_id)
 }
 
-pub fn DebouncePipe.is_armed<P, T>(s: DebouncePipe<P, T>) -> bool {
+pub fn DebouncePipe.is_armed<P: ?Discard, T>(s: DebouncePipe<P, T>) -> bool {
     s.state.is_armed()
 }
 
-pub fn DebouncePipe.close<P, T>(mut s: DebouncePipe<P, T>) needs { Scheduler } {
+pub fn DebouncePipe.close<P: ?Discard, T>(mut s: DebouncePipe<P, T>) needs { Scheduler } {
     s.state.close()
+}
+
+pub fn DebouncePipe.into_upstream<P: ?Discard, T>(move s: DebouncePipe<P, T>) -> P {
+    let DebouncePipe { upstream, state: _st } = s
+    move upstream
 }
 
 /// Connected throttle ValuePipe wrapper requiring service Scheduler on poll.
@@ -1780,16 +2031,21 @@ pub struct ThrottlePipe<P, T> {
     priv _tag: u8
 }
 
-pub fn ThrottlePipe.new<P: ValuePipe<T>, T>(move upstream: P, window_ns: u64) -> ThrottlePipe<P, T> {
+pub fn ThrottlePipe.new<P: ?Discard + ValuePipe<T>, T>(move upstream: P, window_ns: u64) -> ThrottlePipe<P, T> {
     ThrottlePipe { upstream: move upstream, state: ThrottleState.new(window_ns), _tag: 0 }
 }
 
-pub fn ThrottlePipe.poll<P: ValuePipe<T>, T>(mut s: ThrottlePipe<P, T>) -> Vec<T> needs { Scheduler } fails { ReactiveError } {
+pub fn ThrottlePipe.poll<P: ?Discard + ValuePipe<T>, T>(mut s: ThrottlePipe<P, T>) -> Vec<T> needs { Scheduler } fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
     if batch.is_empty() {
         return []
     }
     s.state.apply(move batch)
+}
+
+pub fn ThrottlePipe.into_upstream<P: ?Discard, T>(move s: ThrottlePipe<P, T>) -> P {
+    let ThrottlePipe { upstream, state: _st, _tag: _t } = s
+    move upstream
 }
 
 /// Connected sample ValuePipe wrapper requiring service Scheduler on new/poll/close.
@@ -1799,11 +2055,11 @@ pub struct SamplePipe<P, T> {
     priv state: SampleState<T>
 }
 
-pub fn SamplePipe.new<P: ValuePipe<T>, T>(move upstream: P, period_ns: u64) -> SamplePipe<P, T> needs { Scheduler } {
+pub fn SamplePipe.new<P: ?Discard + ValuePipe<T>, T>(move upstream: P, period_ns: u64) -> SamplePipe<P, T> needs { Scheduler } {
     SamplePipe { upstream: move upstream, state: SampleState.new<T>(period_ns) }
 }
 
-pub fn SamplePipe.poll<P: ValuePipe<T>, T>(mut s: SamplePipe<P, T>) -> Vec<T> needs { Scheduler } fails { ReactiveError } {
+pub fn SamplePipe.poll<P: ?Discard + ValuePipe<T>, T>(mut s: SamplePipe<P, T>) -> Vec<T> needs { Scheduler } fails { ReactiveError } {
     let batch: Vec<T> = s.upstream.poll_values()?
     if batch.is_empty() {
         return []
@@ -1811,16 +2067,21 @@ pub fn SamplePipe.poll<P: ValuePipe<T>, T>(mut s: SamplePipe<P, T>) -> Vec<T> ne
     s.state.ingest(move batch)
 }
 
-pub fn SamplePipe.fire<P, T: std.Storable>(mut s: SamplePipe<P, T>, task_id: u64) -> Option<T> {
+pub fn SamplePipe.fire<P: ?Discard, T: std.Storable>(mut s: SamplePipe<P, T>, task_id: u64) -> Option<T> {
     s.state.fire(task_id)
 }
 
-pub fn SamplePipe.is_armed<P, T>(s: SamplePipe<P, T>) -> bool {
+pub fn SamplePipe.is_armed<P: ?Discard, T>(s: SamplePipe<P, T>) -> bool {
     s.state.is_armed()
 }
 
-pub fn SamplePipe.close<P, T>(mut s: SamplePipe<P, T>) needs { Scheduler } {
+pub fn SamplePipe.close<P: ?Discard, T>(mut s: SamplePipe<P, T>) needs { Scheduler } {
     s.state.close()
+}
+
+pub fn SamplePipe.into_upstream<P: ?Discard, T>(move s: SamplePipe<P, T>) -> P {
+    let SamplePipe { upstream, state: _st } = s
+    move upstream
 }
 
 /// Connected switch_map helper pairing an outer selector pipe with a mailbox of (gen, U) inner items.
@@ -1830,7 +2091,7 @@ pub linear struct SwitchMapPipe<P, K, U> {
     priv state: SwitchMapState<K>
 }
 
-pub fn SwitchMapPipe.new<P: ValuePipe<K>, K, U: std.Portable>(
+pub fn SwitchMapPipe.new<P: ?Discard + ValuePipe<K>, K, U: std.Portable>(
     move outer: P,
     move inner: DeliveryMailbox<(u64, U)>,
 ) -> SwitchMapPipe<P, K, U> {
@@ -1841,11 +2102,11 @@ pub fn SwitchMapPipe.new<P: ValuePipe<K>, K, U: std.Portable>(
     }
 }
 
-pub fn SwitchMapPipe.generation<P, K, U>(s: SwitchMapPipe<P, K, U>) -> u64 {
+pub fn SwitchMapPipe.generation<P: ?Discard, K, U>(s: SwitchMapPipe<P, K, U>) -> u64 {
     s.state.generation()
 }
 
-pub fn SwitchMapPipe.poll<P: ValuePipe<K>, K, U: std.Portable>(mut s: SwitchMapPipe<P, K, U>) -> Vec<U> fails { ReactiveError } {
+pub fn SwitchMapPipe.poll<P: ?Discard + ValuePipe<K>, K, U: std.Portable>(mut s: SwitchMapPipe<P, K, U>) -> Vec<U> fails { ReactiveError } {
     let ob: Vec<K> = s.outer.poll_values()?
     let _switched: bool = s.state.select_outer(move ob)
     let out: Vec<U> = []
@@ -1861,8 +2122,304 @@ pub fn SwitchMapPipe.poll<P: ValuePipe<K>, K, U: std.Portable>(mut s: SwitchMapP
     }
 }
 
+pub fn SwitchMapPipe.into_upstream<P: ?Discard, K, U: std.Portable>(move s: SwitchMapPipe<P, K, U>) -> P {
+    let SwitchMapPipe { outer, inner, state } = s
+    state.dispose()
+    DeliveryMailbox.close(move inner)
+    move outer
+}
+
 pub fn SwitchMapPipe.close<P, K, U: std.Portable>(move s: SwitchMapPipe<P, K, U>) {
     let SwitchMapPipe { outer: _o, inner, state } = s
     state.dispose()
     DeliveryMailbox.close(move inner)
+}
+
+impl<T: std.Portable> ClosePipe for SignalValueStream<T> {
+    fn close_pipe(move s: SignalValueStream<T>) {
+        SignalValueStream.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for SignalChangeStream<T> {
+    fn close_pipe(move s: SignalChangeStream<T>) {
+        SignalChangeStream.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for EventMailbox<T> {
+    fn close_pipe(move s: EventMailbox<T>) {
+        EventMailbox.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for DeliveryMailbox<T> {
+    fn close_pipe(move s: DeliveryMailbox<T>) {
+        DeliveryMailbox.close(move s)
+    }
+}
+
+impl<T: std.Portable> ClosePipe for ShareSubscriber<T> {
+    fn close_pipe(move s: ShareSubscriber<T>) {
+        ShareSubscriber.close(move s)
+    }
+}
+
+impl<T: std.Portable, U, M> ClosePipe for MappedEventMailbox<T, U, M> {
+    fn close_pipe(move s: MappedEventMailbox<T, U, M>) {
+        MappedEventMailbox.close(move s)
+    }
+}
+
+impl<T> ClosePipe for VecValuePipe<T> {
+    fn close_pipe(move _s: VecValuePipe<T>) {}
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for MapPipe<P, T, U, M> {
+    fn close_pipe(move s: MapPipe<P, T, U, M>) {
+        ClosePipe.close_pipe(MapPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, E, F, M> ClosePipe for MapErrPipe<P, T, E, F, M> {
+    fn close_pipe(move s: MapErrPipe<P, T, E, F, M>) {
+        ClosePipe.close_pipe(MapErrPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, M> ClosePipe for MapStreamErrPipe<P, T, M> {
+    fn close_pipe(move s: MapStreamErrPipe<P, T, M>) {
+        ClosePipe.close_pipe(MapStreamErrPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, E, M> ClosePipe for ErrIntoPipe<P, T, E, M> {
+    fn close_pipe(move s: ErrIntoPipe<P, T, E, M>) {
+        ClosePipe.close_pipe(ErrIntoPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for StartWithPipe<P, T> {
+    fn close_pipe(move s: StartWithPipe<P, T>) {
+        ClosePipe.close_pipe(StartWithPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, F> ClosePipe for FilterPipe<P, T, F> {
+    fn close_pipe(move s: FilterPipe<P, T, F>) {
+        ClosePipe.close_pipe(FilterPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, M> ClosePipe for FilterMapPipe<P, T, U, M> {
+    fn close_pipe(move s: FilterMapPipe<P, T, U, M>) {
+        ClosePipe.close_pipe(FilterMapPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for DistinctPipe<P, T> {
+    fn close_pipe(move s: DistinctPipe<P, T>) {
+        ClosePipe.close_pipe(DistinctPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, E> ClosePipe for DistinctByPipe<P, T, E> {
+    fn close_pipe(move s: DistinctByPipe<P, T, E>) {
+        ClosePipe.close_pipe(DistinctByPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for SkipPipe<P, T> {
+    fn close_pipe(move s: SkipPipe<P, T>) {
+        ClosePipe.close_pipe(SkipPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for TakePipe<P, T> {
+    fn close_pipe(move s: TakePipe<P, T>) {
+        ClosePipe.close_pipe(TakePipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, N: ?Discard + ClosePipe, T, U> ClosePipe for TakeUntilPipe<P, N, T, U> {
+    fn close_pipe(move s: TakeUntilPipe<P, N, T, U>) {
+        let (u, n) = TakeUntilPipe.into_upstreams(move s)
+        ClosePipe.close_pipe(move u)
+        ClosePipe.close_pipe(move n)
+    }
+}
+
+impl<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, T> ClosePipe for MergePipe<P1, P2, T> {
+    fn close_pipe(move s: MergePipe<P1, P2, T>) {
+        let (l, r) = MergePipe.into_upstreams(move s)
+        ClosePipe.close_pipe(move l)
+        ClosePipe.close_pipe(move r)
+    }
+}
+
+impl<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, T, U, R, C> ClosePipe for CombineLatestPipe<P1, P2, T, U, R, C> {
+    fn close_pipe(move s: CombineLatestPipe<P1, P2, T, U, R, C>) {
+        let (l, r) = CombineLatestPipe.into_upstreams(move s)
+        ClosePipe.close_pipe(move l)
+        ClosePipe.close_pipe(move r)
+    }
+}
+
+impl<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, T, U, R, C> ClosePipe for WithLatestFromPipe<P1, P2, T, U, R, C> {
+    fn close_pipe(move s: WithLatestFromPipe<P1, P2, T, U, R, C>) {
+        let (p, o) = WithLatestFromPipe.into_upstreams(move s)
+        ClosePipe.close_pipe(move p)
+        ClosePipe.close_pipe(move o)
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, A, F> ClosePipe for ScanPipe<P, T, A, F> {
+    fn close_pipe(move s: ScanPipe<P, T, A, F>) {
+        ClosePipe.close_pipe(ScanPipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T> ClosePipe for PairwisePipe<P, T> {
+    fn close_pipe(move s: PairwisePipe<P, T>) {
+        ClosePipe.close_pipe(PairwisePipe.into_upstream(move s))
+    }
+}
+
+impl<P: ?Discard + ClosePipe, T, U, IP: ?Discard + ClosePipe, S> ClosePipe for SwitchMapSelectPipe<P, T, U, IP, S> {
+    fn close_pipe(move s: SwitchMapSelectPipe<P, T, U, IP, S>) {
+        SwitchMapSelectPipe.close(move s)
+    }
+}
+
+/// Functor trait subscribing to an inner ValuePipe IP for each outer value T.
+pub trait InnerStreamSelector<T, IP: ?Discard> {
+    fn select_stream(s: Self, item: T) -> IP from {}
+}
+
+/// True switch_map ValuePipe subscribing to a new inner ValuePipe<U> for each outer T
+/// and immediately closing any superseded inner stream via ClosePipe.
+pub linear struct SwitchMapSelectPipe<P, T, U, IP, S> {
+    priv outer: P
+    priv selector: S
+    priv active_inner: Option<IP>
+    priv generation: u64
+    priv disposed: bool
+    priv _tag: u8
+}
+
+pub fn SwitchMapSelectPipe.new<P: ?Discard + ValuePipe<T>, T, U, IP: ?Discard + std.Storable + ValuePipe<U> + ClosePipe, S: ?Discard + InnerStreamSelector<T, IP>>(
+    move outer: P,
+    move selector: S,
+) -> SwitchMapSelectPipe<P, T, U, IP, S> {
+    SwitchMapSelectPipe {
+        outer: move outer,
+        selector: move selector,
+        active_inner: .None,
+        generation: 0,
+        disposed: false,
+        _tag: 0,
+    }
+}
+
+pub fn SwitchMapSelectPipe.generation<P: ?Discard, T, U, IP: ?Discard, S: ?Discard>(
+    s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) -> u64 {
+    s.generation
+}
+
+pub fn SwitchMapSelectPipe.has_active_inner<P: ?Discard, T, U, IP: ?Discard, S: ?Discard>(
+    s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) -> bool {
+    s.active_inner.is_some()
+}
+
+pub fn SwitchMapSelectPipe.has_pending<P: ?Discard + ValuePipe<T>, T, U, IP: ?Discard + ValuePipe<U>, S: ?Discard>(
+    s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) -> bool {
+    if s.disposed {
+        return false
+    }
+    if ValuePipe.has_pending(s.outer) {
+        return true
+    }
+    match s.active_inner {
+        .Some(inner) => ValuePipe.has_pending(inner)
+        .None => false
+    }
+}
+
+pub fn SwitchMapSelectPipe.poll<P: ?Discard + ValuePipe<T>, T, U, IP: ?Discard + std.Storable + ValuePipe<U> + ClosePipe, S: ?Discard + InnerStreamSelector<T, IP>>(
+    mut s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) -> Vec<U> fails { ReactiveError } {
+    if s.disposed {
+        return []
+    }
+    let outer_batch: Vec<T> = s.outer.poll_values()?
+    for item in move outer_batch {
+        s.generation = s.generation.wrapping_add(1)
+        let next_inner: IP = InnerStreamSelector.select_stream(s.selector, item)
+        let prev_inner: Option<IP> = std.mem.replace(mut s.active_inner, .Some(move next_inner))
+        match move prev_inner {
+            .Some(old) => ClosePipe.close_pipe(move old)
+            .None => {}
+        }
+    }
+    let cur: Option<IP> = std.mem.replace(mut s.active_inner, .None)
+    match move cur {
+        .Some(inner) => {
+            let res: Result<Vec<U>, ReactiveError> = try { inner.poll_values()? }
+            let prev_none: Option<IP> = std.mem.replace(mut s.active_inner, .Some(move inner))
+            match move prev_none {
+                .Some(old) => ClosePipe.close_pipe(move old)
+                .None => {}
+            }
+            match res {
+                .Ok(vals) => move vals
+                .Err(e) => fail e
+            }
+        }
+        .None => []
+    }
+}
+
+pub fn SwitchMapSelectPipe.into_parts<P: ?Discard, T, U, IP: ?Discard + ClosePipe, S: ?Discard>(
+    move s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) -> (P, S) {
+    let SwitchMapSelectPipe { outer, selector, active_inner, generation: _g, disposed: _d, _tag: _t } = s
+    match move active_inner {
+        .Some(inner) => ClosePipe.close_pipe(move inner)
+        .None => {}
+    }
+    (move outer, move selector)
+}
+
+pub fn SwitchMapSelectPipe.into_upstream<P: ?Discard, T, U, IP: ?Discard + ClosePipe, S>(
+    move s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) -> P {
+    let (outer, _selector) = SwitchMapSelectPipe.into_parts(move s)
+    move outer
+}
+
+pub fn SwitchMapSelectPipe.close<P: ?Discard + ClosePipe, T, U, IP: ?Discard + ClosePipe, S>(
+    move s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) {
+    let outer: P = SwitchMapSelectPipe.into_upstream(move s)
+    ClosePipe.close_pipe(move outer)
+}
+
+pub fn SwitchMapSelectPipe.close_linear<P: ?Discard + ClosePipe, T, U, IP: ?Discard + ClosePipe, S: ?Discard + Closeable>(
+    move s: SwitchMapSelectPipe<P, T, U, IP, S>,
+) {
+    let (outer, selector) = SwitchMapSelectPipe.into_parts(move s)
+    ClosePipe.close_pipe(move outer)
+    Closeable.close_handle(move selector)
+}
+
+impl<P: ?Discard + ValuePipe<T>, T, U, IP: ?Discard + std.Storable + ValuePipe<U> + ClosePipe, S: ?Discard + InnerStreamSelector<T, IP>> ValuePipe<U> for SwitchMapSelectPipe<P, T, U, IP, S> {
+    fn has_pending(s: SwitchMapSelectPipe<P, T, U, IP, S>) -> bool {
+        SwitchMapSelectPipe.has_pending(s)
+    }
+    fn poll_values(mut s: SwitchMapSelectPipe<P, T, U, IP, S>) -> Vec<U> fails { ReactiveError } {
+        s.poll()?
+    }
 }

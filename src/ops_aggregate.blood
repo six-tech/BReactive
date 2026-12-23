@@ -2090,3 +2090,877 @@ impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storabl
         CacheQueryPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
+
+impl<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<N> for ListSumFnPipe<T, N, P> {
+    fn has_pending(s: ListSumFnPipe<T, N, P>) -> bool { ListSumFnPipe.has_pending(s) }
+    fn poll_values(mut s: ListSumFnPipe<T, N, P>) -> Vec<N> fails { ReactiveError } {
+        ListSumFnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<N> for CacheSumFnPipe<K, T, N, P> {
+    fn has_pending(s: CacheSumFnPipe<K, T, N, P>) -> bool { CacheSumFnPipe.has_pending(s) }
+    fn poll_values(mut s: CacheSumFnPipe<K, T, N, P>) -> Vec<N> fails { ReactiveError } {
+        CacheSumFnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<S> for ListExtremeFnPipe<T, S, P> {
+    fn has_pending(s: ListExtremeFnPipe<T, S, P>) -> bool { ListExtremeFnPipe.has_pending(s) }
+    fn poll_values(mut s: ListExtremeFnPipe<T, S, P>) -> Vec<S> fails { ReactiveError } {
+        ListExtremeFnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+impl<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<S> for CacheExtremeFnPipe<K, T, S, P> {
+    fn has_pending(s: CacheExtremeFnPipe<K, T, S, P>) -> bool { CacheExtremeFnPipe.has_pending(s) }
+    fn poll_values(mut s: CacheExtremeFnPipe<K, T, S, P>) -> Vec<S> fails { ReactiveError } {
+        CacheExtremeFnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+// ---------- Convenience constructors for emptiness pipes ----------
+
+pub fn list_is_empty<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListIsEmptyPipe<P> {
+    ListIsEmptyPipe.new(move pipe, true)
+}
+
+pub fn list_is_not_empty<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListIsEmptyPipe<P> {
+    ListIsEmptyPipe.new(move pipe, false)
+}
+
+pub fn cache_is_empty<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheIsEmptyPipe<P> {
+    CacheIsEmptyPipe.new(move pipe, true)
+}
+
+pub fn cache_is_not_empty<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheIsEmptyPipe<P> {
+    CacheIsEmptyPipe.new(move pipe, false)
+}
+
+// ---------- Additional Layer B ValuePipes: query_when_changed_with, to_collection, to_sorted_collection*, query_when_changed_on* ----------
+
+/// Projects each list snapshot through OwnedMapper<Vec<T>, U> whenever the list changes.
+pub linear struct ListQueryWithPipe<T, U, P, M> {
+    priv pipe: P
+    priv state: ListQueryState<T>
+    priv mapper: M
+    priv _u: Option<U>
+}
+
+pub fn ListQueryWithPipe.new<T, U, P: ChangePipe<ListChange<T>> + ?Discard, M: OwnedMapper<Vec<T>, U>>(
+    move pipe: P,
+    move mapper: M,
+) -> ListQueryWithPipe<T, U, P, M> {
+    ListQueryWithPipe { pipe, state: ListQueryState.new<T>(), mapper, _u: .None }
+}
+
+pub fn list_query_when_changed_with<T, U, P: ChangePipe<ListChange<T>> + ?Discard, M: OwnedMapper<Vec<T>, U>>(
+    move pipe: P,
+    move mapper: M,
+) -> ListQueryWithPipe<T, U, P, M> {
+    ListQueryWithPipe.new(move pipe, move mapper)
+}
+
+pub fn ListQueryWithPipe.has_pending<T, U, P: ChangePipe<ListChange<T>> + ?Discard, M>(
+    p: ListQueryWithPipe<T, U, P, M>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListQueryWithPipe.poll<
+    T: std.Clone + std.Storable,
+    U,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    M: OwnedMapper<Vec<T>, U>,
+>(
+    mut p: ListQueryWithPipe<T, U, P, M>,
+) -> Vec<U> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<U> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            let snap: Vec<T> = p.state.snapshot()
+            out.push(p.mapper.map_owned(snap))
+        }
+    }
+    out
+}
+
+pub fn ListQueryWithPipe.into_pipe<T, U, P: ?Discard, M>(move p: ListQueryWithPipe<T, U, P, M>) -> P {
+    let ListQueryWithPipe { pipe, state: _s, mapper: _m, _u: _u } = p
+    move pipe
+}
+
+impl<
+    T: std.Clone + std.Storable,
+    U,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    M: OwnedMapper<Vec<T>, U>,
+> ValuePipe<U> for ListQueryWithPipe<T, U, P, M> {
+    fn has_pending(s: ListQueryWithPipe<T, U, P, M>) -> bool { ListQueryWithPipe.has_pending(s) }
+    fn poll_values(mut s: ListQueryWithPipe<T, U, P, M>) -> Vec<U> fails { ReactiveError } {
+        ListQueryWithPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Projects each CacheQuery<K, T> snapshot through OwnedMapper<CacheQuery<K, T>, U>.
+pub linear struct CacheQueryWithPipe<K, T, U, P, M> {
+    priv pipe: P
+    priv state: CacheQueryState<K, T>
+    priv mapper: M
+    priv _u: Option<U>
+}
+
+pub fn CacheQueryWithPipe.new<
+    K,
+    T,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+>(
+    move pipe: P,
+    move mapper: M,
+) -> CacheQueryWithPipe<K, T, U, P, M> {
+    CacheQueryWithPipe { pipe, state: CacheQueryState.new<K, T>(), mapper, _u: .None }
+}
+
+pub fn cache_query_when_changed_with<
+    K,
+    T,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+>(
+    move pipe: P,
+    move mapper: M,
+) -> CacheQueryWithPipe<K, T, U, P, M> {
+    CacheQueryWithPipe.new(move pipe, move mapper)
+}
+
+pub fn CacheQueryWithPipe.has_pending<K, T, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(
+    p: CacheQueryWithPipe<K, T, U, P, M>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheQueryWithPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+>(
+    mut p: CacheQueryWithPipe<K, T, U, P, M>,
+) -> Vec<U> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<U> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            let snap: CacheQuery<K, T> = p.state.snapshot()
+            out.push(p.mapper.map_owned(snap))
+        }
+    }
+    out
+}
+
+pub fn CacheQueryWithPipe.into_pipe<K, T, U, P: ?Discard, M>(move p: CacheQueryWithPipe<K, T, U, P, M>) -> P {
+    let CacheQueryWithPipe { pipe, state: _s, mapper: _m, _u: _u } = p
+    move pipe
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+> ValuePipe<U> for CacheQueryWithPipe<K, T, U, P, M> {
+    fn has_pending(s: CacheQueryWithPipe<K, T, U, P, M>) -> bool { CacheQueryWithPipe.has_pending(s) }
+    fn poll_values(mut s: CacheQueryWithPipe<K, T, U, P, M>) -> Vec<U> fails { ReactiveError } {
+        CacheQueryWithPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Emits a Vec<T> of all cache items in key order whenever the cache changes (to_collection).
+pub linear struct CacheToCollectionPipe<K, T, P> {
+    priv pipe: P
+    priv state: CacheQueryState<K, T>
+}
+
+pub fn CacheToCollectionPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+) -> CacheToCollectionPipe<K, T, P> {
+    CacheToCollectionPipe { pipe, state: CacheQueryState.new<K, T>() }
+}
+
+pub fn cache_to_collection<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    move pipe: P,
+) -> CacheToCollectionPipe<K, T, P> {
+    CacheToCollectionPipe.new(move pipe)
+}
+
+pub fn CacheToCollectionPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+    p: CacheToCollectionPipe<K, T, P>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheToCollectionPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+>(
+    mut p: CacheToCollectionPipe<K, T, P>,
+) -> Vec<Vec<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<Vec<T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            out.push(p.state.snapshot().items())
+        }
+    }
+    out
+}
+
+pub fn CacheToCollectionPipe.into_pipe<K, T, P: ?Discard>(move p: CacheToCollectionPipe<K, T, P>) -> P {
+    let CacheToCollectionPipe { pipe, state: _s } = p
+    move pipe
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+> ValuePipe<Vec<T>> for CacheToCollectionPipe<K, T, P> {
+    fn has_pending(s: CacheToCollectionPipe<K, T, P>) -> bool { CacheToCollectionPipe.has_pending(s) }
+    fn poll_values(mut s: CacheToCollectionPipe<K, T, P>) -> Vec<Vec<T>> fails { ReactiveError } {
+        CacheToCollectionPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Emits a sorted Vec<T> snapshot whenever the list changes, ordered by Comparer<T>.
+pub linear struct ListSortedCollectionPipe<T, P, C> {
+    priv pipe: P
+    priv state: ListQueryState<T>
+    priv comparer: C
+}
+
+pub fn ListSortedCollectionPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, C: Comparer<T>>(
+    move pipe: P,
+    move comparer: C,
+) -> ListSortedCollectionPipe<T, P, C> {
+    ListSortedCollectionPipe { pipe, state: ListQueryState.new<T>(), comparer }
+}
+
+pub fn list_to_sorted_collection<T, P: ChangePipe<ListChange<T>> + ?Discard, C: Comparer<T>>(
+    move pipe: P,
+    move comparer: C,
+) -> ListSortedCollectionPipe<T, P, C> {
+    ListSortedCollectionPipe.new(move pipe, move comparer)
+}
+
+pub fn ListSortedCollectionPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, C>(
+    p: ListSortedCollectionPipe<T, P, C>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListSortedCollectionPipe.poll<
+    T: std.Clone + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    C: Comparer<T>,
+>(
+    mut p: ListSortedCollectionPipe<T, P, C>,
+) -> Vec<Vec<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<Vec<T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            let snap: Vec<T> = p.state.snapshot()
+            snap.sort_by { a, b => Comparer.cmp_items(p.comparer, a, b) }
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+pub fn ListSortedCollectionPipe.into_pipe<T, P: ?Discard, C>(move p: ListSortedCollectionPipe<T, P, C>) -> P {
+    let ListSortedCollectionPipe { pipe, state: _s, comparer: _c } = p
+    move pipe
+}
+
+impl<
+    T: std.Clone + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    C: Comparer<T>,
+> ValuePipe<Vec<T>> for ListSortedCollectionPipe<T, P, C> {
+    fn has_pending(s: ListSortedCollectionPipe<T, P, C>) -> bool { ListSortedCollectionPipe.has_pending(s) }
+    fn poll_values(mut s: ListSortedCollectionPipe<T, P, C>) -> Vec<Vec<T>> fails { ReactiveError } {
+        ListSortedCollectionPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Emits a sorted Vec<T> snapshot whenever the list changes, ordered by KeySelector<T, S>.
+pub linear struct ListSortedCollectionByPipe<T, S, P, KS> {
+    priv pipe: P
+    priv state: ListQueryState<T>
+    priv selector: KS
+    priv descending: bool
+    priv _s: Option<S>
+}
+
+pub fn ListSortedCollectionByPipe.new<
+    T,
+    S: std.Ord,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, S>,
+>(
+    move pipe: P,
+    move selector: KS,
+    descending: bool,
+) -> ListSortedCollectionByPipe<T, S, P, KS> {
+    ListSortedCollectionByPipe { pipe, state: ListQueryState.new<T>(), selector, descending, _s: .None }
+}
+
+pub fn list_to_sorted_collection_by<
+    T,
+    S: std.Ord,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, S>,
+>(
+    move pipe: P,
+    move selector: KS,
+    descending: bool,
+) -> ListSortedCollectionByPipe<T, S, P, KS> {
+    ListSortedCollectionByPipe.new(move pipe, move selector, descending)
+}
+
+pub fn ListSortedCollectionByPipe.has_pending<T, S, P: ChangePipe<ListChange<T>> + ?Discard, KS>(
+    p: ListSortedCollectionByPipe<T, S, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn ListSortedCollectionByPipe.poll<
+    T: std.Clone + std.Storable,
+    S: std.Clone + std.Ord + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, S>,
+>(
+    mut p: ListSortedCollectionByPipe<T, S, P, KS>,
+) -> Vec<Vec<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let desc: bool = p.descending
+    let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<Vec<T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            let snap: Vec<T> = p.state.snapshot()
+            snap.sort_by { a, b =>
+                let ka: S = clone_detached(KeySelector.key(p.selector, a))
+                let kb: S = clone_detached(KeySelector.key(p.selector, b))
+                let ord: Ordering = ka.cmp(kb)
+                if desc {
+                    match ord {
+                        .Less => .Greater
+                        .Greater => .Less
+                        .Equal => .Equal
+                    }
+                } else {
+                    ord
+                }
+            }
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+pub fn ListSortedCollectionByPipe.into_pipe<T, S, P: ?Discard, KS>(
+    move p: ListSortedCollectionByPipe<T, S, P, KS>,
+) -> P {
+    let ListSortedCollectionByPipe { pipe, state: _s, selector: _sel, descending: _d, _s: _m } = p
+    move pipe
+}
+
+impl<
+    T: std.Clone + std.Storable,
+    S: std.Clone + std.Ord + std.Storable,
+    P: ChangePipe<ListChange<T>> + ?Discard,
+    KS: KeySelector<T, S>,
+> ValuePipe<Vec<T>> for ListSortedCollectionByPipe<T, S, P, KS> {
+    fn has_pending(s: ListSortedCollectionByPipe<T, S, P, KS>) -> bool { ListSortedCollectionByPipe.has_pending(s) }
+    fn poll_values(mut s: ListSortedCollectionByPipe<T, S, P, KS>) -> Vec<Vec<T>> fails { ReactiveError } {
+        ListSortedCollectionByPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Emits a sorted Vec<T> snapshot whenever the cache changes, ordered by Comparer<T>.
+pub linear struct CacheSortedCollectionPipe<K, T, P, C> {
+    priv pipe: P
+    priv state: CacheQueryState<K, T>
+    priv comparer: C
+}
+
+pub fn CacheSortedCollectionPipe.new<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    C: Comparer<T>,
+>(
+    move pipe: P,
+    move comparer: C,
+) -> CacheSortedCollectionPipe<K, T, P, C> {
+    CacheSortedCollectionPipe { pipe, state: CacheQueryState.new<K, T>(), comparer }
+}
+
+pub fn cache_to_sorted_collection<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    C: Comparer<T>,
+>(
+    move pipe: P,
+    move comparer: C,
+) -> CacheSortedCollectionPipe<K, T, P, C> {
+    CacheSortedCollectionPipe.new(move pipe, move comparer)
+}
+
+pub fn CacheSortedCollectionPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, C>(
+    p: CacheSortedCollectionPipe<K, T, P, C>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheSortedCollectionPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    C: Comparer<T>,
+>(
+    mut p: CacheSortedCollectionPipe<K, T, P, C>,
+) -> Vec<Vec<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<Vec<T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            let snap: Vec<T> = p.state.snapshot().items()
+            snap.sort_by { a, b => Comparer.cmp_items(p.comparer, a, b) }
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+pub fn CacheSortedCollectionPipe.into_pipe<K, T, P: ?Discard, C>(
+    move p: CacheSortedCollectionPipe<K, T, P, C>,
+) -> P {
+    let CacheSortedCollectionPipe { pipe, state: _s, comparer: _c } = p
+    move pipe
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    C: Comparer<T>,
+> ValuePipe<Vec<T>> for CacheSortedCollectionPipe<K, T, P, C> {
+    fn has_pending(s: CacheSortedCollectionPipe<K, T, P, C>) -> bool { CacheSortedCollectionPipe.has_pending(s) }
+    fn poll_values(mut s: CacheSortedCollectionPipe<K, T, P, C>) -> Vec<Vec<T>> fails { ReactiveError } {
+        CacheSortedCollectionPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Emits a sorted Vec<T> snapshot whenever the cache changes, ordered by KeySelector<T, S>.
+pub linear struct CacheSortedCollectionByPipe<K, T, S, P, KS> {
+    priv pipe: P
+    priv state: CacheQueryState<K, T>
+    priv selector: KS
+    priv descending: bool
+    priv _s: Option<S>
+}
+
+pub fn CacheSortedCollectionByPipe.new<
+    K,
+    T,
+    S: std.Ord,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, S>,
+>(
+    move pipe: P,
+    move selector: KS,
+    descending: bool,
+) -> CacheSortedCollectionByPipe<K, T, S, P, KS> {
+    CacheSortedCollectionByPipe { pipe, state: CacheQueryState.new<K, T>(), selector, descending, _s: .None }
+}
+
+pub fn cache_to_sorted_collection_by<
+    K,
+    T,
+    S: std.Ord,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, S>,
+>(
+    move pipe: P,
+    move selector: KS,
+    descending: bool,
+) -> CacheSortedCollectionByPipe<K, T, S, P, KS> {
+    CacheSortedCollectionByPipe.new(move pipe, move selector, descending)
+}
+
+pub fn CacheSortedCollectionByPipe.has_pending<K, T, S, P: ChangePipe<CacheChange<K, T>> + ?Discard, KS>(
+    p: CacheSortedCollectionByPipe<K, T, S, P, KS>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe)
+}
+
+pub fn CacheSortedCollectionByPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    S: std.Clone + std.Ord + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, S>,
+>(
+    mut p: CacheSortedCollectionByPipe<K, T, S, P, KS>,
+) -> Vec<Vec<T>> fails { CollectionError } {
+    if !ChangePipe.has_pending(p.pipe) {
+        return []
+    }
+    let desc: bool = p.descending
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+    let out: Vec<Vec<T>> = []
+    for batch in move batches {
+        if p.state.apply_batch(batch) {
+            let snap: Vec<T> = p.state.snapshot().items()
+            snap.sort_by { a, b =>
+                let ka: S = clone_detached(KeySelector.key(p.selector, a))
+                let kb: S = clone_detached(KeySelector.key(p.selector, b))
+                let ord: Ordering = ka.cmp(kb)
+                if desc {
+                    match ord {
+                        .Less => .Greater
+                        .Greater => .Less
+                        .Equal => .Equal
+                    }
+                } else {
+                    ord
+                }
+            }
+            out.push(move snap)
+        }
+    }
+    out
+}
+
+pub fn CacheSortedCollectionByPipe.into_pipe<K, T, S, P: ?Discard, KS>(
+    move p: CacheSortedCollectionByPipe<K, T, S, P, KS>,
+) -> P {
+    let CacheSortedCollectionByPipe { pipe, state: _s, selector: _sel, descending: _d, _s: _m } = p
+    move pipe
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    S: std.Clone + std.Ord + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    KS: KeySelector<T, S>,
+> ValuePipe<Vec<T>> for CacheSortedCollectionByPipe<K, T, S, P, KS> {
+    fn has_pending(s: CacheSortedCollectionByPipe<K, T, S, P, KS>) -> bool { CacheSortedCollectionByPipe.has_pending(s) }
+    fn poll_values(mut s: CacheSortedCollectionByPipe<K, T, S, P, KS>) -> Vec<Vec<T>> fails { ReactiveError } {
+        CacheSortedCollectionByPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+// ---------- CacheQueryWhenChangedOnState & Pipes (query_when_changed_on / query_when_changed_on_with) ----------
+
+/// Layer A state machine for query_when_changed_on: tracks cache entries and active item keys
+/// so per-item trigger notifications re-emit the current CacheQuery only for live keys.
+pub struct CacheQueryWhenChangedOnState<K, T> {
+    priv snapshot: CacheQueryState<K, T>
+    priv active_keys: Set<K>
+}
+
+pub fn CacheQueryWhenChangedOnState.new<K, T>() -> CacheQueryWhenChangedOnState<K, T> {
+    CacheQueryWhenChangedOnState {
+        snapshot: CacheQueryState.new<K, T>(),
+        active_keys: Set.new<K>(),
+    }
+}
+
+/// Applies a source batch, returning the keys whose item triggers should be (re)attached
+/// and the updated CacheQuery snapshot (None when the batch was empty).
+pub fn CacheQueryWhenChangedOnState.apply_source<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    mut s: CacheQueryWhenChangedOnState<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> (Option<CacheQuery<K, T>>, Vec<CacheEntry<K, T>>) {
+    if batch.is_empty() {
+        return (.None, [])
+    }
+    let to_attach: Vec<CacheEntry<K, T>> = []
+    for change in batch.changes {
+        match change {
+            .Add { key, current, .. } => {
+                let _ins: bool = s.active_keys.insert(key.clone())
+                to_attach.push(CacheEntry.new(clone_detached(key), clone_detached(current)))
+            }
+            .Update { key, current, .. } => {
+                let _ins: bool = s.active_keys.insert(key.clone())
+                to_attach.push(CacheEntry.new(clone_detached(key), clone_detached(current)))
+            }
+            .Remove { key, .. } => {
+                let _rm: bool = s.active_keys.remove(key)
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    s.active_keys.clear()
+                } else {
+                    for entry in previous {
+                        let _rm: bool = s.active_keys.remove(entry.key)
+                    }
+                }
+            }
+            .Refresh { .. } | .Move { .. } => {}
+        }
+    }
+    let _applied: bool = s.snapshot.apply_batch(batch)
+    (.Some(s.snapshot.snapshot()), move to_attach)
+}
+
+/// Handles a per-item change trigger for key, returning a fresh CacheQuery if key is still live.
+pub fn CacheQueryWhenChangedOnState.on_item_trigger<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    s: CacheQueryWhenChangedOnState<K, T>,
+    key: K,
+) -> Option<CacheQuery<K, T>> {
+    if s.active_keys.contains(key) {
+        .Some(s.snapshot.snapshot())
+    } else {
+        .None
+    }
+}
+
+pub fn CacheQueryWhenChangedOnState.snapshot<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+>(
+    s: CacheQueryWhenChangedOnState<K, T>,
+) -> CacheQuery<K, T> {
+    s.snapshot.snapshot()
+}
+
+/// Layer B ValuePipe for query_when_changed_on: emits CacheQuery<K, T> on source batches
+/// AND whenever the item-trigger ValuePipe<K> fires for a currently live key.
+pub linear struct CacheQueryWhenChangedOnPipe<K, T, P, TP> {
+    priv pipe: P
+    priv triggers: TP
+    priv state: CacheQueryWhenChangedOnState<K, T>
+}
+
+pub fn CacheQueryWhenChangedOnPipe.new<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+>(
+    move pipe: P,
+    move triggers: TP,
+) -> CacheQueryWhenChangedOnPipe<K, T, P, TP> {
+    CacheQueryWhenChangedOnPipe {
+        pipe,
+        triggers,
+        state: CacheQueryWhenChangedOnState.new<K, T>(),
+    }
+}
+
+pub fn cache_query_when_changed_on<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+>(
+    move pipe: P,
+    move triggers: TP,
+) -> CacheQueryWhenChangedOnPipe<K, T, P, TP> {
+    CacheQueryWhenChangedOnPipe.new(move pipe, move triggers)
+}
+
+pub fn CacheQueryWhenChangedOnPipe.has_pending<
+    K,
+    T,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+>(
+    p: CacheQueryWhenChangedOnPipe<K, T, P, TP>,
+) -> bool {
+    ChangePipe.has_pending(p.pipe) || ValuePipe.has_pending(p.triggers)
+}
+
+pub fn CacheQueryWhenChangedOnPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+>(
+    mut p: CacheQueryWhenChangedOnPipe<K, T, P, TP>,
+) -> Vec<CacheQuery<K, T>> fails { CollectionError } {
+    let out: Vec<CacheQuery<K, T>> = []
+    if ChangePipe.has_pending(p.pipe) {
+        let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
+        for batch in move batches {
+            let (q_opt, _attached) = p.state.apply_source(batch)
+            if q_opt is .Some(q) {
+                out.push(move q)
+            }
+        }
+    }
+    if ValuePipe.has_pending(p.triggers) {
+        let keys: Vec<K> = ValuePipe.poll_values(mut p.triggers) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        for k in move keys {
+            if p.state.on_item_trigger(k) is .Some(q) {
+                out.push(move q)
+            }
+        }
+    }
+    out
+}
+
+pub fn CacheQueryWhenChangedOnPipe.into_parts<K, T, P: ?Discard, TP: ?Discard>(
+    move p: CacheQueryWhenChangedOnPipe<K, T, P, TP>,
+) -> (P, TP) {
+    let CacheQueryWhenChangedOnPipe { pipe, triggers, state: _s } = p
+    (move pipe, move triggers)
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+> ValuePipe<CacheQuery<K, T>> for CacheQueryWhenChangedOnPipe<K, T, P, TP> {
+    fn has_pending(s: CacheQueryWhenChangedOnPipe<K, T, P, TP>) -> bool {
+        CacheQueryWhenChangedOnPipe.has_pending(s)
+    }
+    fn poll_values(mut s: CacheQueryWhenChangedOnPipe<K, T, P, TP>) -> Vec<CacheQuery<K, T>> fails { ReactiveError } {
+        CacheQueryWhenChangedOnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}
+
+/// Layer B ValuePipe for query_when_changed_on_with: projects each CacheQuery<K, T> via OwnedMapper.
+pub linear struct CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M> {
+    priv inner: CacheQueryWhenChangedOnPipe<K, T, P, TP>
+    priv mapper: M
+    priv _u: Option<U>
+}
+
+pub fn CacheQueryWhenChangedOnWithPipe.new<
+    K,
+    T,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+>(
+    move pipe: P,
+    move triggers: TP,
+    move mapper: M,
+) -> CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M> {
+    CacheQueryWhenChangedOnWithPipe {
+        inner: CacheQueryWhenChangedOnPipe.new(move pipe, move triggers),
+        mapper,
+        _u: .None,
+    }
+}
+
+pub fn cache_query_when_changed_on_with<
+    K,
+    T,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+>(
+    move pipe: P,
+    move triggers: TP,
+    move mapper: M,
+) -> CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M> {
+    CacheQueryWhenChangedOnWithPipe.new(move pipe, move triggers, move mapper)
+}
+
+pub fn CacheQueryWhenChangedOnWithPipe.has_pending<
+    K,
+    T,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+    M,
+>(
+    p: CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>,
+) -> bool {
+    CacheQueryWhenChangedOnPipe.has_pending(p.inner)
+}
+
+pub fn CacheQueryWhenChangedOnWithPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+>(
+    mut p: CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>,
+) -> Vec<U> fails { CollectionError } {
+    let queries: Vec<CacheQuery<K, T>> = CacheQueryWhenChangedOnPipe.poll(mut p.inner)?
+    let out: Vec<U> = Vec.with_capacity<U>(queries.len())
+    for q in move queries {
+        out.push(p.mapper.map_owned(q))
+    }
+    out
+}
+
+pub fn CacheQueryWhenChangedOnWithPipe.into_parts<K, T, U, P: ?Discard, TP: ?Discard, M>(
+    move p: CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>,
+) -> (P, TP) {
+    let CacheQueryWhenChangedOnWithPipe { inner, mapper: _m, _u: _u } = p
+    CacheQueryWhenChangedOnPipe.into_parts(move inner)
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    T: std.Clone + std.Storable,
+    U,
+    P: ChangePipe<CacheChange<K, T>> + ?Discard,
+    TP: ValuePipe<K> + ?Discard,
+    M: OwnedMapper<CacheQuery<K, T>, U>,
+> ValuePipe<U> for CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M> {
+    fn has_pending(s: CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>) -> bool {
+        CacheQueryWhenChangedOnWithPipe.has_pending(s)
+    }
+    fn poll_values(mut s: CacheQueryWhenChangedOnWithPipe<K, T, U, P, TP, M>) -> Vec<U> fails { ReactiveError } {
+        CacheQueryWhenChangedOnWithPipe.poll(mut s) catch { err => fail map_coll_err(err) }
+    }
+}

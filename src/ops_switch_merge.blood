@@ -741,6 +741,39 @@ pub fn ListMergePipe.poll<P1: ?Discard + ChangePipe<ListChange<T>>, P2: ?Discard
     out
 }
 
+pub fn ListMergePipe.into_upstreams<P1: ?Discard, P2: ?Discard, T: std.Portable>(
+    move s: ListMergePipe<P1, P2, T>,
+) -> (P1, P2) {
+    let ListMergePipe { left, right, state: _st, emitter, output } = s
+    output.close()
+    emitter.close()
+    (move left, move right)
+}
+
+pub fn ListMergePipe.close<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, T: std.Portable>(
+    move s: ListMergePipe<P1, P2, T>,
+) {
+    let ListMergePipe { left, right, state: _st, emitter, output } = s
+    ClosePipe.close_pipe(move left)
+    ClosePipe.close_pipe(move right)
+    output.close()
+    emitter.close()
+}
+
+impl<
+    P1: ?Discard + ChangePipe<ListChange<T>>,
+    P2: ?Discard + ChangePipe<ListChange<T>>,
+    T: std.Clone + std.Portable + std.Storable,
+> ChangePipe<ListChange<T>> for ListMergePipe<P1, P2, T> {
+    fn has_pending(s: ListMergePipe<P1, P2, T>) -> bool {
+        ListMergePipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListMergePipe<P1, P2, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListMergePipe.poll(mut s)?
+    }
+}
+
 /// Merges two cache ChangePipes (left wins duplicate keys) via OrderedEmitter.
 pub linear struct CacheMergePipe<P1, P2, K, T> {
     priv left: P1
@@ -785,6 +818,40 @@ pub fn CacheMergePipe.poll<P1: ?Discard + ChangePipe<CacheChange<K, T>>, P2: ?Di
     out
 }
 
+pub fn CacheMergePipe.into_upstreams<P1: ?Discard, P2: ?Discard, K: std.Portable, T: std.Portable>(
+    move s: CacheMergePipe<P1, P2, K, T>,
+) -> (P1, P2) {
+    let CacheMergePipe { left, right, state: _st, emitter, output } = s
+    output.close()
+    emitter.close()
+    (move left, move right)
+}
+
+pub fn CacheMergePipe.close<P1: ?Discard + ClosePipe, P2: ?Discard + ClosePipe, K: std.Portable, T: std.Portable>(
+    move s: CacheMergePipe<P1, P2, K, T>,
+) {
+    let CacheMergePipe { left, right, state: _st, emitter, output } = s
+    ClosePipe.close_pipe(move left)
+    ClosePipe.close_pipe(move right)
+    output.close()
+    emitter.close()
+}
+
+impl<
+    P1: ?Discard + ChangePipe<CacheChange<K, T>>,
+    P2: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheMergePipe<P1, P2, K, T> {
+    fn has_pending(s: CacheMergePipe<P1, P2, K, T>) -> bool {
+        CacheMergePipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheMergePipe<P1, P2, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheMergePipe.poll(mut s)?
+    }
+}
+
 /// Merges a Vec of SourceList connections via OrderedEmitter.
 pub linear struct ListMergeManyPipe<T> {
     priv pipes: Vec<ListConnection<T>>
@@ -812,6 +879,19 @@ pub fn merge_list_change_sets<T: std.Clone + std.Portable + std.Storable>(
     ListMergeManyPipe { pipes, state: ListMergeState.new<T>(n), emitter, output }
 }
 
+pub fn ListMergeManyPipe.has_pending<T: std.Portable + std.Storable>(s: ListMergeManyPipe<T>) -> bool {
+    if s.output.has_pending() {
+        return true
+    }
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn ListMergeManyPipe.poll<T: std.Clone + std.Portable + std.Storable>(
     mut s: ListMergeManyPipe<T>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
@@ -827,6 +907,16 @@ pub fn ListMergeManyPipe.poll<T: std.Clone + std.Portable + std.Storable>(
     let out: Vec<ChangeSet<ListChange<T>>> = []
     let _cnt: u64 = s.output.drain_into(mut out)
     out
+}
+
+impl<T: std.Clone + std.Portable + std.Storable> ChangePipe<ListChange<T>> for ListMergeManyPipe<T> {
+    fn has_pending(s: ListMergeManyPipe<T>) -> bool {
+        ListMergeManyPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListMergeManyPipe<T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListMergeManyPipe.poll(mut s)?
+    }
 }
 
 pub fn ListMergeManyPipe.close<T: std.Portable>(move s: ListMergeManyPipe<T>) {
@@ -863,6 +953,21 @@ pub fn merge_cache_change_sets<K: std.Clone + std.Eq + std.Hash + std.Portable +
     CacheMergeManyPipe { pipes, state: CacheMergeState.new<K, T>(n), emitter, output }
 }
 
+pub fn CacheMergeManyPipe.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    s: CacheMergeManyPipe<K, T>,
+) -> bool {
+    if s.output.has_pending() {
+        return true
+    }
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn CacheMergeManyPipe.poll_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable>(
     mut s: CacheMergeManyPipe<K, T>,
     use_cmp: bool,
@@ -888,6 +993,19 @@ pub fn CacheMergeManyPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Portable +
     s.poll_by(false) { _a, _b => .Equal }?
 }
 
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheMergeManyPipe<K, T> {
+    fn has_pending(s: CacheMergeManyPipe<K, T>) -> bool {
+        CacheMergeManyPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheMergeManyPipe<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheMergeManyPipe.poll(mut s)?
+    }
+}
+
 pub fn CacheMergeManyPipe.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
     move s: CacheMergeManyPipe<K, T>,
 ) {
@@ -895,4 +1013,594 @@ pub fn CacheMergeManyPipe.close<K: std.Portable + std.Storable, T: std.Portable 
     std.Vec.drain_with(move pipes) { move c => c.close() }
     output.close()
     emitter.close()
+}
+
+/// Merges a Vec of SourceCache connections resolving duplicate keys via a stored Comparer<T>.
+pub linear struct CacheMergeManyByPipe<K, T, C> {
+    priv inner: CacheMergeManyPipe<K, T>
+    priv comparer: C
+}
+
+pub fn merge_cache_change_sets_by<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+    C: Comparer<T>,
+>(
+    sources: [SourceCache<K, T>],
+    move comparer: C,
+) -> CacheMergeManyByPipe<K, T, C> fails { CollectionError } {
+    let inner: CacheMergeManyPipe<K, T> = merge_cache_change_sets(sources)?
+    CacheMergeManyByPipe { inner, comparer }
+}
+
+pub fn CacheMergeManyByPipe.has_pending<K: std.Portable + std.Storable, T: std.Portable + std.Storable, C>(
+    s: CacheMergeManyByPipe<K, T, C>,
+) -> bool {
+    CacheMergeManyPipe.has_pending(s.inner)
+}
+
+priv fn op_sw_poll_merge_many_by<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+    C: Comparer<T>,
+>(
+    mut inner: CacheMergeManyPipe<K, T>,
+    comparer: C,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    inner.poll_by(true) { a, b => Comparer.cmp_items(comparer, a, b) }?
+}
+
+pub fn CacheMergeManyByPipe.poll<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+    C: Comparer<T>,
+>(
+    mut s: CacheMergeManyByPipe<K, T, C>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    op_sw_poll_merge_many_by(mut s.inner, s.comparer)?
+}
+
+impl<
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+    C: Comparer<T>,
+> ChangePipe<CacheChange<K, T>> for CacheMergeManyByPipe<K, T, C> {
+    fn has_pending(s: CacheMergeManyByPipe<K, T, C>) -> bool {
+        CacheMergeManyByPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheMergeManyByPipe<K, T, C>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheMergeManyByPipe.poll(mut s)?
+    }
+}
+
+pub fn CacheMergeManyByPipe.close<K: std.Portable + std.Storable, T: std.Portable + std.Storable, C>(
+    move s: CacheMergeManyByPipe<K, T, C>,
+) {
+    let CacheMergeManyByPipe { inner, comparer: _c } = s
+    inner.close()
+}
+
+// ============================================================================
+// Arbitrary ChangePipe Vec Merge (ListMergeChangePipes / CacheMergeChangePipes)
+// ============================================================================
+
+/// Merges an arbitrary Vec<P> of list ChangePipes via OrderedEmitter.
+pub linear struct ListMergeChangePipes<P, T> {
+    priv pipes: Vec<P>
+    priv state: ListMergeState<T>
+    priv emitter: OrderedEmitter<ChangeSet<ListChange<T>>>
+    priv output: DeliveryMailbox<ChangeSet<ListChange<T>>>
+}
+
+pub fn ListMergeChangePipes.new<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Portable>(
+    move pipes: Vec<P>,
+) -> ListMergeChangePipes<P, T> {
+    let n: u64 = pipes.len()
+    let emitter: OrderedEmitter<ChangeSet<ListChange<T>>> = OrderedEmitter.new<ChangeSet<ListChange<T>>>()
+    let output: DeliveryMailbox<ChangeSet<ListChange<T>>> = emitter.subscribe()
+    ListMergeChangePipes { pipes, state: ListMergeState.new<T>(n), emitter, output }
+}
+
+pub fn ListMergeChangePipes.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Portable>(
+    s: ListMergeChangePipes<P, T>,
+) -> bool {
+    if s.output.has_pending() {
+        return true
+    }
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ListMergeChangePipes.poll<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut s: ListMergeChangePipes<P, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.pipes[i])?
+            for b in move batches {
+                s.emitter.push_some(s.state.apply_from(i, b))
+            }
+        }
+    }
+    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let _cnt: u64 = s.output.drain_into(mut out)
+    out
+}
+
+impl<
+    P: ?Discard + ChangePipe<ListChange<T>>,
+    T: std.Clone + std.Portable + std.Storable,
+> ChangePipe<ListChange<T>> for ListMergeChangePipes<P, T> {
+    fn has_pending(s: ListMergeChangePipes<P, T>) -> bool {
+        ListMergeChangePipes.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListMergeChangePipes<P, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListMergeChangePipes.poll(mut s)?
+    }
+}
+
+pub fn ListMergeChangePipes.close_with<P: ?Discard, T: std.Portable>(
+    move s: ListMergeChangePipes<P, T>,
+    close_fn: (move P) -> (),
+) {
+    let ListMergeChangePipes { pipes, state: _st, emitter, output } = s
+    std.Vec.drain_with(move pipes, close_fn)
+    output.close()
+    emitter.close()
+}
+
+pub fn ListMergeChangePipes.close<P: ?Discard + ClosePipe, T: std.Portable>(
+    move s: ListMergeChangePipes<P, T>,
+) {
+    ListMergeChangePipes.close_with(move s) { move p => ClosePipe.close_pipe(move p) }
+}
+
+/// Merges an arbitrary Vec<P> of cache ChangePipes via OrderedEmitter (first stream wins).
+pub linear struct CacheMergeChangePipes<P, K, T> {
+    priv pipes: Vec<P>
+    priv state: CacheMergeState<K, T>
+    priv emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>>
+    priv output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>>
+}
+
+pub fn CacheMergeChangePipes.new<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Portable, T: std.Portable>(
+    move pipes: Vec<P>,
+) -> CacheMergeChangePipes<P, K, T> {
+    let n: u64 = pipes.len()
+    let emitter: OrderedEmitter<ChangeSet<CacheChange<K, T>>> = OrderedEmitter.new<ChangeSet<CacheChange<K, T>>>()
+    let output: DeliveryMailbox<ChangeSet<CacheChange<K, T>>> = emitter.subscribe()
+    CacheMergeChangePipes { pipes, state: CacheMergeState.new<K, T>(n), emitter, output }
+}
+
+pub fn CacheMergeChangePipes.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Portable, T: std.Portable>(
+    s: CacheMergeChangePipes<P, K, T>,
+) -> bool {
+    if s.output.has_pending() {
+        return true
+    }
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CacheMergeChangePipes.poll_by<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+>(
+    mut s: CacheMergeChangePipes<P, K, T>,
+    use_cmp: bool,
+    cmp: (T, T) -> Ordering,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    let n: u64 = s.pipes.len()
+    for i in 0..n {
+        if ChangePipe.has_pending(s.pipes[i]) {
+            let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.pipes[i])?
+            for b in move batches {
+                s.emitter.push_some(s.state.apply_from_by(i, b, use_cmp, cmp))
+            }
+        }
+    }
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let _cnt: u64 = s.output.drain_into(mut out)
+    out
+}
+
+pub fn CacheMergeChangePipes.poll<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+>(
+    mut s: CacheMergeChangePipes<P, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    s.poll_by(false) { _a, _b => .Equal }?
+}
+
+impl<
+    P: ?Discard + ChangePipe<CacheChange<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Eq + std.Portable + std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheMergeChangePipes<P, K, T> {
+    fn has_pending(s: CacheMergeChangePipes<P, K, T>) -> bool {
+        CacheMergeChangePipes.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheMergeChangePipes<P, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheMergeChangePipes.poll(mut s)?
+    }
+}
+
+pub fn CacheMergeChangePipes.close_with<P: ?Discard, K: std.Portable, T: std.Portable>(
+    move s: CacheMergeChangePipes<P, K, T>,
+    close_fn: (move P) -> (),
+) {
+    let CacheMergeChangePipes { pipes, state: _st, emitter, output } = s
+    std.Vec.drain_with(move pipes, close_fn)
+    output.close()
+    emitter.close()
+}
+
+pub fn CacheMergeChangePipes.close<P: ?Discard + ClosePipe, K: std.Portable, T: std.Portable>(
+    move s: CacheMergeChangePipes<P, K, T>,
+) {
+    CacheMergeChangePipes.close_with(move s) { move p => ClosePipe.close_pipe(move p) }
+}
+
+// ============================================================================
+// Reactive Stream-Driven Switch Pipes (LinearValuePipe & ValuePipe<u64>)
+// ============================================================================
+
+/// Pull-based stream contract for linear values (such as SourceList<T> / SourceCache<K, T>).
+pub trait LinearValuePipe<T: ?Discard> {
+    fn has_pending(s: Self) -> bool
+    fn drain_values(mut s: Self, on_value: (move T) -> ()) fails { ReactiveError }
+}
+
+/// In-memory FIFO queue of linear values implementing LinearValuePipe<T>.
+pub linear struct LinearSourcePipe<T> {
+    priv items: Vec<T>
+}
+
+pub fn LinearSourcePipe.new<T: ?Discard>() -> LinearSourcePipe<T> {
+    LinearSourcePipe { items: Vec.new_linear<T>() }
+}
+
+pub fn LinearSourcePipe.push<T: ?Discard>(mut p: LinearSourcePipe<T>, move item: T) {
+    p.items.push_linear(move item)
+}
+
+pub fn LinearSourcePipe.has_pending<T: ?Discard>(p: LinearSourcePipe<T>) -> bool {
+    !p.items.is_empty()
+}
+
+pub fn LinearSourcePipe.drain_values<T: ?Discard + std.Storable>(mut p: LinearSourcePipe<T>, on_value: (move T) -> ()) {
+    let items: Vec<T> = std.mem.replace(mut p.items, Vec.new_linear<T>())
+    std.Vec.drain_with(move items, on_value)
+}
+
+pub fn LinearSourcePipe.close_with<T: ?Discard>(move p: LinearSourcePipe<T>, close_fn: (move T) -> ()) {
+    let LinearSourcePipe { items } = p
+    std.Vec.drain_with(move items, close_fn)
+}
+
+impl<T: ?Discard + std.Storable> LinearValuePipe<T> for LinearSourcePipe<T> {
+    fn has_pending(s: LinearSourcePipe<T>) -> bool {
+        LinearSourcePipe.has_pending(s)
+    }
+
+    fn drain_values(mut s: LinearSourcePipe<T>, on_value: (move T) -> ()) fails { ReactiveError } {
+        LinearSourcePipe.drain_values(mut s, on_value)
+    }
+}
+
+/// Reactive switch pipe polling an outer LinearValuePipe<SourceList<T>> and switching automatically.
+pub linear struct ListSwitchStreamPipe<SP, T> {
+    priv outer: SP
+    priv inner: ListSourceSwitch<T>
+}
+
+pub fn ListSwitchStreamPipe.new<
+    SP: ?Discard + LinearValuePipe<SourceList<T>>,
+    T: std.Portable,
+>(
+    move outer: SP,
+) -> ListSwitchStreamPipe<SP, T> {
+    ListSwitchStreamPipe {
+        outer,
+        inner: ListSourceSwitch.new<T>(),
+    }
+}
+
+pub fn ListSwitchStreamPipe.has_pending<
+    SP: ?Discard + LinearValuePipe<SourceList<T>>,
+    T: std.Portable + std.Storable,
+>(
+    s: ListSwitchStreamPipe<SP, T>,
+) -> bool {
+    LinearValuePipe.has_pending(s.outer) || s.inner.has_pending()
+}
+
+priv fn op_sw_drain_list_outer<
+    SP: ?Discard + LinearValuePipe<SourceList<T>>,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut outer: SP,
+    mut inner: ListSourceSwitch<T>,
+) fails { CollectionError } {
+    if !LinearValuePipe.has_pending(outer) {
+        return
+    }
+    LinearValuePipe.drain_values(mut outer) { move src =>
+        inner.switch_to(src)
+        src.close()
+    } catch {
+        re => fail collection_error_from_reactive(re)
+    }
+}
+
+pub fn ListSwitchStreamPipe.poll<
+    SP: ?Discard + LinearValuePipe<SourceList<T>>,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut s: ListSwitchStreamPipe<SP, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    op_sw_drain_list_outer(mut s.outer, mut s.inner)?
+    s.inner.poll()?
+}
+
+impl<
+    SP: ?Discard + LinearValuePipe<SourceList<T>>,
+    T: std.Clone + std.Portable + std.Storable,
+> ChangePipe<ListChange<T>> for ListSwitchStreamPipe<SP, T> {
+    fn has_pending(s: ListSwitchStreamPipe<SP, T>) -> bool {
+        ListSwitchStreamPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListSwitchStreamPipe<SP, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListSwitchStreamPipe.poll(mut s)?
+    }
+}
+
+pub fn ListSwitchStreamPipe.into_outer<SP: ?Discard, T: std.Portable>(
+    move s: ListSwitchStreamPipe<SP, T>,
+) -> SP {
+    let ListSwitchStreamPipe { outer, inner } = s
+    inner.close()
+    move outer
+}
+
+/// Reactive switch pipe polling an outer LinearValuePipe<SourceCache<K, T>> and switching automatically.
+pub linear struct CacheSwitchStreamPipe<SP, K, T> {
+    priv outer: SP
+    priv inner: CacheSourceSwitch<K, T>
+}
+
+pub fn CacheSwitchStreamPipe.new<
+    SP: ?Discard + LinearValuePipe<SourceCache<K, T>>,
+    K: std.Portable,
+    T: std.Portable,
+>(
+    move outer: SP,
+) -> CacheSwitchStreamPipe<SP, K, T> {
+    CacheSwitchStreamPipe {
+        outer,
+        inner: CacheSourceSwitch.new<K, T>(),
+    }
+}
+
+pub fn CacheSwitchStreamPipe.has_pending<
+    SP: ?Discard + LinearValuePipe<SourceCache<K, T>>,
+    K: std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+>(
+    s: CacheSwitchStreamPipe<SP, K, T>,
+) -> bool {
+    LinearValuePipe.has_pending(s.outer) || s.inner.has_pending()
+}
+
+priv fn op_sw_drain_cache_outer<
+    SP: ?Discard + LinearValuePipe<SourceCache<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut outer: SP,
+    mut inner: CacheSourceSwitch<K, T>,
+) fails { CollectionError } {
+    if !LinearValuePipe.has_pending(outer) {
+        return
+    }
+    LinearValuePipe.drain_values(mut outer) { move src =>
+        inner.switch_to(src)
+        src.close()
+    } catch {
+        re => fail collection_error_from_reactive(re)
+    }
+}
+
+pub fn CacheSwitchStreamPipe.poll<
+    SP: ?Discard + LinearValuePipe<SourceCache<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut s: CacheSwitchStreamPipe<SP, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    op_sw_drain_cache_outer(mut s.outer, mut s.inner)?
+    s.inner.poll()?
+}
+
+impl<
+    SP: ?Discard + LinearValuePipe<SourceCache<K, T>>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheSwitchStreamPipe<SP, K, T> {
+    fn has_pending(s: CacheSwitchStreamPipe<SP, K, T>) -> bool {
+        CacheSwitchStreamPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheSwitchStreamPipe<SP, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheSwitchStreamPipe.poll(mut s)?
+    }
+}
+
+pub fn CacheSwitchStreamPipe.into_outer<SP: ?Discard, K: std.Portable + std.Storable, T: std.Portable + std.Storable>(
+    move s: CacheSwitchStreamPipe<SP, K, T>,
+) -> SP {
+    let CacheSwitchStreamPipe { outer, inner } = s
+    inner.close()
+    move outer
+}
+
+/// Reactive switch pipe driven by a standard ValuePipe<u64> selecting among registered SourceList<T>s.
+pub linear struct ListSwitchByIndexPipe<SP, T> {
+    priv selector: SP
+    priv sources: Vec<SourceList<T>>
+    priv inner: ListSourceSwitch<T>
+}
+
+pub fn ListSwitchByIndexPipe.new<SP: ?Discard + ValuePipe<u64>, T: std.Portable>(
+    move selector: SP,
+    move sources: Vec<SourceList<T>>,
+) -> ListSwitchByIndexPipe<SP, T> {
+    ListSwitchByIndexPipe {
+        selector,
+        sources,
+        inner: ListSourceSwitch.new<T>(),
+    }
+}
+
+pub fn ListSwitchByIndexPipe.has_pending<SP: ?Discard + ValuePipe<u64>, T: std.Portable + std.Storable>(
+    s: ListSwitchByIndexPipe<SP, T>,
+) -> bool {
+    ValuePipe.has_pending(s.selector) || s.inner.has_pending()
+}
+
+pub fn ListSwitchByIndexPipe.poll<
+    SP: ?Discard + ValuePipe<u64>,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut s: ListSwitchByIndexPipe<SP, T>,
+) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+    if ValuePipe.has_pending(s.selector) {
+        let idxs: Vec<u64> = ValuePipe.poll_values(mut s.selector) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        for idx in move idxs {
+            if idx < s.sources.len() {
+                s.inner.switch_to(s.sources[idx])
+            }
+        }
+    }
+    s.inner.poll()?
+}
+
+impl<
+    SP: ?Discard + ValuePipe<u64>,
+    T: std.Clone + std.Portable + std.Storable,
+> ChangePipe<ListChange<T>> for ListSwitchByIndexPipe<SP, T> {
+    fn has_pending(s: ListSwitchByIndexPipe<SP, T>) -> bool {
+        ListSwitchByIndexPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: ListSwitchByIndexPipe<SP, T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        ListSwitchByIndexPipe.poll(mut s)?
+    }
+}
+
+pub fn ListSwitchByIndexPipe.into_selector<SP: ?Discard, T: std.Portable>(
+    move s: ListSwitchByIndexPipe<SP, T>,
+) -> SP {
+    let ListSwitchByIndexPipe { selector, sources, inner } = s
+    inner.close()
+    std.Vec.drain_with(move sources) { move src => src.close() }
+    move selector
+}
+
+/// Reactive switch pipe driven by a standard ValuePipe<u64> selecting among registered SourceCache<K, T>s.
+pub linear struct CacheSwitchByIndexPipe<SP, K, T> {
+    priv selector: SP
+    priv sources: Vec<SourceCache<K, T>>
+    priv inner: CacheSourceSwitch<K, T>
+}
+
+pub fn CacheSwitchByIndexPipe.new<SP: ?Discard + ValuePipe<u64>, K: std.Portable, T: std.Portable>(
+    move selector: SP,
+    move sources: Vec<SourceCache<K, T>>,
+) -> CacheSwitchByIndexPipe<SP, K, T> {
+    CacheSwitchByIndexPipe {
+        selector,
+        sources,
+        inner: CacheSourceSwitch.new<K, T>(),
+    }
+}
+
+pub fn CacheSwitchByIndexPipe.has_pending<
+    SP: ?Discard + ValuePipe<u64>,
+    K: std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+>(
+    s: CacheSwitchByIndexPipe<SP, K, T>,
+) -> bool {
+    ValuePipe.has_pending(s.selector) || s.inner.has_pending()
+}
+
+pub fn CacheSwitchByIndexPipe.poll<
+    SP: ?Discard + ValuePipe<u64>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+>(
+    mut s: CacheSwitchByIndexPipe<SP, K, T>,
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if ValuePipe.has_pending(s.selector) {
+        let idxs: Vec<u64> = ValuePipe.poll_values(mut s.selector) catch {
+            re => fail collection_error_from_reactive(re)
+        }
+        for idx in move idxs {
+            if idx < s.sources.len() {
+                s.inner.switch_to(s.sources[idx])
+            }
+        }
+    }
+    s.inner.poll()?
+}
+
+impl<
+    SP: ?Discard + ValuePipe<u64>,
+    K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable,
+    T: std.Clone + std.Portable + std.Storable,
+> ChangePipe<CacheChange<K, T>> for CacheSwitchByIndexPipe<SP, K, T> {
+    fn has_pending(s: CacheSwitchByIndexPipe<SP, K, T>) -> bool {
+        CacheSwitchByIndexPipe.has_pending(s)
+    }
+
+    fn poll_changes(mut s: CacheSwitchByIndexPipe<SP, K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        CacheSwitchByIndexPipe.poll(mut s)?
+    }
+}
+
+pub fn CacheSwitchByIndexPipe.into_selector<
+    SP: ?Discard,
+    K: std.Portable + std.Storable,
+    T: std.Portable + std.Storable,
+>(
+    move s: CacheSwitchByIndexPipe<SP, K, T>,
+) -> SP {
+    let CacheSwitchByIndexPipe { selector, sources, inner } = s
+    inner.close()
+    std.Vec.drain_with(move sources) { move src => src.close() }
+    move selector
 }
