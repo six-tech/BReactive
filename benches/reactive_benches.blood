@@ -389,3 +389,292 @@ pub fn bench_tree_reparent(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+@derive(Copy)
+priv struct BenchRowCmp {}
+
+impl Comparer<BenchRow> for BenchRowCmp {
+    fn cmp_items(s: BenchRowCmp, a: BenchRow, b: BenchRow) -> std.Ordering {
+        let _s: BenchRowCmp = s
+        a.score.cmp(b.score)
+    }
+}
+
+priv fn bench_alt_key(_k: u64, row: BenchRow) -> u64 {
+    row.score
+}
+
+priv fn bench_eq_row(a: BenchRow, b: BenchRow) -> bool {
+    a == b
+}
+
+priv fn bench_row_group_val(row: BenchRow) -> u64 {
+    row.group
+}
+
+priv fn bench_row_score_f64(row: BenchRow) -> f64 {
+    row.score.to_f64()
+}
+
+pub fn bench_generic_signal_set_get(mut b: std.perf.Bencher) -> u64 {
+    let sig: Signal<u64> = Signal.new(0u64)
+    let ro: ReadSignal<u64> = sig.read_only()
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let _ch: Option<SignalChange<u64>> = sig.set(step)
+        acc = acc.wrapping_add(ro.get())
+        step = step.wrapping_add(1)
+    }
+    ReadSignal.close(move ro)
+    Signal.close(move sig)
+    acc
+}
+
+pub fn bench_delivery_queue_single_sub(mut b: std.perf.Bencher) -> u64 {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let mb: DeliveryMailbox<u64> = q.subscribe()
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        q.push(step)
+        if mb.pop() is .Some(v) {
+            acc = acc.wrapping_add(v)
+        }
+        step = step.wrapping_add(1)
+    }
+    DeliveryMailbox.close(move mb)
+    DeliveryQueue.close(move q)
+    acc
+}
+
+pub fn bench_keyed_hub_publish_64_watchers(mut b: std.perf.Bencher) -> u64 {
+    let hub: KeyedChangeHub<u64, BenchRow> = KeyedChangeHub.new<u64, BenchRow>()
+    let boxes: Vec<KeyedMailbox<u64, BenchRow>> = Vec.new_linear<KeyedMailbox<u64, BenchRow>>()
+    for i in 0..64 {
+        boxes.push_linear(hub.subscribe(i))
+    }
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let k: u64 = step % 64
+        let ch: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        ch.push(.Update {
+            key: k,
+            current: BenchRow { id: k, group: k % 8, score: step },
+            previous: BenchRow { id: k, group: k % 8, score: step - 1 },
+            current_index: .Some(k),
+            previous_index: .Some(k),
+        })
+        hub.publish(VersionedChangeSet.new(ChangeSet.new(move ch, step)))
+        let got: Option<VersionedChangeSet<CacheChange<u64, BenchRow>>> = boxes[k].pop()
+        if got is .Some(v) {
+            acc = acc.wrapping_add(v.change_set.changes.len())
+        }
+        step = step.wrapping_add(1)
+    }
+    Vec.drain_with(move boxes) { move m => KeyedMailbox.close(move m) }
+    KeyedChangeHub.close(move hub)
+    acc
+}
+
+pub fn bench_source_cache_edit_and_poll(mut b: std.perf.Bencher) -> u64 {
+    let cache: SourceCache<u64, BenchRow> = SourceCache.new<u64, BenchRow>()
+    let seed: Vec<BenchRow> = Vec.with_capacity<BenchRow>(128)
+    for i in 0..128 {
+        seed.push(BenchRow { id: i, group: i % 8, score: i * 3 })
+    }
+    let _s0: Result<ChangeSet<CacheChange<u64, BenchRow>>, CollectionError> =
+        try { cache.add_or_update_range_by(move seed, { r => r.id }, bench_eq_row)? }
+    let conn_res: Result<CacheConnection<u64, BenchRow>, CollectionError> = try { cache.connect()? }
+    let .Ok(conn) = conn_res else {
+        SourceCache.close(move cache)
+        return 0
+    }
+    let _init: Result<Vec<ChangeSet<CacheChange<u64, BenchRow>>>, CollectionError> = try { ChangePipe.poll_changes(mut conn)? }
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let k: u64 = step % 128
+        let _u: Result<ChangeSet<CacheChange<u64, BenchRow>>, CollectionError> = try {
+            cache.add_or_update(BenchRow { id: k, group: k % 8, score: step }) { r => r.id }?
+        }
+        if (try ChangePipe.poll_changes(mut conn)) is .Ok(batches) {
+            acc = acc.wrapping_add(batches.len())
+        }
+        step = step.wrapping_add(1)
+    }
+    CacheConnection.close(move conn)
+    SourceCache.close(move cache)
+    acc
+}
+
+pub fn bench_fluent_cache_filter_sort_page(mut b: std.perf.Bencher) -> u64 {
+    let cache: SourceCache<u64, BenchRow> = SourceCache.new<u64, BenchRow>()
+    let seed: Vec<BenchRow> = Vec.with_capacity<BenchRow>(128)
+    for i in 0..128 {
+        seed.push(BenchRow { id: i, group: i % 8, score: i * 2 })
+    }
+    let _s0: Result<ChangeSet<CacheChange<u64, BenchRow>>, CollectionError> =
+        try { cache.add_or_update_range_by(move seed, { r => r.id }, bench_eq_row)? }
+    let stream_res: Result<CacheStream<u64, BenchRow, CacheConnection<u64, BenchRow>>, CollectionError> = try { cache.stream()? }
+    let .Ok(st) = stream_res else {
+        SourceCache.close(move cache)
+        return 0
+    }
+    let view = st
+        .filter(BenchEvenScore {})
+        .sort_keyed(BenchRowCmp {})
+        .page(PageRequest.new(0, 16))
+        .as_observable_cache()
+    let _w: Result<u64, CollectionError> = try { view.count()? }
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let k: u64 = step % 128
+        let _u: Result<ChangeSet<CacheChange<u64, BenchRow>>, CollectionError> = try {
+            cache.add_or_update(BenchRow { id: k, group: k % 8, score: step * 2 }) { r => r.id }?
+        }
+        if (try view.count()) is .Ok(n) {
+            acc = acc.wrapping_add(n)
+        }
+        step = step.wrapping_add(1)
+    }
+    ObservableCacheView.close(move view)
+    SourceCache.close(move cache)
+    acc
+}
+
+pub fn bench_change_key_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let ck: ChangeKeyState<u64, u64, BenchRow> = ChangeKeyState.new<u64, u64, BenchRow>()
+    let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    let _c0: Option<ChangeSet<CacheChange<u64, BenchRow>>> = ck.apply(init_batch, bench_alt_key)
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: key % 8, score: step + 1000 },
+            previous: BenchRow { id: key, group: key % 8, score: step + 999 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        if ck.apply(ChangeSet.new(move single, step + 1), bench_alt_key) is .Some(out) {
+            acc = acc.wrapping_add(out.changes.len())
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_cache_remove_key_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let rk: CacheRemoveKeyState<u64, BenchRow> = CacheRemoveKeyState.new<u64, BenchRow>()
+    let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    let _r0: Option<ChangeSet<ListChange<BenchRow>>> = rk.apply(init_batch)
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: key % 8, score: step },
+            previous: BenchRow { id: key, group: key % 8, score: step - 1 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        if rk.apply(ChangeSet.new(move single, step + 1)) is .Some(out) {
+            acc = acc.wrapping_add(out.changes.len())
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_cache_combine_and_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let comb: CacheCombiner<u64, BenchRow> = CacheCombiner.new<u64, BenchRow>(.And, 2)
+    let _c0: ChangeSet<CacheChange<u64, BenchRow>> = comb.apply_source(0, bench_seed_rows(count, 1))
+    let _c1: ChangeSet<CacheChange<u64, BenchRow>> = comb.apply_source(1, bench_seed_rows(count, 1))
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        let src_idx: u64 = step % 2
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: key % 8, score: step },
+            previous: BenchRow { id: key, group: key % 8, score: step - 1 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        let out: ChangeSet<CacheChange<u64, BenchRow>> = comb.apply_source(src_idx, ChangeSet.new(move single, step + 1))
+        acc = acc.wrapping_add(out.changes.len())
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_cache_sum_stddev_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let sum_st: CacheSumState<u64, f64> = CacheSumState.new<u64, f64>(0.0)
+    let sd_st: CacheStdDevState<u64> = CacheStdDevState.new<u64>(0.0)
+    let init1: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    let _a0: Option<f64> = sum_st.apply_changes_with(init1.changes.view_of(), bench_row_score_f64)
+    let _d0: Option<f64> = sd_st.apply_changes_with(init1.changes.view_of(), bench_row_score_f64)
+    let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = step % count
+        single.clear()
+        single.push(.Update {
+            key,
+            current: BenchRow { id: key, group: key % 8, score: step },
+            previous: BenchRow { id: key, group: key % 8, score: step - 1 },
+            current_index: .Some(key),
+            previous_index: .Some(key),
+        })
+        if sum_st.apply_changes_with(single.view_of(), bench_row_score_f64) is .Some(sv) {
+            acc = acc.wrapping_add(sv.to_u64())
+        }
+        if sd_st.apply_changes_with(single.view_of(), bench_row_score_f64) is .Some(dv) {
+            acc = acc.wrapping_add(dv.to_u64())
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_cache_distinct_limit_update(mut b: std.perf.Bencher) -> u64 {
+    let count: u64 = 128
+    let lim: CacheLimit<u64, BenchRow> = CacheLimit.new<u64, BenchRow>(64)
+    let dist: CacheDistinct<u64, u64> = CacheDistinct.new<u64, u64>()
+    let init_batch: ChangeSet<CacheChange<u64, BenchRow>> = bench_seed_rows(count, 1)
+    if lim.apply(init_batch) is .Some(l0) {
+        let _d0: Option<ChangeSet<ListChange<u64>>> = dist.apply(l0, bench_row_group_val)
+    }
+    let step: u64 = 1
+    let acc: u64 = 0
+    while b.step() {
+        let key: u64 = count + step
+        let single: Vec<CacheChange<u64, BenchRow>> = Vec.with_capacity<CacheChange<u64, BenchRow>>(1)
+        single.push(.Add {
+            key,
+            current: BenchRow { id: key, group: step % 16, score: step },
+            current_index: .Some(64),
+        })
+        if lim.apply(ChangeSet.new(move single, step + 1)) is .Some(l1) {
+            if dist.apply(l1, bench_row_group_val) is .Some(d1) {
+                acc = acc.wrapping_add(d1.changes.len())
+            }
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
