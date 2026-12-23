@@ -1,5 +1,26 @@
-// Probe: Channel-per-sub + single inbox Channel DeliveryQueue (zero block_expand, zero view_escapes, Trap 1 & Trap 3)
+// Channel-per-sub + dedicated staging channels DeliveryQueue (Trap 1 & Trap 3, zero block_expand, zero view_escapes)
 namespace breactive
+
+priv fn acquire_single_gate(gate: Shared<std.sync.CachePadded<Atomic<bool>>>) {
+    let spins: u64 = 0
+    loop {
+        let (_prev, won) = gate.with { p =>
+            p.value.compare_exchange(false, true, .AcqRel, .Acquire)
+        }
+        if won {
+            break
+        }
+        spins += 1
+        if spins >= 64 {
+            std.sync.fence(.SeqCst)
+            spins = 0
+        }
+    }
+}
+
+priv fn release_single_gate(gate: Shared<std.sync.CachePadded<Atomic<bool>>>) {
+    gate.with { p => p.value.store(false, .Release) }
+}
 
 /// Monotonic identifier for a DeliveryQueue subscriber.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -21,14 +42,16 @@ priv fn release_entry<T: std.Portable>(move e: DeliveryEntry<T>) {
 
 priv linear struct DeliveryState<T> {
     inbox: std.sync.Channel<T>
+    single_inbox: std.sync.Channel<T>
     entries: Vec<DeliveryEntry<T>>
     total_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
     next_id: u64
 }
 
 priv fn release_delivery_state<T: std.Portable>(move st: DeliveryState<T>) {
-    let DeliveryState { inbox, entries, total_pending, next_id: _n } = st
+    let DeliveryState { inbox, single_inbox, entries, total_pending, next_id: _n } = st
     std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move single_inbox)
     Shared.release(move total_pending)
     Vec.drain_with(move entries) { move entry =>
         release_entry(move entry)
@@ -50,6 +73,8 @@ pub linear struct DeliveryMailbox<T> {
 /// No callbacks are ever invoked while holding the internal Mutex.
 pub linear struct DeliveryQueue<T> {
     priv sink: std.sync.Sink<T>
+    priv single_sink: std.sync.Sink<T>
+    priv single_gate: Shared<std.sync.CachePadded<Atomic<bool>>>
     priv state: Shared<Mutex<DeliveryState<T>>>
     priv active_subs: Shared<std.sync.CachePadded<Atomic<u64>>>
     priv total_pending: Shared<std.sync.CachePadded<Atomic<u64>>>
@@ -58,16 +83,22 @@ pub linear struct DeliveryQueue<T> {
 pub fn DeliveryQueue.new<T: std.Portable>() -> DeliveryQueue<T> {
     let inbox: std.sync.Channel<T> = std.sync.Channel.unbounded<T>()
     let sink: std.sync.Sink<T> = inbox.sink()
+    let single_inbox: std.sync.Channel<T> = std.sync.Channel.new<T>(1)
+    let single_sink: std.sync.Sink<T> = single_inbox.sink()
+    let single_gate: Shared<std.sync.CachePadded<Atomic<bool>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(false)))
     let total_pending: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
     let state_pending: Shared<std.sync.CachePadded<Atomic<u64>>> = total_pending.share()
     let init: DeliveryState<T> = DeliveryState {
         inbox: move inbox,
+        single_inbox: move single_inbox,
         entries: Vec.new_linear<DeliveryEntry<T>>(),
         total_pending: move state_pending,
         next_id: 1,
     }
     DeliveryQueue {
         sink: move sink,
+        single_sink: move single_sink,
+        single_gate: move single_gate,
         state: Shared.new_mutex(move init),
         active_subs: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
         total_pending: move total_pending,
@@ -77,6 +108,8 @@ pub fn DeliveryQueue.new<T: std.Portable>() -> DeliveryQueue<T> {
 pub fn DeliveryQueue.share<T: std.Portable>(q: DeliveryQueue<T>) -> DeliveryQueue<T> {
     DeliveryQueue {
         sink: std.sync.Sink.share(q.sink),
+        single_sink: std.sync.Sink.share(q.single_sink),
+        single_gate: q.single_gate.share(),
         state: q.state.share(),
         active_subs: q.active_subs.share(),
         total_pending: q.total_pending.share(),
@@ -84,8 +117,10 @@ pub fn DeliveryQueue.share<T: std.Portable>(q: DeliveryQueue<T>) -> DeliveryQueu
 }
 
 pub fn DeliveryQueue.close<T: std.Portable>(move q: DeliveryQueue<T>) {
-    let DeliveryQueue { sink, state, active_subs, total_pending } = q
+    let DeliveryQueue { sink, single_sink, single_gate, state, active_subs, total_pending } = q
     std.sync.Sink.release(move sink)
+    std.sync.Sink.release(move single_sink)
+    Shared.release(move single_gate)
     Shared.release_mutex_with(move state) { move st =>
         release_delivery_state(move st)
     }
@@ -202,44 +237,39 @@ pub fn DeliveryQueue.push<T: std.Clone + std.Portable>(q: DeliveryQueue<T>, move
 }
 
 /// Single-subscriber push for non-Clone values: moves item directly without any Clone bound.
+/// Uses a dedicated cap-1 staging channel serialized by single_gate, so concurrent push and
+/// push_single calls never drop or swap each other's staged items.
 /// Returns false if no subscriber is active, or fails Contended if more than 1 subscriber is active.
 pub fn DeliveryQueue.push_single<T: std.Portable>(q: DeliveryQueue<T>, move item: T) -> bool fails { CollectionError } {
     if q.active_subs.with({ p => p.value.load(.Acquire) }) == 0 {
         return false
     }
-    let _sent: std.Result<(), std.sync.SendError<T>> = q.sink.try_send(move item)
+    acquire_single_gate(q.single_gate)
+    let _sent: std.Result<(), std.sync.SendError<T>> = q.single_sink.try_send(move item)
     let status: u8 = Shared.with_mutex(q.state) { mut st =>
         let n: u64 = st.entries.len_linear()
-        if n > 1 {
-            let _drop: std.Result<T, std.sync.TryRecvError> = st.inbox.try_recv()
-            return 2u8
-        }
-        if n == 0 {
-            let _drop: std.Result<T, std.sync.TryRecvError> = st.inbox.try_recv()
-            return 0u8
-        }
-        let delivered: u64 = 0
-        loop {
-            match st.inbox.try_recv() {
-                .Ok(val) => {
-                    if st.entries[0].sink.try_send(move val) is .Ok(_) {
-                        let _pt: u64 = st.total_pending.with { p => p.value.fetch_add(1, .AcqRel) }
-                        let _ps: u64 = st.entries[0].pending.with { p => p.value.fetch_add(1, .AcqRel) }
-                        delivered += 1
-                    }
+        match st.single_inbox.try_recv() {
+            .Ok(val) => {
+                if n > 1 {
+                    2u8
+                } else if n == 0 {
+                    0u8
+                } else if st.entries[0].sink.try_send(move val) is .Ok(_) {
+                    let _pt: u64 = st.total_pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                    let _ps: u64 = st.entries[0].pending.with { p => p.value.fetch_add(1, .AcqRel) }
+                    1u8
+                } else {
+                    0u8
                 }
-                .Err(_) => break
             }
+            .Err(_) => 0u8
         }
-        if delivered > 0 { 1u8 } else { 0u8 }
     }
+    release_single_gate(q.single_gate)
     if status == 2 {
         fail .Contended
     }
-    if status == 1 {
-        return true
-    }
-    false
+    status == 1
 }
 
 /// Returns the subscriber ID of this mailbox.

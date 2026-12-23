@@ -533,3 +533,154 @@ test "primitives: DeliveryQueue PoolTasks scheduler run" {
         DeliveryQueue.close(move q)
     }
 }
+
+priv fn dq_try_take_q(ch: std.sync.Channel<DeliveryQueue<u64>>) -> Option<DeliveryQueue<u64>> {
+    match ch.try_recv() {
+        .Ok(q) => .Some(move q)
+        .Err(_) => .None
+    }
+}
+
+priv fn dq_run_push_worker(
+    q_ch: std.sync.Channel<DeliveryQueue<u64>>,
+    barrier: view std.sync.Barrier,
+    count: u64,
+) {
+    if dq_try_take_q(q_ch) is .Some(q) {
+        barrier.wait()
+        for i in 0..count {
+            q.push(i + 1)
+        }
+        DeliveryQueue.close(move q)
+    }
+}
+
+priv fn dq_run_push_single_expect_contended(
+    q_ch: std.sync.Channel<DeliveryQueue<u64>>,
+    barrier: view std.sync.Barrier,
+    count: u64,
+) -> u64 {
+    let hits: u64 = 0
+    if dq_try_take_q(q_ch) is .Some(q) {
+        barrier.wait()
+        for i in 0..count {
+            let hit: bool = q.push_single(100000u64 + i) catch {
+                CollectionError.Contended => true
+                CollectionError.Poisoned => false
+                CollectionError.MissingKey => false
+                CollectionError.IndexOutOfRange => false
+                CollectionError.NestedUpdate => false
+                CollectionError.Disposed => false
+            }
+            if hit {
+                hits += 1
+            }
+        }
+        DeliveryQueue.close(move q)
+    }
+    hits
+}
+
+priv fn dq_run_push_single_ok(
+    q_ch: std.sync.Channel<DeliveryQueue<u64>>,
+    barrier: view std.sync.Barrier,
+    base: u64,
+    count: u64,
+) -> u64 {
+    let ok_count: u64 = 0
+    if dq_try_take_q(q_ch) is .Some(q) {
+        barrier.wait()
+        for i in 0..count {
+            let ok: bool = q.push_single(base + i) catch {
+                CollectionError.Contended => false
+                CollectionError.Poisoned => false
+                CollectionError.MissingKey => false
+                CollectionError.IndexOutOfRange => false
+                CollectionError.NestedUpdate => false
+                CollectionError.Disposed => false
+            }
+            if ok {
+                ok_count += 1
+            }
+        }
+        DeliveryQueue.close(move q)
+    }
+    ok_count
+}
+
+test "primitives: DeliveryQueue concurrent push and push_single never drop push items" {
+    provide { std.tasks.PoolTasks } {
+        let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+        let m1: DeliveryMailbox<u64> = q.subscribe()
+        let m2: DeliveryMailbox<u64> = q.subscribe()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(4)
+        let q_ch: std.sync.Channel<DeliveryQueue<u64>> = std.sync.Channel.new<DeliveryQueue<u64>>(4)
+        let q_sink: std.sync.Sink<DeliveryQueue<u64>> = q_ch.sink()
+        for _i in 0..4u64 {
+            match q_sink.try_send(q.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => DeliveryQueue.close(move item)
+                .Err(.Closed { item }) => DeliveryQueue.close(move item)
+            }
+        }
+        std.sync.Sink.release(move q_sink)
+        let contended_total: u64 = scope {
+            let t0 = fork { dq_run_push_worker(q_ch, barrier, 200) }
+            let t1 = fork { dq_run_push_worker(q_ch, barrier, 200) }
+            let t2 = fork { dq_run_push_single_expect_contended(q_ch, barrier, 200) }
+            let t3 = fork { dq_run_push_single_expect_contended(q_ch, barrier, 200) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok() + t3.join_ok()
+        }
+        std.sync.Channel.close_drain(move q_ch) { move item => DeliveryQueue.close(move item) }
+        assert_eq_u64(contended_total, 400)
+        let out1: Vec<u64> = []
+        let out2: Vec<u64> = []
+        assert_eq_u64(m1.drain_into(mut out1), 400)
+        assert_eq_u64(m2.drain_into(mut out2), 400)
+        let sum1: u64 = 0
+        let sum2: u64 = 0
+        for v in out1 { sum1 += v }
+        for v in out2 { sum2 += v }
+        assert_eq_u64(sum1, 40200)
+        assert_eq_u64(sum2, 40200)
+        assert_eq_u64(q.pending_count(), 0)
+        DeliveryMailbox.close(move m1)
+        DeliveryMailbox.close(move m2)
+        DeliveryQueue.close(move q)
+    }
+}
+
+test "primitives: DeliveryQueue concurrent push_single with one sub delivers all items" {
+    provide { std.tasks.PoolTasks } {
+        let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+        let m1: DeliveryMailbox<u64> = q.subscribe()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2)
+        let q_ch: std.sync.Channel<DeliveryQueue<u64>> = std.sync.Channel.new<DeliveryQueue<u64>>(2)
+        let q_sink: std.sync.Sink<DeliveryQueue<u64>> = q_ch.sink()
+        for _i in 0..2u64 {
+            match q_sink.try_send(q.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => DeliveryQueue.close(move item)
+                .Err(.Closed { item }) => DeliveryQueue.close(move item)
+            }
+        }
+        std.sync.Sink.release(move q_sink)
+        let sent_total: u64 = scope {
+            let t0 = fork { dq_run_push_single_ok(q_ch, barrier, 1, 100) }
+            let t1 = fork { dq_run_push_single_ok(q_ch, barrier, 101, 100) }
+            t0.join_ok() + t1.join_ok()
+        }
+        std.sync.Channel.close_drain(move q_ch) { move item => DeliveryQueue.close(move item) }
+        assert_eq_u64(sent_total, 200)
+        let out: Vec<u64> = []
+        assert_eq_u64(m1.drain_into(mut out), 200)
+        let sum: u64 = 0
+        for v in out { sum += v }
+        assert_eq_u64(sum, 20100)
+        assert_eq_u64(q.pending_count(), 0)
+        DeliveryMailbox.close(move m1)
+        DeliveryQueue.close(move q)
+    }
+}
