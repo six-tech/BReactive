@@ -1,0 +1,535 @@
+namespace breactive
+
+priv struct PrimNonCopy {
+    data: Vec<u64>
+    tag: u64
+}
+
+priv struct QueueWorkerCtx {
+    queue: DeliveryQueue<u64>
+    commit_lock: Shared<Mutex<u64>>
+    barrier: std.sync.Barrier
+}
+
+priv fn push_ordered_worker(
+    move queue: DeliveryQueue<u64>,
+    move commit_lock: Shared<Mutex<u64>>,
+    barrier: std.sync.Barrier,
+    count: u64,
+) {
+    let _is_leader: bool = barrier.wait()
+    for _i in 0..count {
+        let seq: u64 = Shared.with_mutex(commit_lock) { mut n =>
+            n += 1
+            let s: u64 = n
+            queue.push(s)
+            s
+        }
+        let _s: u64 = seq
+    }
+    DeliveryQueue.close(move queue)
+    Shared.release_mutex(move commit_lock)
+}
+
+priv fn run_push_ordered_worker(
+    q_ch: std.sync.Channel<DeliveryQueue<u64>>,
+    c_ch: std.sync.Channel<Shared<Mutex<u64>>>,
+    barrier: std.sync.Barrier,
+    count: u64,
+) {
+    match q_ch.try_recv() {
+        .Ok(q) => {
+            match c_ch.try_recv() {
+                .Ok(c) => push_ordered_worker(move q, move c, barrier, count)
+                .Err(_) => DeliveryQueue.close(move q)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+test "primitives: DeliveryQueue concurrent push commit order equals FIFO delivery order" {
+    provide { std.tasks.PoolTasks } {
+        let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+        let m: DeliveryMailbox<u64> = q.subscribe()
+        let commit_lock: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(4)
+        let q_ch: std.sync.Channel<DeliveryQueue<u64>> = std.sync.Channel.new<DeliveryQueue<u64>>(4)
+        let c_ch: std.sync.Channel<Shared<Mutex<u64>>> = std.sync.Channel.new<Shared<Mutex<u64>>>(4)
+        let q_sink: std.sync.Sink<DeliveryQueue<u64>> = q_ch.sink()
+        let c_sink: std.sync.Sink<Shared<Mutex<u64>>> = c_ch.sink()
+        for _i in 0..4u64 {
+            match q_sink.try_send(q.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => DeliveryQueue.close(move item)
+                .Err(.Closed { item }) => DeliveryQueue.close(move item)
+            }
+            match c_sink.try_send(commit_lock.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Shared.release_mutex(move item)
+                .Err(.Closed { item }) => Shared.release_mutex(move item)
+            }
+        }
+        std.sync.Sink.release(move q_sink)
+        std.sync.Sink.release(move c_sink)
+        scope {
+            let t0 = fork { run_push_ordered_worker(q_ch, c_ch, barrier, 100) }
+            let t1 = fork { run_push_ordered_worker(q_ch, c_ch, barrier, 100) }
+            let t2 = fork { run_push_ordered_worker(q_ch, c_ch, barrier, 100) }
+            let t3 = fork { run_push_ordered_worker(q_ch, c_ch, barrier, 100) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        std.sync.Channel.close_drain(move q_ch) { move item => DeliveryQueue.close(move item) }
+        std.sync.Channel.close_drain(move c_ch) { move item => Shared.release_mutex(move item) }
+        let out: Vec<u64> = []
+        let drained: u64 = m.drain_into(mut out)
+        assert_eq_u64(drained, 400)
+        for i in 0..400u64 {
+            assert_eq_u64(out[i], i + 1)
+        }
+        assert_eq_u64(q.pending_count(), 0)
+        DeliveryMailbox.close(move m)
+        Shared.release_mutex(move commit_lock)
+        DeliveryQueue.close(move q)
+    }
+}
+
+test "primitives: DeliveryQueue drops items when no subscriber exists" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    assert_false(q.has_subscribers())
+    assert_false(q.has_pending())
+    q.push(1u64)
+    q.push(2u64)
+    assert_eq_u64(q.pending_count(), 0)
+    let m: DeliveryMailbox<u64> = q.subscribe()
+    assert m.pop() is .None
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue subscriber ordering and unsubscribe isolation" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m0: DeliveryMailbox<u64> = q.subscribe()
+    let m1: DeliveryMailbox<u64> = q.subscribe()
+    let m2: DeliveryMailbox<u64> = q.subscribe()
+    assert_true(m0.id().raw < m1.id().raw)
+    assert_true(m1.id().raw < m2.id().raw)
+    assert_eq_u64(q.subscriber_count(), 3)
+
+    q.push(10u64)
+    assert_true(m1.unsubscribe())
+    assert_false(m1.unsubscribe())
+    assert_eq_u64(q.subscriber_count(), 2)
+    assert m1.pop() is .None
+    assert_eq_u64(m0.pop() ?? 0, 10)
+    assert_eq_u64(m2.pop() ?? 0, 10)
+
+    let m3: DeliveryMailbox<u64> = q.subscribe()
+    q.push(20u64)
+    assert_eq_u64(m0.pop() ?? 0, 20)
+    assert m1.pop() is .None
+    assert_eq_u64(m2.pop() ?? 0, 20)
+    assert_eq_u64(m3.pop() ?? 0, 20)
+
+    DeliveryMailbox.close(move m0)
+    DeliveryMailbox.close(move m1)
+    DeliveryMailbox.close(move m2)
+    DeliveryMailbox.close(move m3)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue pending_count tracks backlog accurately" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m1: DeliveryMailbox<u64> = q.subscribe()
+    let m2: DeliveryMailbox<u64> = q.subscribe()
+    assert_eq_u64(q.pending_count(), 0)
+    q.push(1u64)
+    q.push(2u64)
+    q.push(3u64)
+    assert_eq_u64(q.pending_count(), 6)
+    assert_eq_u64(m1.pending_count(), 3)
+    assert_eq_u64(m2.pending_count(), 3)
+    assert_eq_u64(m1.pop() ?? 0, 1)
+    assert_eq_u64(q.pending_count(), 5)
+    assert_true(m2.unsubscribe())
+    assert_eq_u64(q.pending_count(), 2)
+    let out: Vec<u64> = []
+    assert_eq_u64(m1.drain_into(mut out), 2)
+    assert_eq_u64(out[0], 2)
+    assert_eq_u64(out[1], 3)
+    assert_eq_u64(q.pending_count(), 0)
+    DeliveryMailbox.close(move m1)
+    DeliveryMailbox.close(move m2)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue unsubscribe mid-drain skips victim immediately" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let killer: DeliveryMailbox<u64> = q.subscribe()
+    let victim: DeliveryMailbox<u64> = q.subscribe()
+    q.push(1u64)
+    q.push(2u64)
+    q.push(3u64)
+    let victim_seen: Vec<u64> = []
+    let _k: u64 = killer.drain_with { v =>
+        if v == 1 {
+            let _u: bool = victim.unsubscribe()
+        }
+    }
+    let _v: u64 = victim.drain_into(mut victim_seen)
+    assert_eq_u64(victim_seen.len(), 0)
+    DeliveryMailbox.close(move killer)
+    DeliveryMailbox.close(move victim)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue self-unsubscribe stops further delivery" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let sub: DeliveryMailbox<u64> = q.subscribe()
+    let seen: Vec<u64> = []
+    q.push(1u64)
+    let _n: u64 = sub.drain_with { v =>
+        seen.push(v)
+        q.push(v + 1)
+        let _u: bool = sub.unsubscribe()
+    }
+    assert_eq_u64(seen.len(), 1)
+    assert_eq_u64(seen[0], 1)
+    assert m_is_none(sub.pop())
+    DeliveryMailbox.close(move sub)
+    DeliveryQueue.close(move q)
+}
+
+priv fn m_is_none(o: Option<u64>) -> bool {
+    o is .None
+}
+
+test "primitives: DeliveryQueue re-entrant push preserves FIFO without deadlock" {
+    let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+    let m: DeliveryMailbox<u64> = q.subscribe()
+    let seen: Vec<u64> = []
+    q.push(1u64)
+    q.push(2u64)
+    let _c1: u64 = m.drain_with { v =>
+        seen.push(v)
+        if v == 1 {
+            q.push(3u64)
+        }
+    }
+    let _c2: u64 = m.drain_with { v => seen.push(v) }
+    assert_eq_u64(seen.len(), 3)
+    assert_eq_u64(seen[0], 1)
+    assert_eq_u64(seen[1], 2)
+    assert_eq_u64(seen[2], 3)
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue Trap 1 single-sub non-Clone direct move and Contended on >1 sub" {
+    let q: DeliveryQueue<PrimNonCopy> = DeliveryQueue.new<PrimNonCopy>()
+    let m1: DeliveryMailbox<PrimNonCopy> = q.subscribe()
+    let ok: bool = try {
+        q.push_single(PrimNonCopy { data: [10, 20, 30], tag: 7 })?
+        true
+    } catch {
+        CollectionError.Contended => false
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Disposed => false
+    }
+    assert_true(ok)
+    let got: Option<PrimNonCopy> = m1.pop()
+    assert got is .Some(item) && item.tag == 7 && item.data.len() == 3 && item.data[2] == 30
+
+    let m2: DeliveryMailbox<PrimNonCopy> = q.subscribe()
+    let contended: bool = q.push_single(PrimNonCopy { data: [1], tag: 9 }) catch {
+        CollectionError.Contended => true
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Disposed => false
+    }
+    assert_true(contended)
+    DeliveryMailbox.close(move m1)
+    DeliveryMailbox.close(move m2)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue Trap 1 zero heap alloc on warm 1-sub >23B str" {
+    let q: DeliveryQueue<str> = DeliveryQueue.new<str>()
+    let m: DeliveryMailbox<str> = q.subscribe()
+    let warm: str = "012345678901234567890123456789"
+    q.push(move warm)
+    let _w: Option<str> = m.pop()
+    let payload: str = "012345678901234567890123456789"
+    let before: u64 = std.perf.heap_allocs()
+    q.push(move payload)
+    let got: Option<str> = m.pop()
+    let delta: u64 = std.perf.heap_allocs() - before
+    assert_eq_u64(delta, 0)
+    assert got is .Some(s) && s == "012345678901234567890123456789"
+    DeliveryMailbox.close(move m)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: DeliveryQueue multi-sub clones per extra subscriber" {
+    let q: DeliveryQueue<str> = DeliveryQueue.new<str>()
+    let m1: DeliveryMailbox<str> = q.subscribe()
+    let m2: DeliveryMailbox<str> = q.subscribe()
+    let m3: DeliveryMailbox<str> = q.subscribe()
+    let msg: str = "broadcast-payload-longer-than-sso-23"
+    q.push(move msg)
+    assert_eq_str(m1.pop() ?? "", "broadcast-payload-longer-than-sso-23")
+    assert_eq_str(m2.pop() ?? "", "broadcast-payload-longer-than-sso-23")
+    assert_eq_str(m3.pop() ?? "", "broadcast-payload-longer-than-sso-23")
+    DeliveryMailbox.close(move m1)
+    DeliveryMailbox.close(move m2)
+    DeliveryMailbox.close(move m3)
+    DeliveryQueue.close(move q)
+}
+
+test "primitives: ManualScheduler runs due tasks in (deadline, seq) order" {
+    let clock: ManualClock = ManualClock.new()
+    let st: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move st) } {
+        let _h_c: ScheduledHandle = Scheduler.schedule_after(3000, 3)
+        let _h_a: ScheduledHandle = Scheduler.schedule_after(1000, 1)
+        let _h_b: ScheduledHandle = Scheduler.schedule_after(1000, 2)
+        let h_x: ScheduledHandle = Scheduler.schedule_after(2000, 99)
+        assert_eq_u64(clock.pending_count(), 4)
+        assert_eq_u64(clock.advance_ns(999).len(), 0)
+        assert_true(Scheduler.cancel(h_x))
+        assert_false(Scheduler.cancel(h_x))
+        let due: Vec<u64> = clock.advance_ns(5000)
+        assert_eq_u64(due.len(), 3)
+        assert_eq_u64(due[0], 1)
+        assert_eq_u64(due[1], 2)
+        assert_eq_u64(due[2], 3)
+        assert_eq_u64(Scheduler.now_ns(), 5999)
+        assert_eq_u64(clock.pending_count(), 0)
+    }
+    ManualClock.close(move clock)
+}
+
+test "primitives: ManualScheduler task scheduled during advance runs if due" {
+    let clock: ManualClock = ManualClock.new()
+    let st: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move st) } {
+        let _h1: ScheduledHandle = Scheduler.schedule_after(1000, 1)
+        let log: Vec<u64> = []
+        let due1: Vec<u64> = clock.advance_ns(1000)
+        for id in due1 {
+            log.push(id)
+            if id == 1 {
+                assert_eq_u64(Scheduler.now_ns(), 1000)
+                let _h2: ScheduledHandle = Scheduler.schedule_after(0, 2)
+            }
+        }
+        let due2: Vec<u64> = clock.run_due()
+        for id in due2 {
+            log.push(id)
+        }
+        assert_eq_u64(log.len(), 2)
+        assert_eq_u64(log[0], 1)
+        assert_eq_u64(log[1], 2)
+    }
+    ManualClock.close(move clock)
+}
+
+test "primitives: ManualScheduler cancel prevents firing at zero delay" {
+    let clock: ManualClock = ManualClock.new()
+    let st: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move st) } {
+        let h: ScheduledHandle = Scheduler.schedule_after(0, 42)
+        assert_true(Scheduler.cancel(h))
+        assert_eq_u64(clock.run_due().len(), 0)
+        assert_eq_u64(clock.pending_count(), 0)
+    }
+    ManualClock.close(move clock)
+}
+
+test "primitives: ManualScheduler next_deadline_ns reports earliest task" {
+    let clock: ManualClock = ManualClock.new()
+    assert clock.next_deadline_ns() is .None
+    let h1: ScheduledHandle = clock.schedule_after(500, 1)
+    let _h2: ScheduledHandle = clock.schedule_after(200, 2)
+    assert_eq_u64(clock.next_deadline_ns() ?? 0, 200)
+    let _c: bool = clock.cancel(h1)
+    assert_eq_u64(clock.next_deadline_ns() ?? 0, 200)
+    let due: Vec<u64> = clock.advance_ns(200)
+    assert_eq_u64(due.len(), 1)
+    assert_eq_u64(due[0], 2)
+    assert clock.next_deadline_ns() is .None
+    ManualClock.close(move clock)
+}
+
+test "primitives: OperatorTimer guards stale generations and returns handle on disarm/close" {
+    let t: OperatorTimer = OperatorTimer.new()
+    assert_false(t.is_armed())
+    assert_false(t.is_closed())
+    let g1: u64 = t.arm() ?? 0
+    assert_eq_u64(g1, 1)
+    assert_true(t.is_armed())
+    assert t.arm() is .None
+    assert t.store(g1, ScheduledHandle { id: 10 }) is .None
+    assert_false(t.fire(g1 + 1))
+    assert_true(t.is_armed())
+    let stale_h: Option<ScheduledHandle> = t.store(g1 + 5, ScheduledHandle { id: 11 })
+    assert stale_h is .Some(ScheduledHandle { id: 11 })
+    let disarmed: Option<ScheduledHandle> = t.disarm()
+    assert disarmed is .Some(ScheduledHandle { id: 10 })
+    assert_false(t.is_armed())
+    let g2: u64 = t.arm() ?? 0
+    assert_true(g2 > g1)
+    assert t.store(g2, ScheduledHandle { id: 12 }) is .None
+    let closed: Option<ScheduledHandle> = t.close()
+    assert closed is .Some(ScheduledHandle { id: 12 })
+    assert_true(t.is_closed())
+    assert t.arm() is .None
+}
+
+test "primitives: TasksScheduler schedules and cancels under Clock.Test" {
+    provide { std.sys.Clock.Test, TasksScheduler } {
+        let t0: u64 = Scheduler.now_ns()
+        let h1: ScheduledHandle = Scheduler.schedule_after(50, 1)
+        let h2: ScheduledHandle = Scheduler.schedule_after(10, 2)
+        assert_true(h1.is_valid())
+        assert_true(h2.is_valid())
+        assert_true(Scheduler.cancel(h1))
+        assert_true(Scheduler.cancel(h2))
+        assert_false(Scheduler.cancel(h1))
+        assert_eq_u64(Scheduler.now_ns(), t0)
+    }
+}
+
+test "primitives: TasksClock drains due timers using Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        let tc: TasksClock = TasksClock.new()
+        assert_eq_u64(tc.pending_count(), 0)
+        assert_eq_u64(tc.drain_due().len(), 0)
+        TasksClock.close(move tc)
+    }
+}
+
+test "primitives: Diagnostics Noop leaves counters zero and Live accumulates" {
+    provide { Diagnostics.Noop } {
+        Diagnostics.record_change_batch(10, 20, 30, 40, 50)
+        Diagnostics.record_startup_buffered(5)
+        Diagnostics.record_keyed_delivery(true)
+        let s0: DiagnosticsSnapshot = Diagnostics.snapshot()
+        assert_eq_u64(s0.batches, 0)
+        assert_eq_u64(s0.adds, 0)
+        assert_eq_i64(s0.startup_buffered, 0)
+        assert_eq_u64(s0.keyed_hits, 0)
+    }
+    provide { Diagnostics.Live } {
+        Diagnostics.record_change_batch(1, 2, 3, 4, 5)
+        Diagnostics.record_change_batch(2, 0, 1, 0, 0)
+        Diagnostics.record_startup_buffered(4)
+        Diagnostics.record_startup_buffered(-1)
+        Diagnostics.record_keyed_delivery(true)
+        Diagnostics.record_keyed_delivery(true)
+        Diagnostics.record_keyed_delivery(false)
+        let s1: DiagnosticsSnapshot = Diagnostics.snapshot()
+        assert_eq_u64(s1.batches, 2)
+        assert_eq_u64(s1.adds, 3)
+        assert_eq_u64(s1.updates, 2)
+        assert_eq_u64(s1.removes, 4)
+        assert_eq_u64(s1.moves, 4)
+        assert_eq_u64(s1.refreshes, 5)
+        assert_eq_i64(s1.startup_buffered, 3)
+        assert_eq_u64(s1.keyed_hits, 2)
+        assert_eq_u64(s1.keyed_misses, 1)
+    }
+}
+
+test "primitives: ChangeSummary.combine accumulates overall stats across batches" {
+    let empty: ChangeSummary = ChangeSummary.empty()
+    assert_eq_i64(empty.index, -1)
+    let b1: ChangeStatistics = ChangeStatistics.new(0, 3, 1, 0, 0, 2, 3, 100)
+    let s1: ChangeSummary = ChangeSummary.combine(empty, b1, 100)
+    assert_eq_i64(s1.index, 0)
+    assert_eq_u64(s1.overall.adds, 3)
+    assert_eq_u64(s1.overall.moves, 2)
+    assert_eq_u64(s1.overall.last_updated_ns, 100)
+    let b2: ChangeStatistics = ChangeStatistics.new(1, 1, 2, 1, 4, 0, 3, 250)
+    let s2: ChangeSummary = ChangeSummary.combine(s1, b2, 250)
+    assert_eq_i64(s2.index, 1)
+    assert_eq_u64(s2.latest.adds, 1)
+    assert_eq_u64(s2.overall.adds, 4)
+    assert_eq_u64(s2.overall.updates, 3)
+    assert_eq_u64(s2.overall.removes, 1)
+    assert_eq_u64(s2.overall.refreshes, 4)
+    assert_eq_u64(s2.overall.last_updated_ns, 250)
+}
+
+test "primitives: Subscription Flag disposes exactly once and CompositeSubscription preserves FIFO" {
+    let flag: Shared<std.sync.CachePadded<Atomic<bool>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(false)))
+    let count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let sub: Subscription = Subscription.from_flag(flag.share(), count.share())
+    Subscription.dispose(move sub)
+    assert_true(flag.with { p => p.value.load(.Acquire) })
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 1)
+    Shared.release(move flag)
+    Shared.release(move count)
+
+    let log: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([])
+    let comp: CompositeSubscription = CompositeSubscription.new()
+    assert_true(comp.is_empty())
+    comp.add(Subscription.from_tag_log(1, log.share()))
+    comp.add(Subscription.from_tag_log(2, log.share()))
+    comp.add(Subscription.from_tag_log(3, log.share()))
+    assert_eq_u64(comp.len(), 3)
+    CompositeSubscription.dispose(move comp)
+    let seen: Vec<u64> = []
+    Shared.with_mutex(log) { mut v =>
+        for x in v {
+            seen.push(x)
+        }
+    }
+    assert_eq_u64(seen.len(), 3)
+    assert_eq_u64(seen[0], 1)
+    assert_eq_u64(seen[1], 2)
+    assert_eq_u64(seen[2], 3)
+    Shared.release_mutex(move log)
+}
+
+test "primitives: Subscription.from_cancel cancels CancelSource on dispose" {
+    let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let observer: std.tasks.CancelSource = cs.share()
+    assert_false(observer.is_cancelled())
+    let sub: Subscription = Subscription.from_cancel(move cs)
+    Subscription.dispose(move sub)
+    assert_true(observer.is_cancelled())
+    std.tasks.CancelSource.close(move observer)
+}
+
+test "primitives: ScheduledHandle sentinel helpers" {
+    let none_h: ScheduledHandle = ScheduledHandle.none()
+    assert_true(none_h.is_none())
+    assert_false(none_h.is_valid())
+    let valid_h: ScheduledHandle = ScheduledHandle { id: 5 }
+    assert_false(valid_h.is_none())
+    assert_true(valid_h.is_valid())
+}
+
+test "primitives: DeliveryQueue PoolTasks scheduler run" {
+    provide { std.tasks.PoolTasks } {
+        let q: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
+        let m: DeliveryMailbox<u64> = q.subscribe()
+        q.push(10u64)
+        q.push(20u64)
+        let out: Vec<u64> = []
+        assert_eq_u64(m.drain_into(mut out), 2)
+        assert_eq_u64(out[0], 10)
+        assert_eq_u64(out[1], 20)
+        DeliveryMailbox.close(move m)
+        DeliveryQueue.close(move q)
+    }
+}

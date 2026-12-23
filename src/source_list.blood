@@ -1,0 +1,876 @@
+namespace breactive
+
+/// Monotonically versioned collection count emitted by count_changed().
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VersionedCount {
+    pub version: u64
+    pub count: u64
+}
+
+pub fn VersionedCount.new(version: u64, count: u64) -> VersionedCount {
+    VersionedCount { version, count }
+}
+
+/// Pull-based stream of collection counts with an atomic O(1) has_pending check (Trap 3).
+pub linear struct CountChangedPipe {
+    priv mailbox: DeliveryMailbox<VersionedCount>
+    priv baseline: Option<VersionedCount>
+    priv baseline_version: u64
+    priv disposed: bool
+}
+
+pub fn CountChangedPipe.new(
+    move mailbox: DeliveryMailbox<VersionedCount>,
+    baseline_version: u64,
+    baseline_count: u64,
+) -> CountChangedPipe {
+    CountChangedPipe {
+        mailbox,
+        baseline: .Some(VersionedCount.new(baseline_version, baseline_count)),
+        baseline_version,
+        disposed: false,
+    }
+}
+
+pub fn CountChangedPipe.has_pending(p: CountChangedPipe) -> bool {
+    if p.disposed {
+        return false
+    }
+    if p.baseline is .Some(_) {
+        return true
+    }
+    p.mailbox.has_pending()
+}
+
+pub fn CountChangedPipe.poll_counts(mut p: CountChangedPipe) -> Vec<u64> {
+    if p.disposed {
+        return []
+    }
+    let out: Vec<u64> = []
+    if std.mem.take(mut p.baseline) is .Some(base) {
+        out.push(base.count)
+    }
+    if p.mailbox.has_pending() {
+        let raw: Vec<VersionedCount> = []
+        let _n: u64 = p.mailbox.drain_into(mut raw)
+        for vc in move raw {
+            if vc.version > p.baseline_version {
+                p.baseline_version = vc.version
+                out.push(vc.count)
+            }
+        }
+    }
+    out
+}
+
+pub fn CountChangedPipe.close(move p: CountChangedPipe) {
+    let CountChangedPipe { mailbox, baseline: _b, baseline_version: _v, disposed: _d } = p
+    mailbox.close()
+}
+
+priv struct ListState<T> {
+    items: Vec<T>
+    version: u64
+    editing: bool
+    suspend_depth: u64
+    suspended: Vec<VersionSegment<ListChange<T>>>
+}
+
+/// Mutable edit view passed to SourceList.edit(). Every mutation joins one atomic ChangeSet.
+pub struct ListUpdater<T> {
+    priv items: Vec<T>
+    priv changes: Vec<ListChange<T>>
+}
+
+pub fn ListUpdater.items<T>(u: ListUpdater<T>) -> [T] from { u } {
+    u.items.view_of()
+}
+
+pub fn ListUpdater.len<T>(u: ListUpdater<T>) -> u64 {
+    u.items.len()
+}
+
+pub fn ListUpdater.is_empty<T>(u: ListUpdater<T>) -> bool {
+    u.items.is_empty()
+}
+
+pub fn ListUpdater.get<T>(u: ListUpdater<T>, index: u64) -> Option<view T> from { u } {
+    u.items.get_view(index)
+}
+
+pub fn ListUpdater.push<T: std.Clone>(mut u: ListUpdater<T>, move item: T) {
+    let idx: u64 = u.items.len()
+    u.items.push(item.clone())
+    push_list_add(mut u.changes, idx, move item)
+}
+
+pub fn ListUpdater.add_range<T: std.Clone>(mut u: ListUpdater<T>, move items: Vec<T>) {
+    if items.is_empty() {
+        return
+    }
+    let idx: u64 = u.items.len()
+    u.items.reserve(items.len())
+    for item in items {
+        u.items.push(item.clone())
+    }
+    push_list_add_range(mut u.changes, idx, move items)
+}
+
+pub fn ListUpdater.insert<T: std.Clone>(mut u: ListUpdater<T>, index: u64, move item: T) -> bool {
+    if index > u.items.len() {
+        return false
+    }
+    u.items.insert(index, item.clone()) catch {
+        NotFound { .. } => return false
+    }
+    push_list_add(mut u.changes, index, move item)
+    true
+}
+
+pub fn ListUpdater.insert_range<T: std.Clone>(mut u: ListUpdater<T>, index: u64, move items: Vec<T>) -> bool {
+    if index > u.items.len() {
+        return false
+    }
+    if items.is_empty() {
+        return true
+    }
+    let n: u64 = items.len()
+    u.items.reserve(n)
+    for i in 0..n {
+        u.items.insert(index + i, items[i].clone()) catch {
+            NotFound { .. } => return false
+        }
+    }
+    push_list_add_range(mut u.changes, index, move items)
+    true
+}
+
+pub fn ListUpdater.replace<T: std.Clone + std.Storable>(mut u: ListUpdater<T>, index: u64, move item: T) -> Option<T> {
+    if index >= u.items.len() {
+        return .None
+    }
+    let old: T = u.items.replace(index, item.clone()) catch {
+        NotFound { .. } => return .None
+    }
+    u.changes.push(.Replace { index, old: old.clone(), new: move item })
+    .Some(move old)
+}
+
+pub fn ListUpdater.replace_item<T: std.Clone + std.Eq + std.Storable>(mut u: ListUpdater<T>, original: T, move item: T) -> Option<T> {
+    let n: u64 = u.items.len()
+    for i in 0..n {
+        if u.items[i] == original {
+            return u.replace(i, move item)
+        }
+    }
+    .None
+}
+
+pub fn ListUpdater.move_item<T: std.Clone>(mut u: ListUpdater<T>, from: u64, to: u64) -> bool {
+    let n: u64 = u.items.len()
+    if from >= n || to >= n {
+        return false
+    }
+    if from == to {
+        return true
+    }
+    let .Some(moved) = u.items.try_remove(from) else {
+        return false
+    }
+    let copy_item: T = moved.clone()
+    u.items.insert(to, move moved) catch {
+        NotFound { .. } => return false
+    }
+    u.changes.push(.Move { from, to, item: move copy_item })
+    true
+}
+
+pub fn ListUpdater.remove<T: std.Clone>(mut u: ListUpdater<T>, index: u64) -> Option<T> {
+    if index >= u.items.len() {
+        return .None
+    }
+    let .Some(old) = u.items.try_remove(index) else {
+        return .None
+    }
+    push_list_remove(mut u.changes, index, old.clone())
+    .Some(move old)
+}
+
+pub fn ListUpdater.remove_item<T: std.Clone + std.Eq>(mut u: ListUpdater<T>, target: T) -> Option<T> {
+    let n: u64 = u.items.len()
+    for i in 0..n {
+        if u.items[i] == target {
+            return u.remove(i)
+        }
+    }
+    .None
+}
+
+pub fn ListUpdater.remove_many<T: std.Clone + std.Eq>(mut u: ListUpdater<T>, targets: [T]) -> Vec<T> {
+    let removed: Vec<T> = []
+    for t in targets {
+        if u.remove_item(t) is .Some(old) {
+            removed.push(move old)
+        }
+    }
+    removed
+}
+
+pub fn ListUpdater.remove_range<T: std.Clone>(mut u: ListUpdater<T>, index: u64, count: u64) -> Option<Vec<T>> {
+    let n: u64 = u.items.len()
+    if index >= n || count == 0 {
+        return .None
+    }
+    let end_idx: u64 = std.u64.saturating_add(index, count)
+    let clamped_end: u64 = if end_idx < n { end_idx } else { n }
+    let rem_len: u64 = clamped_end - index
+    let removed: Vec<T> = Vec.with_capacity<T>(rem_len)
+    for i in index..clamped_end {
+        removed.push(u.items[i].clone())
+    }
+    let shift_len: u64 = n - clamped_end
+    for i in 0..shift_len {
+        u.items.swap(index + i, clamped_end + i)
+    }
+    u.items.truncate(n - rem_len)
+    let batch_copy: Vec<T> = Vec.with_capacity<T>(rem_len)
+    for x in removed {
+        batch_copy.push(x.clone())
+    }
+    push_list_remove_range(mut u.changes, index, batch_copy)
+    .Some(move removed)
+}
+
+pub fn ListUpdater.refresh<T: std.Clone + std.Storable>(mut u: ListUpdater<T>, index: u64) -> bool {
+    if u.items.get_view(index) is .Some(item) {
+        u.changes.push(.Refresh { index, item: clone_detached(item) })
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ListUpdater.refresh_with<T: std.Clone>(mut u: ListUpdater<T>, index: u64, move item: T) -> bool {
+    if index >= u.items.len() {
+        return false
+    }
+    u.items[index] = item.clone()
+    u.changes.push(.Refresh { index, item: move item })
+    true
+}
+
+pub fn ListUpdater.refresh_all<T: std.Clone>(mut u: ListUpdater<T>) {
+    let n: u64 = u.items.len()
+    for i in 0..n {
+        u.changes.push(.Refresh { index: i, item: u.items[i].clone() })
+    }
+}
+
+pub fn ListUpdater.clear<T: std.Storable>(mut u: ListUpdater<T>) {
+    if u.items.is_empty() {
+        return
+    }
+    let old: Vec<T> = std.mem.take(mut u.items)
+    u.changes.push(.Clear { old: move old })
+}
+
+pub fn ListUpdater.load<T: std.Clone + std.Storable>(mut u: ListUpdater<T>, move items: Vec<T>) {
+    u.clear()
+    u.add_range(items.clone())
+}
+
+pub fn ListUpdater.edit_diff_with<T: std.Clone>(
+    mut u: ListUpdater<T>,
+    next: [T],
+    mut ws: ListDiffWorkspace,
+    eq_fn: (T, T) -> bool,
+) {
+    let delta: Vec<ListChange<T>> = []
+    diff_list_by_with(u.items.view_of(), next, mut ws, mut delta, eq_fn)
+    if delta.is_empty() {
+        return
+    }
+    apply_list_changes(mut u.items, delta.view_of())
+    Vec.append_move(mut u.changes, move delta)
+}
+
+pub fn ListUpdater.edit_diff_by<T: std.Clone>(
+    mut u: ListUpdater<T>,
+    next: [T],
+    eq_fn: (T, T) -> bool,
+) {
+    let ws: ListDiffWorkspace = ListDiffWorkspace.new()
+    u.edit_diff_with(next, mut ws, eq_fn)
+}
+
+pub fn ListUpdater.edit_diff<T: std.Clone + std.Eq>(mut u: ListUpdater<T>, next: [T]) {
+    u.edit_diff_by(next) { a, b => a == b }
+}
+
+/// Ordered, mutable, thread-safe list handle backed by SourceLock and DeliveryQueue.
+pub linear struct SourceList<T> {
+    priv lock: SourceLock<ListState<T>>
+    priv changes: DeliveryQueue<VersionedChangeSet<ListChange<T>>>
+    priv preview: DeliveryQueue<ChangeSet<ListChange<T>>>
+    priv count_changed: DeliveryQueue<VersionedCount>
+    priv pending_resumes: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+pub fn SourceList.new<T: std.Portable>(move items: Vec<T>) -> SourceList<T> {
+    SourceList {
+        lock: SourceLock.new(ListState {
+            items,
+            version: 0,
+            editing: false,
+            suspend_depth: 0,
+            suspended: [],
+        }),
+        changes: DeliveryQueue.new<VersionedChangeSet<ListChange<T>>>(),
+        preview: DeliveryQueue.new<ChangeSet<ListChange<T>>>(),
+        count_changed: DeliveryQueue.new<VersionedCount>(),
+        pending_resumes: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+    }
+}
+
+pub fn SourceList.empty<T: std.Portable>() -> SourceList<T> {
+    SourceList.new<T>([])
+}
+
+pub fn SourceList.share<T: std.Portable>(s: SourceList<T>) -> SourceList<T> {
+    SourceList {
+        lock: s.lock.share(),
+        changes: s.changes.share(),
+        preview: s.preview.share(),
+        count_changed: s.count_changed.share(),
+        pending_resumes: s.pending_resumes.share(),
+    }
+}
+
+pub fn SourceList.close<T: std.Portable>(move s: SourceList<T>) {
+    let SourceList { lock, changes, preview, count_changed, pending_resumes } = s
+    lock.close()
+    changes.close()
+    preview.close()
+    count_changed.close()
+    Shared.release(move pending_resumes)
+}
+
+priv fn commit_list_changes<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+    mut st: ListState<T>,
+    count_before: u64,
+    new_count: u64,
+    move changes: Vec<ListChange<T>>,
+) -> ChangeSet<ListChange<T>> {
+    if changes.is_empty() {
+        return ChangeSet.empty<ListChange<T>>(st.version)
+    }
+    st.version = std.u64.saturating_add(st.version, 1)
+    let ver: u64 = st.version
+    let committed: ChangeSet<ListChange<T>> = ChangeSet.new(move changes, ver)
+    if st.suspend_depth > 0 {
+        st.suspended.push(VersionSegment.new(ver, committed.changes.clone()))
+    } else {
+        if s.preview.has_subscribers() {
+            s.preview.push(committed.clone())
+        }
+        if s.changes.has_subscribers() {
+            s.changes.push(VersionedChangeSet.new(committed.clone()))
+        }
+    }
+    if count_before != new_count && s.count_changed.has_subscribers() {
+        s.count_changed.push(VersionedCount.new(ver, new_count))
+    }
+    committed
+}
+
+priv fn apply_list_deferred_resumes<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) {
+    if s.pending_resumes.with({ p => p.value.load(.Acquire) }) == 0 {
+        return
+    }
+    let _did: Option<()> = s.lock.try_with_lock { mut st =>
+        let resumes: u64 = s.pending_resumes.with { p => p.value.swap(0, .SeqCst) }
+        if resumes == 0 {
+            return
+        }
+        st.suspend_depth = std.u64.saturating_sub(st.suspend_depth, resumes)
+        if st.suspend_depth == 0 && !st.suspended.is_empty() {
+            let ver: u64 = st.version
+            let segments: Vec<VersionSegment<ListChange<T>>> = std.mem.take(mut st.suspended)
+            let versioned: VersionedChangeSet<ListChange<T>> = VersionedChangeSet.segmented(move segments, ver)
+            if s.preview.has_subscribers() {
+                s.preview.push(versioned.change_set.clone())
+            }
+            if s.changes.has_subscribers() {
+                s.changes.push(move versioned)
+            }
+        }
+    }
+}
+
+/// Non-blocking snapshot of (len, version); returns None if currently locked or poisoned.
+pub fn SourceList.debug_snapshot<T: std.Portable>(s: SourceList<T>) -> Option<(u64, u64)> {
+    s.lock.try_with_lock { mut st =>
+        (st.items.len(), st.version)
+    }
+}
+
+pub fn SourceList.items<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> Vec<T> fails { CollectionError } {
+    s.lock.with_lock { mut st =>
+        let n: u64 = st.items.len()
+        let out: Vec<T> = Vec.with_capacity<T>(n)
+        for i in 0..n {
+            out.push(clone_detached(st.items[i]))
+        }
+        out
+    }?
+}
+
+pub fn SourceList.len<T: std.Portable>(s: SourceList<T>) -> u64 fails { CollectionError } {
+    s.lock.with_lock { mut st =>
+        st.items.len()
+    }?
+}
+
+pub fn SourceList.is_empty<T: std.Portable>(s: SourceList<T>) -> bool fails { CollectionError } {
+    s.len()? == 0
+}
+
+pub fn SourceList.version<T: std.Portable>(s: SourceList<T>) -> u64 fails { CollectionError } {
+    s.lock.with_lock { mut st =>
+        st.version
+    }?
+}
+
+pub fn SourceList.get<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64) -> Option<T> fails { CollectionError } {
+    let found: Option<T> = s.lock.with_lock { mut st =>
+        let n: u64 = st.items.len()
+        if index < n { .Some(clone_detached(st.items[index])) } else { .None }
+    }?
+    match found {
+        .Some(v) => .Some(clone_detached(v))
+        .None => .None
+    }
+}
+
+pub fn SourceList.contains<T: std.Eq + std.Portable>(s: SourceList<T>, item: T) -> bool fails { CollectionError } {
+    s.lock.with_lock { mut st =>
+        st.items.contains(item)
+    }?
+}
+
+/// Runs reader against the backing slice without cloning. Re-entry fails NestedUpdate.
+pub fn SourceList.read<T: std.Clone + std.Portable + std.Storable, R: ?Discard>(
+    s: SourceList<T>,
+    reader: ([T]) -> R,
+) -> R fails { CollectionError } {
+    let out: R = s.lock.with_lock { mut st =>
+        reader(st.items.view_of())
+    }?
+    if s.lock.take_release_request() {
+        apply_list_deferred_resumes(s)
+    }
+    move out
+}
+
+/// Runs body against ListUpdater under SourceLock and publishes one atomic ChangeSet.
+pub fn SourceList.edit_at_version<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+    body: (mut ListUpdater<T>, u64) -> (),
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        st.editing = true
+        let count_before: u64 = st.items.len()
+        let prev_ver: u64 = st.version
+        let updater: ListUpdater<T> = ListUpdater {
+            items: std.mem.take(mut st.items),
+            changes: [],
+        }
+        body(mut updater, prev_ver)
+        let new_count: u64 = updater.items.len()
+        st.items = move updater.items
+        st.editing = false
+        if updater.changes.is_empty() {
+            ChangeSet.empty<ListChange<T>>(st.version)
+        } else {
+            st.version = std.u64.saturating_add(st.version, 1)
+            let ver: u64 = st.version
+            let committed: ChangeSet<ListChange<T>> = ChangeSet.new(move updater.changes, ver)
+            if st.suspend_depth > 0 {
+                st.suspended.push(VersionSegment.new(ver, committed.changes.clone()))
+            } else {
+                if s.preview.has_subscribers() {
+                    s.preview.push(committed.clone())
+                }
+                if s.changes.has_subscribers() {
+                    s.changes.push(VersionedChangeSet.new(committed.clone()))
+                }
+            }
+            if count_before != new_count && s.count_changed.has_subscribers() {
+                s.count_changed.push(VersionedCount.new(ver, new_count))
+            }
+            committed
+        }
+    }?
+    if s.lock.take_release_request() {
+        apply_list_deferred_resumes(s)
+    }
+    clone_detached(batch)
+}
+
+pub fn SourceList.edit<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+    body: (mut ListUpdater<T>) -> (),
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit_at_version { mut u, _ver => body(mut u) }?
+}
+
+pub fn SourceList.push<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, move item: T) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        u.push(item.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.add_range<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, move items: Vec<T>) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        u.add_range(items.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.insert<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64, move item: T) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        let _ok: bool = u.insert(index, item.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.insert_range<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64, move items: Vec<T>) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        let _ok: bool = u.insert_range(index, items.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.replace<T: std.Clone + std.Storable + std.Portable>(s: SourceList<T>, index: u64, move item: T) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        let _old: Option<T> = u.replace(index, item.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.replace_item<T: std.Clone + std.Eq + std.Storable + std.Portable>(s: SourceList<T>, original: T, move item: T) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        let _old: Option<T> = u.replace_item(original, item.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.move_item<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, from: u64, to: u64) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u =>
+        let _ok: bool = u.move_item(from, to)
+    }?
+}
+
+pub fn SourceList.remove<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u =>
+        let _old: Option<T> = u.remove(index)
+    }?
+}
+
+pub fn SourceList.remove_item<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: SourceList<T>, target: T) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u =>
+        let _old: Option<T> = u.remove_item(target)
+    }?
+}
+
+pub fn SourceList.remove_many<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: SourceList<T>, targets: [T]) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u =>
+        let _old: Vec<T> = u.remove_many(targets)
+    }?
+}
+
+pub fn SourceList.remove_range<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64, count: u64) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u =>
+        let _old: Option<Vec<T>> = u.remove_range(index, count)
+    }?
+}
+
+pub fn SourceList.refresh<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, index: u64) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u =>
+        let _ok: bool = u.refresh(index)
+    }?
+}
+
+pub fn SourceList.refresh_all<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u => u.refresh_all() }?
+}
+
+pub fn SourceList.clear<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u => u.clear() }?
+}
+
+pub fn SourceList.load<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>, move items: Vec<T>) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    let batch: ChangeSet<ListChange<T>> = s.lock.with_lock { mut st =>
+        let count_before: u64 = st.items.len()
+        let u: ListUpdater<T> = ListUpdater { items: std.mem.take(mut st.items), changes: [] }
+        u.load(items.clone())
+        let new_count: u64 = u.items.len()
+        st.items = move u.items
+        commit_list_changes(s, mut st, count_before, new_count, move u.changes)
+    }?
+    if s.lock.take_release_request() { apply_list_deferred_resumes(s) }
+    clone_detached(batch)
+}
+
+pub fn SourceList.edit_diff_with<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+    next: [T],
+    mut ws: ListDiffWorkspace,
+    eq_fn: (T, T) -> bool,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u => u.edit_diff_with(next, mut ws, eq_fn) }?
+}
+
+pub fn SourceList.edit_diff_by<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+    next: [T],
+    eq_fn: (T, T) -> bool,
+) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u => u.edit_diff_by(next, eq_fn) }?
+}
+
+pub fn SourceList.edit_diff<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: SourceList<T>, next: [T]) -> ChangeSet<ListChange<T>> fails { CollectionError } {
+    s.edit { mut u => u.edit_diff(next) }?
+}
+
+/// Linear guard holding back SourceList change publication until resume() or close().
+pub linear struct ListNotificationSuspension<T> {
+    priv source: SourceList<T>
+}
+
+pub fn SourceList.suspend_notifications<T: std.Clone + std.Portable>(s: SourceList<T>) -> ListNotificationSuspension<T> fails { CollectionError } {
+    s.lock.with_lock { mut st =>
+        st.suspend_depth = std.u64.saturating_add(st.suspend_depth, 1)
+    }?
+    ListNotificationSuspension { source: s.share() }
+}
+
+priv fn resume_list_source<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) fails { CollectionError } {
+    let locked_res: Result<(), CollectionError> = try {
+        s.lock.with_lock { mut st =>
+            if st.suspend_depth == 0 {
+                return
+            }
+            st.suspend_depth -= 1
+            if st.suspend_depth == 0 && !st.suspended.is_empty() {
+                let ver: u64 = st.version
+                let segments: Vec<VersionSegment<ListChange<T>>> = std.mem.take(mut st.suspended)
+                let versioned: VersionedChangeSet<ListChange<T>> = VersionedChangeSet.segmented(move segments, ver)
+                if s.preview.has_subscribers() {
+                    s.preview.push(versioned.change_set.clone())
+                }
+                if s.changes.has_subscribers() {
+                    s.changes.push(move versioned)
+                }
+            }
+        }?
+    }
+    match locked_res {
+        .Ok(_) => {}
+        .Err(.NestedUpdate) | .Err(.Contended) => {
+            let _p: u64 = s.pending_resumes.with { p => p.value.fetch_add(1, .SeqCst) }
+            s.lock.request_release()
+            apply_list_deferred_resumes(s)
+        }
+        .Err(err) => fail err
+    }
+}
+
+/// Resumes notifications and publishes held suspended edits as one segmented batch if this was the last guard.
+pub fn ListNotificationSuspension.resume<T: std.Clone + std.Portable + std.Storable>(move g: ListNotificationSuspension<T>) fails { CollectionError } {
+    let ListNotificationSuspension { source } = g
+    let res: Result<(), CollectionError> = try { resume_list_source(source)? }
+    source.close()
+    res?
+}
+
+/// Best-effort close equivalent to resume() for cleanup paths.
+pub fn ListNotificationSuspension.close<T: std.Clone + std.Portable + std.Storable>(move g: ListNotificationSuspension<T>) {
+    let ListNotificationSuspension { source } = g
+    let _res: Result<(), CollectionError> = try { resume_list_source(source)? }
+    source.close()
+}
+
+/// Pull-based connection receiving a snapshot AddRange followed by live delta batches.
+/// Checks atomic sub_pending before touching the mailbox (Trap 3) and moves batches zero-copy (Trap 1).
+pub linear struct ListConnection<T> {
+    priv mailbox: DeliveryMailbox<VersionedChangeSet<ListChange<T>>>
+    priv snapshot: Option<ChangeSet<ListChange<T>>>
+    priv snapshot_version: u64
+    priv disposed: bool
+}
+
+pub fn ListConnection.snapshot_version<T: std.Portable>(c: ListConnection<T>) -> u64 {
+    c.snapshot_version
+}
+
+pub fn ListConnection.close<T: std.Portable>(move c: ListConnection<T>) {
+    let ListConnection { mailbox, snapshot: _s, snapshot_version: _v, disposed: _d } = c
+    mailbox.close()
+}
+
+/// Pull-based stream of live list batches only (no initial snapshot).
+pub linear struct ListChangesPipe<T> {
+    priv mailbox: DeliveryMailbox<VersionedChangeSet<ListChange<T>>>
+}
+
+pub fn ListChangesPipe.close<T: std.Portable>(move p: ListChangesPipe<T>) {
+    let ListChangesPipe { mailbox } = p
+    mailbox.close()
+}
+
+/// Pull-based stream of preview list batches emitted before changes().
+pub linear struct ListPreviewPipe<T> {
+    priv mailbox: DeliveryMailbox<ChangeSet<ListChange<T>>>
+}
+
+pub fn ListPreviewPipe.close<T: std.Portable>(move p: ListPreviewPipe<T>) {
+    let ListPreviewPipe { mailbox } = p
+    mailbox.close()
+}
+
+/// Subscribes for live batches BEFORE taking the snapshot so concurrent edits or suspensions
+/// never drop or duplicate a change.
+pub fn SourceList.connect<T: std.Clone + std.Portable + std.Storable>(s: SourceList<T>) -> ListConnection<T> fails { CollectionError } {
+    let mailbox: DeliveryMailbox<VersionedChangeSet<ListChange<T>>> = s.changes.subscribe()
+    let snap_res: Result<(Vec<T>, u64), CollectionError> = try {
+        s.lock.with_lock { mut st =>
+            let n: u64 = st.items.len()
+            let copy: Vec<T> = Vec.with_capacity<T>(n)
+            for i in 0..n {
+                copy.push(clone_detached(st.items[i]))
+            }
+            (move copy, st.version)
+        }?
+    }
+    let (items, ver) = match move snap_res {
+        .Ok(pair) => move pair
+        .Err(err) => {
+            mailbox.close()
+            fail err
+        }
+    }
+    let snap_opt: Option<ChangeSet<ListChange<T>>> = if items.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new([.AddRange { index: 0, items: move items }], ver))
+    }
+    ListConnection {
+        mailbox: move mailbox,
+        snapshot: move snap_opt,
+        snapshot_version: ver,
+        disposed: false,
+    }
+}
+
+/// Test-hooked connect() allowing deterministic interleaving right after subscribe and right after snapshot.
+pub fn SourceList.connect_with_hooks<T: std.Clone + std.Portable + std.Storable>(
+    s: SourceList<T>,
+    after_subscribe: () -> (),
+    after_snapshot: () -> (),
+) -> ListConnection<T> fails { CollectionError } {
+    let mailbox: DeliveryMailbox<VersionedChangeSet<ListChange<T>>> = s.changes.subscribe()
+    after_subscribe()
+    let snap_res: Result<(Vec<T>, u64), CollectionError> = try {
+        s.lock.with_lock { mut st =>
+            let n: u64 = st.items.len()
+            let copy: Vec<T> = Vec.with_capacity<T>(n)
+            for i in 0..n {
+                copy.push(clone_detached(st.items[i]))
+            }
+            (move copy, st.version)
+        }?
+    }
+    let (items, ver) = match move snap_res {
+        .Ok(pair) => move pair
+        .Err(err) => {
+            mailbox.close()
+            fail err
+        }
+    }
+    after_snapshot()
+    let snap_opt: Option<ChangeSet<ListChange<T>>> = if items.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new([.AddRange { index: 0, items: move items }], ver))
+    }
+    ListConnection {
+        mailbox: move mailbox,
+        snapshot: move snap_opt,
+        snapshot_version: ver,
+        disposed: false,
+    }
+}
+
+pub fn SourceList.changes<T: std.Portable>(s: SourceList<T>) -> ListChangesPipe<T> {
+    ListChangesPipe { mailbox: s.changes.subscribe() }
+}
+
+pub fn SourceList.preview<T: std.Portable>(s: SourceList<T>) -> ListPreviewPipe<T> {
+    ListPreviewPipe { mailbox: s.preview.subscribe() }
+}
+
+pub fn SourceList.count_changed<T: std.Portable>(s: SourceList<T>) -> CountChangedPipe fails { CollectionError } {
+    let mailbox: DeliveryMailbox<VersionedCount> = s.count_changed.subscribe()
+    let snap_res: Result<(u64, u64), CollectionError> = try {
+        s.lock.with_lock { mut st =>
+            (st.version, st.items.len())
+        }?
+    }
+    let (ver, count) = match snap_res {
+        .Ok(pair) => pair
+        .Err(err) => {
+            mailbox.close()
+            fail err
+        }
+    }
+    CountChangedPipe.new(move mailbox, ver, count)
+}

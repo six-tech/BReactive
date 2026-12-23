@@ -1,0 +1,1266 @@
+namespace breactive
+
+// ============================================================================
+// Functors & Helpers
+// ============================================================================
+
+@derive(Copy)
+priv struct MulBy {
+    factor: u64
+}
+
+impl ComputedMapper<u64, u64> for MulBy {
+    fn map_value(s: MulBy, item: u64) -> u64 {
+        item * s.factor
+    }
+}
+
+@derive(Copy)
+priv struct DivBy10 {}
+
+impl ComputedMapper<u64, u64> for DivBy10 {
+    fn map_value(_s: DivBy10, item: u64) -> u64 {
+        item / 10
+    }
+}
+
+@derive(Copy)
+priv struct Mod2 {}
+
+impl ComputedMapper<u64, u64> for Mod2 {
+    fn map_value(_s: Mod2, item: u64) -> u64 {
+        item % 2
+    }
+}
+
+@derive(Copy)
+priv struct AddOne {}
+
+impl ComputedMapper<u64, u64> for AddOne {
+    fn map_value(_s: AddOne, item: u64) -> u64 {
+        item + 1
+    }
+}
+
+@derive(Copy)
+priv struct NegI64 {}
+
+impl ComputedMapper<i64, i64> for NegI64 {
+    fn map_value(_s: NegI64, item: i64) -> i64 {
+        0 - item
+    }
+}
+
+@derive(Copy)
+priv struct MulI64 {
+    factor: i64
+}
+
+impl ComputedMapper<i64, i64> for MulI64 {
+    fn map_value(s: MulI64, item: i64) -> i64 {
+        item * s.factor
+    }
+}
+
+@derive(Copy)
+priv struct MakePair {}
+
+impl Combiner2<u64, u64, (u64, u64)> for MakePair {
+    fn combine(_s: MakePair, a: u64, b: u64) -> (u64, u64) {
+        (a, b)
+    }
+}
+
+@derive(Copy)
+priv struct AddU64 {}
+
+impl Combiner2<u64, u64, u64> for AddU64 {
+    fn combine(_s: AddU64, a: u64, b: u64) -> u64 {
+        a + b
+    }
+}
+
+@derive(Copy)
+priv struct MakeTripleI64 {}
+
+impl Combiner3<i64, i64, i64, (i64, i64, i64)> for MakeTripleI64 {
+    fn combine(_s: MakeTripleI64, a: i64, b: i64, c: i64) -> (i64, i64, i64) {
+        (a, b, c)
+    }
+}
+
+@derive(Copy)
+priv struct IncUpdater {}
+
+impl SignalUpdater<u64> for IncUpdater {
+    fn update_item(_s: IncUpdater, mut value: u64) {
+        value += 1
+    }
+}
+
+@derive(Copy)
+priv struct FallibleInc {
+    reject: bool
+}
+
+impl FallibleSignalUpdater<u64, ReactiveError> for FallibleInc {
+    fn try_update_item(s: FallibleInc, mut value: u64) -> Result<(), ReactiveError> {
+        value += 99
+        if s.reject {
+            .Err(.External("rejected"))
+        } else {
+            .Ok(())
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DoubleReader {}
+
+impl SignalReader<u64, u64> for DoubleReader {
+    fn read_item(_s: DoubleReader, value: u64) -> u64 {
+        value * 2
+    }
+}
+
+priv struct CollectEffect {
+    sink: Shared<Mutex<Vec<u64>>>
+}
+
+impl EffectHandler<u64> for CollectEffect {
+    fn on_value(s: CollectEffect, value: u64) {
+        Shared.with_mutex(s.sink) { mut v => v.push(value) }
+    }
+}
+
+priv struct ScalarNonCopy {
+    items: Vec<u64>
+    code: u64
+}
+
+priv fn fn_double(x: u64) -> u64 { x * 2 }
+priv fn fn_add_pair(a: u64, b: u64) -> u64 { a + b }
+priv fn fn_join_names(a: str, b: str) -> str { "$a $b" }
+priv fn fn_same_mod2(a: u64, b: u64) -> bool { (a % 2) == (b % 2) }
+
+priv fn sig_writer_worker(move sig: Signal<u64>, barrier: std.sync.Barrier, steps: u64) {
+    let _leader: bool = barrier.wait()
+    for _i in 0..steps {
+        let _ch: SignalChange<u64> = sig.update_with(IncUpdater {})
+    }
+    Signal.close(move sig)
+}
+
+priv fn sig_equal_set_worker(move sig: Signal<u64>, barrier: std.sync.Barrier, move out: Shared<Mutex<u64>>) {
+    let _leader: bool = barrier.wait()
+    if sig.set(1u64) is .Some(ch) {
+        assert_eq_u64(ch.version, 1)
+        Shared.with_mutex(out) { mut c => c += 1 }
+    }
+    Signal.close(move sig)
+    Shared.release_mutex(move out)
+}
+
+priv fn bus_emitter_worker(move bus: EventBus<u64>, barrier: std.sync.Barrier, emitter: u64, steps: u64) {
+    let _leader: bool = barrier.wait()
+    for step in 0..steps {
+        bus.emit(emitter * 10_000 + step)
+    }
+    EventBus.close(move bus)
+}
+
+priv fn dispose_bag_worker(move bag: DisposeBag, move count: Shared<std.sync.CachePadded<Atomic<u64>>>, barrier: std.sync.Barrier) {
+    let _leader: bool = barrier.wait()
+    bag.add(Subscription.from_counter(count.share()))
+    Shared.release(move count)
+    DisposeBag.close(move bag)
+}
+
+priv fn activator_join_worker(
+    move act: ViewModelActivator,
+    barrier: std.sync.Barrier,
+    move results: std.sync.Sink<ActivationToken>,
+) {
+    let _leader: bool = barrier.wait()
+    let tok: ActivationToken = act.activate()
+    match results.try_send(move tok) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => ActivationToken.dispose(move item)
+        .Err(.Closed { item }) => ActivationToken.dispose(move item)
+    }
+    std.sync.Sink.release(move results)
+    ViewModelActivator.close(move act)
+}
+
+priv fn run_sig_equal_set_worker(
+    s_ch: std.sync.Channel<Signal<u64>>,
+    barrier: std.sync.Barrier,
+    c_ch: std.sync.Channel<Shared<Mutex<u64>>>,
+) {
+    match s_ch.try_recv() {
+        .Ok(s) => {
+            match c_ch.try_recv() {
+                .Ok(c) => sig_equal_set_worker(move s, barrier, move c)
+                .Err(_) => Signal.close(move s)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn run_sig_writer_worker(
+    s_ch: std.sync.Channel<Signal<u64>>,
+    barrier: std.sync.Barrier,
+    steps: u64,
+) {
+    match s_ch.try_recv() {
+        .Ok(s) => sig_writer_worker(move s, barrier, steps)
+        .Err(_) => {}
+    }
+}
+
+priv fn run_bus_emitter_worker(
+    b_ch: std.sync.Channel<EventBus<u64>>,
+    barrier: std.sync.Barrier,
+    emitter: u64,
+    steps: u64,
+) {
+    match b_ch.try_recv() {
+        .Ok(b) => bus_emitter_worker(move b, barrier, emitter, steps)
+        .Err(_) => {}
+    }
+}
+
+priv fn run_dispose_bag_worker(
+    b_ch: std.sync.Channel<DisposeBag>,
+    c_ch: std.sync.Channel<Shared<std.sync.CachePadded<Atomic<u64>>>>,
+    barrier: std.sync.Barrier,
+) {
+    match b_ch.try_recv() {
+        .Ok(b) => {
+            match c_ch.try_recv() {
+                .Ok(c) => dispose_bag_worker(move b, move c, barrier)
+                .Err(_) => DisposeBag.close(move b)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn run_activator_join_worker(
+    a_ch: std.sync.Channel<ViewModelActivator>,
+    barrier: std.sync.Barrier,
+    k_ch: std.sync.Channel<std.sync.Sink<ActivationToken>>,
+) {
+    match a_ch.try_recv() {
+        .Ok(a) => {
+            match k_ch.try_recv() {
+                .Ok(k) => activator_join_worker(move a, barrier, move k)
+                .Err(_) => ViewModelActivator.close(move a)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+// ============================================================================
+// Signal & ReadSignal tests (REQ-05)
+// ============================================================================
+
+test "scalar: Signal values emits baseline then distinct updates" {
+    let sig: Signal<str> = Signal.new("alpha")
+    let vs: SignalValueStream<str> = sig.values()
+    assert sig.set("alpha") is .None
+    assert_eq_u64(sig.version(), 0)
+    assert sig.set_if_changed("beta") is .Some(_)
+    assert_eq_u64(sig.version(), 1)
+    let seen: Vec<str> = []
+    assert_eq_u64(vs.drain_into(mut seen), 2)
+    assert_eq_str(seen[0], "alpha")
+    assert_eq_str(seen[1], "beta")
+    SignalValueStream.close(move vs)
+    Signal.close(move sig)
+}
+
+test "scalar: Signal changes emits previous, current, and version starting at 1" {
+    let sig: Signal<u64> = Signal.new(1u64)
+    let cs: SignalChangeStream<u64> = sig.changes()
+    let _c1: SignalChange<u64> = sig.replace(2u64)
+    let _c2: SignalChange<u64> = sig.replace(3u64)
+    let list: Vec<SignalChange<u64>> = []
+    assert_eq_u64(cs.drain_into(mut list), 2)
+    assert_eq_u64(list[0].previous, 1)
+    assert_eq_u64(list[0].current, 2)
+    assert_eq_u64(list[0].version, 1)
+    assert_eq_u64(list[1].previous, 2)
+    assert_eq_u64(list[1].current, 3)
+    assert_eq_u64(list[1].version, 2)
+    SignalChangeStream.close(move cs)
+    Signal.close(move sig)
+}
+
+test "scalar: Signal replace always publishes even when equal" {
+    let sig: Signal<u64> = Signal.new(5u64)
+    let cs: SignalChangeStream<u64> = sig.changes()
+    let ch: SignalChange<u64> = sig.replace(5u64)
+    assert_eq_u64(ch.previous, 5)
+    assert_eq_u64(ch.current, 5)
+    assert_eq_u64(ch.version, 1)
+    assert_true(cs.has_pending())
+    assert cs.pop() is .Some(got) && got.version == 1
+    SignalChangeStream.close(move cs)
+    Signal.close(move sig)
+}
+
+test "scalar: Signal set_by suppresses equal values by custom equality" {
+    let sig: Signal<u64> = Signal.new(2u64)
+    assert sig.set_by(4u64, fn_same_mod2) is .None
+    assert_eq_u64(sig.version(), 0)
+    assert sig.set_by(5u64, fn_same_mod2) is .Some(ch) && ch.current == 5 && ch.version == 1
+    Signal.close(move sig)
+}
+
+test "scalar: Signal read, read_with, try_read, and ReadSignal share/close" {
+    let sig: Signal<u64> = Signal.new(7u64)
+    let ro: ReadSignal<u64> = sig.read_only()
+    assert_eq_u64(sig.read { v => v + 3 }, 10)
+    assert_eq_u64(sig.read_with(DoubleReader {}), 14)
+    assert_eq_u64(ro.try_read { v => v * 3 } ?? 0, 21)
+    assert_eq_u64(ro.get(), 7)
+    assert_eq_u64(ro.try_get() ?? 0, 7)
+    assert_eq_u64(ro.version(), 0)
+    let ro2: ReadSignal<u64> = ro.share()
+    let _c: Option<SignalChange<u64>> = sig.set(8u64)
+    assert_eq_u64(ro2.get(), 8)
+    ReadSignal.close(move ro2)
+    ReadSignal.close(move ro)
+    Signal.close(move sig)
+}
+
+test "scalar: Signal update and try_update rollback cleanly on Err" {
+    let sig: Signal<u64> = Signal.new(10u64)
+    let cs: SignalChangeStream<u64> = sig.changes()
+    let failed: Result<SignalChange<u64>, ReactiveError> = sig.try_update { mut v =>
+        v = 999
+        .Err(.External("boom"))
+    }
+    assert failed is .Err(_)
+    assert_eq_u64(sig.get(), 10)
+    assert_eq_u64(sig.version(), 0)
+    assert_false(cs.has_pending())
+
+    let failed2: Result<SignalChange<u64>, ReactiveError> = sig.try_update_with(FallibleInc { reject: true })
+    assert failed2 is .Err(_)
+    assert_eq_u64(sig.get(), 10)
+    assert_eq_u64(sig.version(), 0)
+
+    let ok_res: Result<SignalChange<u64>, ReactiveError> = sig.try_update_with(FallibleInc { reject: false })
+    assert ok_res is .Ok(ch) && ch.previous == 10 && ch.current == 109 && ch.version == 1
+    assert_eq_u64(sig.get(), 109)
+    let _u: SignalChange<u64> = sig.update { mut v => v += 1 }
+    assert_eq_u64(sig.get(), 110)
+    assert_eq_u64(sig.version(), 2)
+    SignalChangeStream.close(move cs)
+    Signal.close(move sig)
+}
+
+test "scalar: Signal values delivers snapshot before re-entrant write" {
+    let sig: Signal<u64> = Signal.new(1u64)
+    let vs: SignalValueStream<u64> = sig.values()
+    let seen: Vec<u64> = []
+    let _n: u64 = vs.drain_with { v =>
+        seen.push(v)
+        if v == 1 {
+            let _ch: SignalChange<u64> = sig.replace(2u64)
+        }
+    }
+    let _n2: u64 = vs.drain_with { v => seen.push(v) }
+    assert_eq_u64(seen.len(), 2)
+    assert_eq_u64(seen[0], 1)
+    assert_eq_u64(seen[1], 2)
+    SignalValueStream.close(move vs)
+    Signal.close(move sig)
+}
+
+test "scalar: Signal concurrent equal sets commit exactly once" {
+    provide { std.tasks.PoolTasks } {
+        let sig: Signal<u64> = Signal.new(0u64)
+        let commits: Shared<Mutex<u64>> = Shared.new_mutex(0u64)
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2)
+        let s_ch: std.sync.Channel<Signal<u64>> = std.sync.Channel.new<Signal<u64>>(2)
+        let c_ch: std.sync.Channel<Shared<Mutex<u64>>> = std.sync.Channel.new<Shared<Mutex<u64>>>(2)
+        let s_sink: std.sync.Sink<Signal<u64>> = s_ch.sink()
+        let c_sink: std.sync.Sink<Shared<Mutex<u64>>> = c_ch.sink()
+        for _i in 0..2u64 {
+            match s_sink.try_send(sig.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Signal.close(move item)
+                .Err(.Closed { item }) => Signal.close(move item)
+            }
+            match c_sink.try_send(commits.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Shared.release_mutex(move item)
+                .Err(.Closed { item }) => Shared.release_mutex(move item)
+            }
+        }
+        std.sync.Sink.release(move s_sink)
+        std.sync.Sink.release(move c_sink)
+        scope {
+            let t0 = fork { run_sig_equal_set_worker(s_ch, barrier, c_ch) }
+            let t1 = fork { run_sig_equal_set_worker(s_ch, barrier, c_ch) }
+            t0.join_ok()
+            t1.join_ok()
+        }
+        std.sync.Channel.close_drain(move s_ch) { move item => Signal.close(move item) }
+        std.sync.Channel.close_drain(move c_ch) { move item => Shared.release_mutex(move item) }
+        assert_eq_u64(Shared.with_mutex(commits) { mut n => n }, 1)
+        assert_eq_u64(sig.get(), 1)
+        assert_eq_u64(sig.version(), 1)
+        Shared.release_mutex(move commits)
+        Signal.close(move sig)
+    }
+}
+
+test "scalar: Signal concurrent writers deliver strictly increasing versions" {
+    provide { std.tasks.PoolTasks } {
+        let sig: Signal<u64> = Signal.new(0u64)
+        let cs1: SignalChangeStream<u64> = sig.changes()
+        let cs2: SignalChangeStream<u64> = sig.changes()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(4)
+        let s_ch: std.sync.Channel<Signal<u64>> = std.sync.Channel.new<Signal<u64>>(4)
+        let s_sink: std.sync.Sink<Signal<u64>> = s_ch.sink()
+        for _i in 0..4u64 {
+            match s_sink.try_send(sig.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Signal.close(move item)
+                .Err(.Closed { item }) => Signal.close(move item)
+            }
+        }
+        std.sync.Sink.release(move s_sink)
+        scope {
+            let t0 = fork { run_sig_writer_worker(s_ch, barrier, 25) }
+            let t1 = fork { run_sig_writer_worker(s_ch, barrier, 25) }
+            let t2 = fork { run_sig_writer_worker(s_ch, barrier, 25) }
+            let t3 = fork { run_sig_writer_worker(s_ch, barrier, 25) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        std.sync.Channel.close_drain(move s_ch) { move item => Signal.close(move item) }
+        let final_ver: u64 = sig.version()
+        let final_val: u64 = sig.get()
+        assert_eq_u64(final_ver, 100)
+        assert_eq_u64(final_val, 100)
+        let list1: Vec<SignalChange<u64>> = []
+        let list2: Vec<SignalChange<u64>> = []
+        assert_eq_u64(cs1.drain_into(mut list1), 100)
+        assert_eq_u64(cs2.drain_into(mut list2), 100)
+        for i in 1..100u64 {
+            assert_true(list1[i - 1].version < list1[i].version)
+            assert_true(list2[i - 1].version < list2[i].version)
+        }
+        assert_eq_u64(list1[99].version, final_ver)
+        assert_eq_u64(list2[99].current, final_val)
+        SignalChangeStream.close(move cs1)
+        SignalChangeStream.close(move cs2)
+        Signal.close(move sig)
+    }
+}
+
+// ============================================================================
+// Computed tests (REQ-06)
+// ============================================================================
+
+priv fn expect_u64(r: Result<u64, ReactiveError>) -> u64 {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn expect_str(move r: Result<str, ReactiveError>) -> str {
+    match move r {
+        .Ok(v) => move v
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn expect_pair(r: Result<(u64, u64), ReactiveError>) -> (u64, u64) {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            (0, 0)
+        }
+    }
+}
+
+priv fn expect_triple_i64(r: Result<(i64, i64, i64), ReactiveError>) -> (i64, i64, i64) {
+    match r {
+        .Ok(v) => v
+        .Err(_) => {
+            assert false
+            (0, 0, 0)
+        }
+    }
+}
+
+priv fn expect_cmd_ok(r: Result<(), CommandError>) {
+    match r {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+}
+
+test "scalar: Computed1 derive_fn and Trap 3 O(1) epoch fast path" {
+    let ep: ReactiveEpoch = ReactiveEpoch.new()
+    let a: Signal<u64> = Signal.new_in(ep.share(), 3u64)
+    let doubled = derive_u64_fn(a.read_only(), fn_double)
+    assert_eq_u64(expect_u64(try { doubled.get()? }), 6)
+    assert_true(doubled.is_verified_fresh())
+    assert_eq_u64(ep.load(), 0)
+    // Repeated reads stay on fast path with epoch unchanged
+    assert_eq_u64(expect_u64(try { doubled.get()? }), 6)
+    assert_true(doubled.is_verified_fresh())
+    let _c: Option<SignalChange<u64>> = a.set(7u64)
+    assert_false(doubled.is_verified_fresh())
+    assert_eq_u64(expect_u64(try { doubled.get()? }), 14)
+    assert_true(doubled.is_verified_fresh())
+    Computed1.close(move doubled)
+    Signal.close(move a)
+    ReactiveEpoch.close(move ep)
+}
+
+test "scalar: Computed1 derive_distinct suppresses equal derived outputs" {
+    let a: Signal<u64> = Signal.new(1u64)
+    let tens = Computed1.new_distinct(a.read_only(), DivBy10 {})
+    let cs: SignalChangeStream<u64> = tens.changes()
+    let _c1: Option<SignalChange<u64>> = a.set(2u64)
+    let _v1: u64 = expect_u64(try { tens.get()? })
+    let _c2: Option<SignalChange<u64>> = a.set(3u64)
+    let _v2: u64 = expect_u64(try { tens.get()? })
+    let _c3: Option<SignalChange<u64>> = a.set(15u64)
+    let _v3: u64 = expect_u64(try { tens.get()? })
+    let _c4: Option<SignalChange<u64>> = a.set(17u64)
+    let _v4: u64 = expect_u64(try { tens.get()? })
+    let _c5: Option<SignalChange<u64>> = a.set(4u64)
+    let _v5: u64 = expect_u64(try { tens.get()? })
+    let seen: Vec<SignalChange<u64>> = []
+    assert_eq_u64(cs.drain_into(mut seen), 2)
+    assert_eq_u64(seen[0].current, 1)
+    assert_eq_u64(seen[1].current, 0)
+    SignalChangeStream.close(move cs)
+    Computed1.close(move tens)
+    Signal.close(move a)
+}
+
+test "scalar: Computed2 diamond publishes one consistent pair per write" {
+    let ep: ReactiveEpoch = ReactiveEpoch.new()
+    let a: Signal<u64> = Signal.new_in(ep.share(), 0u64)
+    let b = Computed1.new(a.read_only(), MulBy { factor: 10 })
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    watches.push_linear(EpochWatch.new(ep.share(), std.u64.MAX))
+    let c_res: Result<Computed2<ReadSignal<u64>, Computed1<u64, u64, MulBy>, u64, u64, (u64, u64), MakePair>, ReactiveError> = try {
+        let node: Computed2<ReadSignal<u64>, Computed1<u64, u64, MulBy>, u64, u64, (u64, u64), MakePair> = Computed2.from_diamond_1(a.read_only(), b, move watches, ep.share(), MakePair {})?
+        node
+    }
+    let .Ok(c) = c_res else {
+        assert false
+        Signal.close(move a)
+        ReactiveEpoch.close(move ep)
+        return
+    }
+    let cs: SignalChangeStream<(u64, u64)> = c.changes()
+    for val in 1..=5u64 {
+        let _ch: Option<SignalChange<u64>> = a.set(val)
+        let pair: (u64, u64) = expect_pair(try { c.get()? })
+        assert_eq_u64(pair.0, val)
+        assert_eq_u64(pair.1, val * 10)
+    }
+    let out: Vec<SignalChange<(u64, u64)>> = []
+    assert_eq_u64(cs.drain_into(mut out), 5)
+    for i in 0..5u64 {
+        let expected: u64 = i + 1
+        assert_eq_u64(out[i].current.0, expected)
+        assert_eq_u64(out[i].current.1, expected * 10)
+    }
+    SignalChangeStream.close(move cs)
+    Computed2.close_diamond_1(move c)
+    Signal.close(move a)
+    ReactiveEpoch.close(move ep)
+}
+
+test "scalar: Computed2 combining a signal with itself never mixes versions" {
+    let a: Signal<u64> = Signal.new(1u64)
+    let sum = combine2_u64_fn(a.read_only(), a.read_only(), fn_add_pair)
+    let cs: SignalChangeStream<u64> = sum.changes()
+    let _c1: Option<SignalChange<u64>> = a.set(2u64)
+    assert_eq_u64(expect_u64(try { sum.get()? }), 4)
+    let _c2: Option<SignalChange<u64>> = a.set(5u64)
+    assert_eq_u64(expect_u64(try { sum.get()? }), 10)
+    let out: Vec<SignalChange<u64>> = []
+    assert_eq_u64(cs.drain_into(mut out), 2)
+    assert_eq_u64(out[0].current, 4)
+    assert_eq_u64(out[1].current, 10)
+    SignalChangeStream.close(move cs)
+    Computed2.close_signals(move sum)
+    Signal.close(move a)
+}
+
+test "scalar: Computed2 combine2_str_fn handles strings across separate epochs" {
+    let first: Signal<str> = Signal.new("Ada")
+    let last: Signal<str> = Signal.new("Lovelace")
+    let full = combine2_str_fn(first.read_only(), last.read_only(), fn_join_names)
+    assert_eq_str(expect_str(try { full.get()? }), "Ada Lovelace")
+    let _c1: Option<SignalChange<str>> = first.set("Grace")
+    let _c2: Option<SignalChange<str>> = last.set("Hopper")
+    assert_eq_str(expect_str(try { full.get()? }), "Grace Hopper")
+    Computed2.close_signals(move full)
+    Signal.close(move first)
+    Signal.close(move last)
+}
+
+test "scalar: Computed3 tracks three independent signals" {
+    let a: Signal<i64> = Signal.new(1i64)
+    let b: Signal<i64> = Signal.new(100i64)
+    let c: Signal<i64> = Signal.new(-100i64)
+    let all = Computed3.from_signals(a.read_only(), b.read_only(), c.read_only(), MakeTripleI64 {})
+    let v0: (i64, i64, i64) = expect_triple_i64(try { all.get()? })
+    assert_eq_i64(v0.0, 1)
+    assert_eq_i64(v0.1, 100)
+    assert_eq_i64(v0.2, -100)
+    let _c1: Option<SignalChange<i64>> = a.set(2i64)
+    let _c2: Option<SignalChange<i64>> = b.set(200i64)
+    let _c3: Option<SignalChange<i64>> = c.set(-200i64)
+    let v1: (i64, i64, i64) = expect_triple_i64(try { all.get()? })
+    assert_eq_i64(v1.0, 2)
+    assert_eq_i64(v1.1, 200)
+    assert_eq_i64(v1.2, -200)
+    Computed3.close_signals(move all)
+    Signal.close(move a)
+    Signal.close(move b)
+    Signal.close(move c)
+}
+
+test "scalar: Computed1 derive_distinct inside diamond stays glitch-free" {
+    let ep: ReactiveEpoch = ReactiveEpoch.new()
+    let a: Signal<u64> = Signal.new_in(ep.share(), 1u64)
+    let parity = Computed1.new_distinct(a.read_only(), Mod2 {})
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    watches.push_linear(EpochWatch.new(ep.share(), std.u64.MAX))
+    let both_res: Result<Computed2<ReadSignal<u64>, Computed1<u64, u64, Mod2>, u64, u64, (u64, u64), MakePair>, ReactiveError> = try {
+        let node: Computed2<ReadSignal<u64>, Computed1<u64, u64, Mod2>, u64, u64, (u64, u64), MakePair> = Computed2.from_diamond_1(a.read_only(), parity, move watches, ep.share(), MakePair {})?
+        node
+    }
+    let .Ok(both) = both_res else {
+        assert false
+        Signal.close(move a)
+        ReactiveEpoch.close(move ep)
+        return
+    }
+    let _c1: Option<SignalChange<u64>> = a.set(3u64)
+    let p1: (u64, u64) = expect_pair(try { both.get()? })
+    assert_eq_u64(p1.0, 3)
+    assert_eq_u64(p1.1, 1)
+    let _c2: Option<SignalChange<u64>> = a.set(4u64)
+    let p2: (u64, u64) = expect_pair(try { both.get()? })
+    assert_eq_u64(p2.0, 4)
+    assert_eq_u64(p2.1, 0)
+    Computed2.close_diamond_1(move both)
+    Signal.close(move a)
+    ReactiveEpoch.close(move ep)
+}
+
+test "scalar: Computed explicit EvalStack detects self-read cycle and returns ReactiveError.Cycle" {
+    let a: Signal<u64> = Signal.new(1u64)
+    let c = Computed1.new(a.read_only(), MulBy { factor: 2 })
+    let _chg: Option<SignalChange<u64>> = a.set(2u64)
+    let stack: Vec<u64> = [c.id()]
+    let cyc1: bool = try {
+        let _v: VersionedValue<u64> = c.read_versioned_with_stack(mut stack)?
+        false
+    } catch {
+        ReactiveError.Cycle => true
+        ReactiveError.Poisoned => false
+        ReactiveError.Disposed => false
+        ReactiveError.External(_) => false
+    }
+    assert_true(cyc1)
+    // Also detect cycle through read_signal().read_versioned_checked
+    let ro: ReadSignal<u64> = c.read_signal()
+    let cyc2: bool = try {
+        let _v2: VersionedValue<u64> = ro.read_versioned_checked(stack)?
+        false
+    } catch {
+        ReactiveError.Cycle => true
+        ReactiveError.Poisoned => false
+        ReactiveError.Disposed => false
+        ReactiveError.External(_) => false
+    }
+    assert_true(cyc2)
+    ReadSignal.close(move ro)
+    Computed1.close(move c)
+    Signal.close(move a)
+}
+
+test "scalar: ComputedFromStream holds latest emitted value and detaches cleanly" {
+    let bus: EventBus<u64> = EventBus.new()
+    let es: EventStream<u64> = bus.stream()
+    let c: ComputedFromStream<u64> = ComputedFromStream.new(0u64, es.subscribe_raw())
+    EventStream.close(move es)
+    assert_eq_u64(c.get(), 0)
+    bus.emit(42u64)
+    bus.emit(99u64)
+    assert_eq_u64(c.get(), 99)
+    let ro: ReadSignal<u64> = c.read_signal()
+    assert_eq_u64(ro.get(), 99)
+    c.detach()
+    bus.emit(123u64)
+    assert_eq_u64(c.get(), 99)
+    ReadSignal.close(move ro)
+    ComputedFromStream.close(move c)
+    EventBus.close(move bus)
+}
+
+// ============================================================================
+// Effect tests (REQ-07)
+// ============================================================================
+
+test "scalar: Effect watches stream inline and via EffectHandler until disposed" {
+    let bus: EventBus<u64> = EventBus.new()
+    let es: EventStream<u64> = bus.stream()
+    let eff: Effect<u64> = Effect.watch(es.subscribe_raw())
+    EventStream.close(move es)
+    assert_true(eff.is_active())
+    let seen: Vec<u64> = []
+    bus.emit(10u64)
+    bus.emit(20u64)
+    assert_eq_u64(eff.drain { v => seen.push(v) }, 2)
+    assert_eq_u64(seen.len(), 2)
+    assert_eq_u64(seen[0], 10)
+    assert_eq_u64(seen[1], 20)
+
+    let sink: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([])
+    bus.emit(30u64)
+    let eff_handler: CollectEffect = CollectEffect { sink: sink.share() }
+    assert_eq_u64(eff.drain_with_handler(eff_handler), 1)
+    Shared.release_mutex(move eff_handler.sink)
+    assert_eq_u64(Shared.with_mutex(sink) { mut v => v[0] }, 30)
+    Shared.release_mutex(move sink)
+
+    assert_true(eff.stop())
+    assert_false(eff.is_active())
+    bus.emit(40u64)
+    assert_eq_u64(eff.drain { v => seen.push(v) }, 0)
+    Effect.dispose(move eff)
+    EventBus.close(move bus)
+}
+
+// ============================================================================
+// Command & AsyncCommand tests (REQ-07)
+// ============================================================================
+
+priv fn cmd_state_of(cmd: Command) -> CommandState {
+    let rs: ReadSignal<CommandState> = cmd.state()
+    let st: CommandState = rs.get()
+    ReadSignal.close(move rs)
+    st
+}
+
+priv fn acmd_state_of(cmd: AsyncCommand) -> CommandState {
+    let rs: ReadSignal<CommandState> = cmd.state()
+    let st: CommandState = rs.get()
+    ReadSignal.close(move rs)
+    st
+}
+
+priv fn cmd_exec_of(cmd: Command) -> bool {
+    let rs: ReadSignal<bool> = cmd.is_executing()
+    let ex: bool = rs.get()
+    ReadSignal.close(move rs)
+    ex
+}
+
+priv fn acmd_exec_of(cmd: AsyncCommand) -> bool {
+    let rs: ReadSignal<bool> = cmd.is_executing()
+    let ex: bool = rs.get()
+    ReadSignal.close(move rs)
+    ex
+}
+
+test "scalar: Command tracks state, can_execute gating, and disabled publishes nothing" {
+    let enabled: Signal<bool> = Signal.new(true)
+    let cmd: Command = Command.with_can_execute(enabled.read_only())
+    let st_rs: ReadSignal<CommandState> = cmd.state()
+    let st_stream: SignalChangeStream<CommandState> = st_rs.changes()
+    ReadSignal.close(move st_rs)
+    assert cmd_state_of(cmd) is .Idle
+    expect_cmd_ok(try { cmd.execute() { => .Ok(()) }? })
+    assert cmd_state_of(cmd) is .Succeeded
+    let _c: Option<SignalChange<bool>> = enabled.set(false)
+    let got_disabled: bool = try {
+        cmd.execute() { => .Ok(()) }?
+        false
+    } catch {
+        CommandError.Disabled => true
+        CommandError.Cancelled => false
+        CommandError.Failed(_) => false
+        CommandError.Reactive(_) => false
+    }
+    assert_true(got_disabled)
+    // Disabled call must not overwrite Succeeded
+    assert cmd_state_of(cmd) is .Succeeded
+    let changes: Vec<SignalChange<CommandState>> = []
+    assert_eq_u64(st_stream.drain_into(mut changes), 2)
+    assert changes[0].current is .Running
+    assert changes[1].current is .Succeeded
+    SignalChangeStream.close(move st_stream)
+    Command.close(move cmd)
+    Signal.close(move enabled)
+}
+
+test "scalar: Command failure publishes Failed state and propagates error" {
+    let cmd: Command = Command.new()
+    let got_err: bool = try {
+        cmd.execute() { => .Err(.Failed("bad input")) }?
+        false
+    } catch {
+        CommandError.Failed(msg) => msg == "bad input"
+        CommandError.Disabled => false
+        CommandError.Cancelled => false
+        CommandError.Reactive(_) => false
+    }
+    assert_true(got_err)
+    assert cmd_state_of(cmd) is .Failed(_)
+    assert_false(cmd_exec_of(cmd))
+    Command.close(move cmd)
+}
+
+test "scalar: AsyncCommand RejectConcurrent refuses overlap without side effects" {
+    let cmd: AsyncCommand = AsyncCommand.with_policy(AsyncCommand.new(), .RejectConcurrent)
+    assert cmd.execution_policy() is .RejectConcurrent
+    let t1_res: Result<CommandExecutionTicket, CommandError> = try { cmd.begin()? }
+    let .Ok(t1) = t1_res else {
+        assert false
+        AsyncCommand.close(move cmd)
+        return
+    }
+    assert acmd_state_of(cmd) is .Running
+    assert_true(acmd_exec_of(cmd))
+    let rejected: bool = try {
+        let t_bad: CommandExecutionTicket = cmd.begin()?
+        CommandExecutionTicket.cancel(move t_bad)
+        false
+    } catch {
+        CommandError.Disabled => true
+        CommandError.Cancelled => false
+        CommandError.Failed(_) => false
+        CommandError.Reactive(_) => false
+    }
+    assert_true(rejected)
+    CommandExecutionTicket.finish(move t1, .Ok(()))
+    assert acmd_state_of(cmd) is .Succeeded
+    assert_false(acmd_exec_of(cmd))
+    AsyncCommand.close(move cmd)
+}
+
+test "scalar: AsyncCommand CancelPrevious cancels previous execution token" {
+    let cmd: AsyncCommand = AsyncCommand.with_policy(AsyncCommand.new(), .CancelPrevious)
+    let t1_res: Result<CommandExecutionTicket, CommandError> = try { cmd.begin()? }
+    let .Ok(t1) = t1_res else {
+        assert false
+        AsyncCommand.close(move cmd)
+        return
+    }
+    assert_false(t1.is_cancelled())
+    let t2_res: Result<CommandExecutionTicket, CommandError> = try { cmd.begin()? }
+    let .Ok(t2) = t2_res else {
+        assert false
+        CommandExecutionTicket.cancel(move t1)
+        AsyncCommand.close(move cmd)
+        return
+    }
+    assert_true(t1.is_cancelled())
+    assert_false(t2.is_cancelled())
+    CommandExecutionTicket.finish(move t1, .Ok(()))
+    // Superseded execution must not overwrite Running
+    assert acmd_state_of(cmd) is .Running
+    assert_true(acmd_exec_of(cmd))
+    CommandExecutionTicket.finish(move t2, .Ok(()))
+    assert acmd_state_of(cmd) is .Succeeded
+    assert_false(acmd_exec_of(cmd))
+    AsyncCommand.close(move cmd)
+}
+
+test "scalar: AsyncCommand Concurrent only latest execution publishes terminal state" {
+    let cmd: AsyncCommand = AsyncCommand.new()
+    let t1_res: Result<CommandExecutionTicket, CommandError> = try { cmd.begin()? }
+    let .Ok(t1) = t1_res else {
+        assert false
+        AsyncCommand.close(move cmd)
+        return
+    }
+    let t2_res: Result<CommandExecutionTicket, CommandError> = try { cmd.begin()? }
+    let .Ok(t2) = t2_res else {
+        assert false
+        CommandExecutionTicket.cancel(move t1)
+        AsyncCommand.close(move cmd)
+        return
+    }
+    CommandExecutionTicket.finish(move t2, .Ok(()))
+    assert acmd_state_of(cmd) is .Succeeded
+    assert_true(acmd_exec_of(cmd))
+    CommandExecutionTicket.finish(move t1, .Err(.Failed("late")))
+    assert acmd_state_of(cmd) is .Succeeded
+    assert_false(acmd_exec_of(cmd))
+    AsyncCommand.close(move cmd)
+}
+
+test "scalar: AsyncCommand execute runs under std.tasks and reports cancellation" {
+    provide { std.tasks.PoolTasks } {
+        let cmd: AsyncCommand = AsyncCommand.new()
+        expect_cmd_ok(try { cmd.execute() { _tok => .Ok(()) }? })
+        assert acmd_state_of(cmd) is .Succeeded
+        let got_cancel: bool = try {
+            cmd.execute() { tok =>
+                tok.cancel()
+                .Ok(())
+            }?
+            false
+        } catch {
+            CommandError.Cancelled => true
+            CommandError.Disabled => false
+            CommandError.Failed(_) => false
+            CommandError.Reactive(_) => false
+        }
+        assert_true(got_cancel)
+        assert acmd_state_of(cmd) is .Cancelled
+        AsyncCommand.close(move cmd)
+    }
+}
+
+// ============================================================================
+// EventBus tests (REQ-07)
+// ============================================================================
+
+test "scalar: EventBus is non-replaying and delivers transient events in FIFO order" {
+    let bus: EventBus<u64> = EventBus.new()
+    bus.emit(999u64)
+    let m: EventMailbox<u64> = bus.subscribe()
+    assert_false(m.has_pending())
+    assert m.pop() is .None
+    bus.emit(10u64)
+    bus.emit(20u64)
+    assert_eq_u64(m.pop() ?? 0, 10)
+    assert_eq_u64(m.pop() ?? 0, 20)
+    assert m.pop() is .None
+    EventMailbox.close(move m)
+    EventBus.close(move bus)
+}
+
+test "scalar: EventBus emit_single supports non-Clone values on 1 subscriber" {
+    let bus: EventBus<ScalarNonCopy> = EventBus.new()
+    let m: EventMailbox<ScalarNonCopy> = bus.subscribe()
+    let ok_send: bool = bus.emit_single(ScalarNonCopy { items: [1, 2, 3], code: 55 }) catch {
+        CollectionError.Poisoned => false
+        CollectionError.MissingKey => false
+        CollectionError.IndexOutOfRange => false
+        CollectionError.NestedUpdate => false
+        CollectionError.Contended => false
+        CollectionError.Disposed => false
+    }
+    assert_true(ok_send)
+    let got: Option<ScalarNonCopy> = m.pop()
+    assert got is .Some(x) && x.code == 55 && x.items.len() == 3
+    EventMailbox.close(move m)
+    EventBus.close(move bus)
+}
+
+test "scalar: EventBus concurrent emitters preserve per-emitter order" {
+    provide { std.tasks.PoolTasks } {
+        let bus: EventBus<u64> = EventBus.new()
+        let m: EventMailbox<u64> = bus.subscribe()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(4)
+        let b_ch: std.sync.Channel<EventBus<u64>> = std.sync.Channel.new<EventBus<u64>>(4)
+        let b_sink: std.sync.Sink<EventBus<u64>> = b_ch.sink()
+        for _i in 0..4u64 {
+            match b_sink.try_send(bus.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => EventBus.close(move item)
+                .Err(.Closed { item }) => EventBus.close(move item)
+            }
+        }
+        std.sync.Sink.release(move b_sink)
+        scope {
+            let t0 = fork { run_bus_emitter_worker(b_ch, barrier, 0, 50) }
+            let t1 = fork { run_bus_emitter_worker(b_ch, barrier, 1, 50) }
+            let t2 = fork { run_bus_emitter_worker(b_ch, barrier, 2, 50) }
+            let t3 = fork { run_bus_emitter_worker(b_ch, barrier, 3, 50) }
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        std.sync.Channel.close_drain(move b_ch) { move item => EventBus.close(move item) }
+        let delivered: Vec<u64> = []
+        assert_eq_u64(m.drain_into(mut delivered), 200)
+        for emitter in 0..4u64 {
+            let expected: u64 = 0
+            for val in delivered {
+                if val / 10_000 == emitter {
+                    assert_eq_u64(val, emitter * 10_000 + expected)
+                    expected += 1
+                }
+            }
+            assert_eq_u64(expected, 50)
+        }
+        EventMailbox.close(move m)
+        EventBus.close(move bus)
+    }
+}
+
+// ============================================================================
+// DisposeBag & ViewModelActivator tests (REQ-07)
+// ============================================================================
+
+test "scalar: DisposeBag disposes once and rejects post-dispose adds outside lock" {
+    let bag: DisposeBag = DisposeBag.new()
+    let count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    bag.add(Subscription.from_counter(count.share()))
+    assert_eq_u64(bag.len(), 1)
+    bag.dispose()
+    bag.dispose()
+    assert_true(bag.is_disposed())
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 1)
+    // Post-dispose add disposes immediately
+    bag.add(Subscription.from_counter(count.share()))
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 2)
+    // clear() keeps bag usable when not disposed
+    let bag2: DisposeBag = DisposeBag.new()
+    bag2.add(Subscription.from_counter(count.share()))
+    bag2.clear()
+    assert_eq_u64(bag2.len(), 0)
+    assert_false(bag2.is_disposed())
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 3)
+    DisposeBag.close(move bag2)
+    DisposeBag.close(move bag)
+    Shared.release(move count)
+}
+
+test "scalar: DisposeBag concurrent add and dispose disposes every subscription once" {
+    provide { std.tasks.PoolTasks } {
+        let bag: DisposeBag = DisposeBag.new()
+        let count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(5)
+        let b_ch: std.sync.Channel<DisposeBag> = std.sync.Channel.new<DisposeBag>(4)
+        let c_ch: std.sync.Channel<Shared<std.sync.CachePadded<Atomic<u64>>>> = std.sync.Channel.new<Shared<std.sync.CachePadded<Atomic<u64>>>>(4)
+        let b_sink: std.sync.Sink<DisposeBag> = b_ch.sink()
+        let c_sink: std.sync.Sink<Shared<std.sync.CachePadded<Atomic<u64>>>> = c_ch.sink()
+        for _i in 0..4u64 {
+            match b_sink.try_send(bag.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => DisposeBag.close(move item)
+                .Err(.Closed { item }) => DisposeBag.close(move item)
+            }
+            match c_sink.try_send(count.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => Shared.release(move item)
+                .Err(.Closed { item }) => Shared.release(move item)
+            }
+        }
+        std.sync.Sink.release(move b_sink)
+        std.sync.Sink.release(move c_sink)
+        scope {
+            let t0 = fork { run_dispose_bag_worker(b_ch, c_ch, barrier) }
+            let t1 = fork { run_dispose_bag_worker(b_ch, c_ch, barrier) }
+            let t2 = fork { run_dispose_bag_worker(b_ch, c_ch, barrier) }
+            let t3 = fork { run_dispose_bag_worker(b_ch, c_ch, barrier) }
+            let _l: bool = barrier.wait()
+            bag.dispose()
+            t0.join_ok()
+            t1.join_ok()
+            t2.join_ok()
+            t3.join_ok()
+        }
+        std.sync.Channel.close_drain(move b_ch) { move item => DisposeBag.close(move item) }
+        std.sync.Channel.close_drain(move c_ch) { move item => Shared.release(move item) }
+        assert_true(bag.is_disposed())
+        assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 4)
+        Shared.release(move count)
+        DisposeBag.close(move bag)
+    }
+}
+
+test "scalar: ViewModelActivator reference counts generations and disposes on last token" {
+    let act: ViewModelActivator = ViewModelActivator.new()
+    let count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let t1_res: Result<ActivationToken, ReactiveError> = try {
+        act.activate_with() { bag =>
+            bag.add(Subscription.from_counter(count.share()))
+            .Ok(())
+        }?
+    }
+    let .Ok(t1) = t1_res else {
+        assert false
+        Shared.release(move count)
+        ViewModelActivator.close(move act)
+        return
+    }
+    assert_true(act.is_active())
+    assert_true(t1.is_active())
+    let t2: ActivationToken = act.activate()
+    assert_eq_u64(act.active_count(), 2)
+    ActivationToken.dispose(move t1)
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 0)
+    assert_true(act.is_active())
+    ActivationToken.dispose(move t2)
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 1)
+    assert_false(act.is_active())
+    Shared.release(move count)
+    ViewModelActivator.close(move act)
+}
+
+test "scalar: ViewModelActivator failed activate_with disposes partial work and allows retry" {
+    let act: ViewModelActivator = ViewModelActivator.new()
+    let count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    let failed: bool = try {
+        let t_bad: ActivationToken = act.activate_with() { bag =>
+            bag.add(Subscription.from_counter(count.share()))
+            .Err(.Poisoned)
+        }?
+        ActivationToken.dispose(move t_bad)
+        false
+    } catch {
+        ReactiveError.Poisoned => true
+        ReactiveError.Cycle => false
+        ReactiveError.Disposed => false
+        ReactiveError.External(_) => false
+    }
+    assert_true(failed)
+    assert_false(act.is_active())
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 1)
+    let tok: ActivationToken = act.activate()
+    assert_true(tok.is_active())
+    ActivationToken.dispose(move tok)
+    Shared.release(move count)
+    ViewModelActivator.close(move act)
+}
+
+test "scalar: ViewModelActivator token joining aborted generation never reports active" {
+    let act: ViewModelActivator = ViewModelActivator.new()
+    let pending_opt: Option<PendingActivation> = act.begin_pending()
+    let .Some(pending) = pending_opt else {
+        assert false
+        ViewModelActivator.close(move act)
+        return
+    }
+    let joined: ActivationToken = act.activate()
+    assert_false(joined.is_active())
+    assert_false(act.is_active())
+    PendingActivation.abort(move pending)
+    assert_false(joined.is_active())
+    assert_false(act.is_active())
+    ActivationToken.dispose(move joined)
+    let retry: ActivationToken = act.activate()
+    assert_true(retry.is_active())
+    ActivationToken.dispose(move retry)
+    ViewModelActivator.close(move act)
+}
+
+test "scalar: ViewModelActivator concurrent tokens share one generation" {
+    provide { std.tasks.PoolTasks } {
+        let act: ViewModelActivator = ViewModelActivator.new()
+        let ch: std.sync.Channel<ActivationToken> = std.sync.Channel.new<ActivationToken>(2)
+        let s0: std.sync.Sink<ActivationToken> = ch.sink()
+        let s1: std.sync.Sink<ActivationToken> = ch.sink()
+        let barrier: std.sync.Barrier = std.sync.Barrier.new(2)
+        let a_ch: std.sync.Channel<ViewModelActivator> = std.sync.Channel.new<ViewModelActivator>(2)
+        let k_ch: std.sync.Channel<std.sync.Sink<ActivationToken>> = std.sync.Channel.new<std.sync.Sink<ActivationToken>>(2)
+        let a_sink: std.sync.Sink<ViewModelActivator> = a_ch.sink()
+        let k_sink: std.sync.Sink<std.sync.Sink<ActivationToken>> = k_ch.sink()
+        for _i in 0..2u64 {
+            match a_sink.try_send(act.share()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => ViewModelActivator.close(move item)
+                .Err(.Closed { item }) => ViewModelActivator.close(move item)
+            }
+            match k_sink.try_send(ch.sink()) {
+                .Ok(_) => {}
+                .Err(.Full { item }) => std.sync.Sink.release(move item)
+                .Err(.Closed { item }) => std.sync.Sink.release(move item)
+            }
+        }
+        std.sync.Sink.release(move a_sink)
+        std.sync.Sink.release(move k_sink)
+        std.sync.Sink.release(move s0)
+        std.sync.Sink.release(move s1)
+        scope {
+            let t0 = fork { run_activator_join_worker(a_ch, barrier, k_ch) }
+            let t1 = fork { run_activator_join_worker(a_ch, barrier, k_ch) }
+            t0.join_ok()
+            t1.join_ok()
+        }
+        std.sync.Channel.close_drain(move a_ch) { move item => ViewModelActivator.close(move item) }
+        std.sync.Channel.close_drain(move k_ch) { move item => std.sync.Sink.release(move item) }
+        let tok1_res = ch.try_recv()
+        let tok2_res = ch.try_recv()
+        let .Ok(tok1) = tok1_res else {
+            assert false
+            std.sync.Channel.close_drain(move ch) { move t => ActivationToken.dispose(move t) }
+            ViewModelActivator.close(move act)
+            return
+        }
+        let .Ok(tok2) = tok2_res else {
+            assert false
+            ActivationToken.dispose(move tok1)
+            std.sync.Channel.close_drain(move ch) { move t => ActivationToken.dispose(move t) }
+            ViewModelActivator.close(move act)
+            return
+        }
+        assert_eq_u64(tok1.generation(), tok2.generation())
+        ActivationToken.dispose(move tok1)
+        assert_true(act.is_active())
+        ActivationToken.dispose(move tok2)
+        assert_false(act.is_active())
+        std.sync.Channel.close_drain(move ch) { move t => ActivationToken.dispose(move t) }
+        ViewModelActivator.close(move act)
+    }
+}
+
+test "scalar: ViewModelActivator when_activated_scoped runs only when active and disposes on end" {
+    let act: ViewModelActivator = ViewModelActivator.new()
+    let count: Shared<std.sync.CachePadded<Atomic<u64>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(0u64)))
+    // Inactive: does not run
+    let r1: Result<(), ReactiveError> = try {
+        act.when_activated_scoped() { bag =>
+            bag.add(Subscription.from_counter(count.share()))
+            .Ok(())
+        }?
+    }
+    assert r1 is .Ok(_)
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 0)
+    let tok: ActivationToken = act.activate()
+    let r2: Result<(), ReactiveError> = try {
+        act.when_activated_scoped() { bag =>
+            bag.add(Subscription.from_counter(count.share()))
+            .Ok(())
+        }?
+    }
+    assert r2 is .Ok(_)
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 0)
+    ActivationToken.dispose(move tok)
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 1)
+    // Next activation does not replay scoped registration
+    let tok2: ActivationToken = act.activate()
+    ActivationToken.dispose(move tok2)
+    assert_eq_u64(count.with { p => p.value.load(.Acquire) }, 1)
+    Shared.release(move count)
+    ViewModelActivator.close(move act)
+}

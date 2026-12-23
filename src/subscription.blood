@@ -1,0 +1,157 @@
+namespace breactive
+
+/// Internal teardown target held by a linear Subscription.
+priv linear enum SubscriptionInner {
+    Empty
+    Flag {
+        disposed: Shared<std.sync.CachePadded<Atomic<bool>>>
+        count: Shared<std.sync.CachePadded<Atomic<u64>>>
+    }
+    Counter {
+        count: Shared<std.sync.CachePadded<Atomic<u64>>>
+    }
+    TagLog {
+        tag: u64
+        log: Shared<Mutex<Vec<u64>>>
+    }
+    Cancel {
+        source: std.tasks.CancelSource
+    }
+    Many {
+        items: Vec<Subscription>
+    }
+}
+
+/// Active linear subscription handle; disposing it ends the subscription once.
+/// Must be consumed via dispose(move s) so subscriptions cannot be leaked silently.
+pub linear struct Subscription {
+    priv inner: SubscriptionInner
+}
+
+/// Creates a subscription that does nothing when disposed.
+pub fn Subscription.empty() -> Subscription {
+    Subscription { inner: .Empty }
+}
+
+/// Creates a subscription that atomically sets disposed to true and increments count once.
+pub fn Subscription.from_flag(
+    move disposed: Shared<std.sync.CachePadded<Atomic<bool>>>,
+    move count: Shared<std.sync.CachePadded<Atomic<u64>>>,
+) -> Subscription {
+    Subscription {
+        inner: .Flag { disposed: move disposed, count: move count },
+    }
+}
+
+/// Creates a subscription that increments count by 1 when disposed.
+pub fn Subscription.from_counter(move count: Shared<std.sync.CachePadded<Atomic<u64>>>) -> Subscription {
+    Subscription { inner: .Counter { count: move count } }
+}
+
+/// Creates a subscription that appends tag to log when disposed (for order verification).
+pub fn Subscription.from_tag_log(tag: u64, move log: Shared<Mutex<Vec<u64>>>) -> Subscription {
+    Subscription { inner: .TagLog { tag, log: move log } }
+}
+
+/// Creates a subscription that cancels and closes a CancelSource when disposed.
+pub fn Subscription.from_cancel(move source: std.tasks.CancelSource) -> Subscription {
+    Subscription { inner: .Cancel { source: move source } }
+}
+
+/// Combines subscriptions into a single Subscription disposed in insertion order.
+pub fn Subscription.many(move items: Vec<Subscription>) -> Subscription {
+    Subscription { inner: .Many { items: move items } }
+}
+
+/// Ends the subscription immediately, executing its teardown exactly once.
+pub fn Subscription.dispose(move s: Subscription) {
+    let Subscription { inner } = s
+    match move inner {
+        .Empty => {}
+        .Flag { disposed, count } => {
+            let was_disposed: bool = disposed.with { p => p.value.swap(true, .AcqRel) }
+            if !was_disposed {
+                let _prev: u64 = count.with { p => p.value.fetch_add(1, .AcqRel) }
+            }
+            Shared.release(move disposed)
+            Shared.release(move count)
+        }
+        .Counter { count } => {
+            let _prev: u64 = count.with { p => p.value.fetch_add(1, .AcqRel) }
+            Shared.release(move count)
+        }
+        .TagLog { tag, log } => {
+            Shared.with_mutex(log) { mut v => v.push(tag) }
+            Shared.release_mutex(move log)
+        }
+        .Cancel { source } => {
+            source.cancel()
+            std.tasks.CancelSource.close(move source)
+        }
+        .Many { items } => {
+            dispose_subscription_vec(move items)
+        }
+    }
+}
+
+/// Disposes all subscriptions in a linear Vec in FIFO insertion order.
+pub fn dispose_subscription_vec(move items: Vec<Subscription>) {
+    dispose_subscriptions_fifo(move items)
+}
+
+/// Disposes subscriptions in strict FIFO insertion order using a linear Vec.
+pub fn dispose_subscriptions_fifo(move items: Vec<Subscription>) {
+    let rev: Vec<Subscription> = Vec.new_linear<Subscription>()
+    loop {
+        match (try items.pop_linear()) {
+            .Ok(sub) => rev.push_linear(move sub)
+            .Err(_) => break
+        }
+    }
+    Vec.drain_with(move items) { move sub => Subscription.dispose(move sub) }
+    loop {
+        match (try rev.pop_linear()) {
+            .Ok(sub) => Subscription.dispose(move sub)
+            .Err(_) => break
+        }
+    }
+    Vec.drain_with(move rev) { move sub => Subscription.dispose(move sub) }
+}
+
+/// Returns an empty no-op Subscription.
+pub fn empty_subscription() -> Subscription {
+    Subscription.empty()
+}
+
+/// Linear collection owning several subscriptions disposed together in insertion order.
+pub linear struct CompositeSubscription {
+    priv subscriptions: Vec<Subscription>
+}
+
+pub fn CompositeSubscription.new() -> CompositeSubscription {
+    CompositeSubscription {
+        subscriptions: Vec.new_linear<Subscription>(),
+    }
+}
+
+pub fn CompositeSubscription.from_vec(move subscriptions: Vec<Subscription>) -> CompositeSubscription {
+    CompositeSubscription { subscriptions: move subscriptions }
+}
+
+pub fn CompositeSubscription.add(mut c: CompositeSubscription, move subscription: Subscription) {
+    c.subscriptions.push_linear(move subscription)
+}
+
+pub fn CompositeSubscription.len(c: CompositeSubscription) -> u64 {
+    c.subscriptions.len_linear()
+}
+
+pub fn CompositeSubscription.is_empty(c: CompositeSubscription) -> bool {
+    c.subscriptions.len_linear() == 0
+}
+
+/// Disposes every owned subscription in insertion order.
+pub fn CompositeSubscription.dispose(move c: CompositeSubscription) {
+    let CompositeSubscription { subscriptions } = c
+    dispose_subscriptions_fifo(move subscriptions)
+}

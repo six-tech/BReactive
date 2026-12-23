@@ -1,0 +1,140 @@
+namespace breactive
+
+priv linear struct DisposeBagState {
+    subscriptions: Vec<Subscription>
+}
+
+priv fn release_bag_state(move st: DisposeBagState) {
+    let DisposeBagState { subscriptions } = st
+    dispose_subscriptions_fifo(move subscriptions)
+}
+
+/// Thread-safe linear bag owning subscriptions and disposing them together.
+/// Once disposed, stays disposed: subscriptions added later are disposed immediately
+/// strictly outside the internal Mutex (so disposal may re-entrantly query or add to the bag).
+pub linear struct DisposeBag {
+    priv state: Shared<Mutex<DisposeBagState>>
+    priv disposed: Shared<std.sync.CachePadded<Atomic<bool>>>
+}
+
+pub fn DisposeBag.new() -> DisposeBag {
+    let init: DisposeBagState = DisposeBagState {
+        subscriptions: Vec.new_linear<Subscription>(),
+    }
+    DisposeBag {
+        state: Shared.new_mutex(move init),
+        disposed: Shared.new(std.sync.CachePadded.new(Atomic.new(false))),
+    }
+}
+
+pub fn DisposeBag.share(b: DisposeBag) -> DisposeBag {
+    DisposeBag {
+        state: b.state.share(),
+        disposed: b.disposed.share(),
+    }
+}
+
+/// Takes ownership of subscription; disposes it immediately outside the lock if the bag is already disposed.
+pub fn DisposeBag.add(b: DisposeBag, move subscription: Subscription) {
+    if b.disposed.with({ p => p.value.load(.Acquire) }) {
+        Subscription.dispose(move subscription)
+        return
+    }
+    let stage: std.sync.Channel<Subscription> = std.sync.Channel.new<Subscription>(1)
+    let sink: std.sync.Sink<Subscription> = stage.sink()
+    match sink.try_send(move subscription) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => Subscription.dispose(move item)
+        .Err(.Closed { item }) => Subscription.dispose(move item)
+    }
+    std.sync.Sink.release(move sink)
+    let rejected: bool = Shared.with_mutex(b.state) { mut st =>
+        match stage.try_recv() {
+            .Ok(sub) => {
+                if b.disposed.with({ p => p.value.load(.Acquire) }) {
+                    match stage.try_send(move sub) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) => Subscription.dispose(move item)
+                        .Err(.Closed { item }) => Subscription.dispose(move item)
+                    }
+                    true
+                } else {
+                    st.subscriptions.push_linear(move sub)
+                    false
+                }
+            }
+            .Err(_) => false
+        }
+    }
+    // Any rejected subscription stays in stage and is disposed outside the Mutex.
+    let _was_rejected: bool = rejected
+    std.sync.Channel.close_drain(move stage) { move sub => Subscription.dispose(move sub) }
+}
+
+/// Disposes all subscriptions currently held by the bag and keeps it usable for new ones.
+/// Disposal runs strictly outside the internal Mutex.
+pub fn DisposeBag.clear(b: DisposeBag) {
+    let drained: Vec<Subscription> = Shared.with_mutex(b.state) { mut st =>
+        std.mem.replace(mut st.subscriptions, Vec.new_linear<Subscription>())
+    }
+    dispose_subscriptions_fifo(move drained)
+}
+
+/// Disposes every subscription the bag holds and marks the bag permanently disposed.
+/// Subsequent calls are no-ops; subscriptions added later are disposed immediately.
+pub fn DisposeBag.dispose(b: DisposeBag) {
+    let already: bool = b.disposed.with { p => p.value.swap(true, .AcqRel) }
+    if already {
+        return
+    }
+    let drained: Vec<Subscription> = Shared.with_mutex(b.state) { mut st =>
+        std.mem.replace(mut st.subscriptions, Vec.new_linear<Subscription>())
+    }
+    dispose_subscriptions_fifo(move drained)
+}
+
+/// Disposes the bag if this is the last handle and releases shared ownership.
+pub fn DisposeBag.close(move b: DisposeBag) {
+    let DisposeBag { state, disposed } = b
+    Shared.release_mutex_with(move state) { move st =>
+        release_bag_state(move st)
+    }
+    Shared.release(move disposed)
+}
+
+pub fn DisposeBag.is_disposed(b: DisposeBag) -> bool {
+    b.disposed.with { p => p.value.load(.Acquire) }
+}
+
+pub fn DisposeBag.len(b: DisposeBag) -> u64 {
+    Shared.with_mutex(b.state) { mut st =>
+        st.subscriptions.len_linear()
+    }
+}
+
+pub fn DisposeBag.is_empty(b: DisposeBag) -> bool {
+    b.len() == 0
+}
+
+/// Moves a Subscription into a DisposeBag.
+pub fn dispose_with(move subscription: Subscription, bag: DisposeBag) {
+    bag.add(move subscription)
+}
+
+/// Moves a CompositeSubscription into a DisposeBag as one combined Subscription.
+pub fn dispose_composite_with(move composite: CompositeSubscription, bag: DisposeBag) {
+    let CompositeSubscription { subscriptions } = composite
+    let sub: Subscription = Subscription.many(move subscriptions)
+    bag.add(move sub)
+}
+
+/// Moves a nested DisposeBag into a parent DisposeBag so it disposes when the parent disposes.
+pub fn DisposeBag.add_child(b: DisposeBag, move child: DisposeBag) {
+    // Disposing a child bag directly requires wrapping its subscriptions if called later.
+    let drained: Vec<Subscription> = Shared.with_mutex(child.state) { mut st =>
+        std.mem.replace(mut st.subscriptions, Vec.new_linear<Subscription>())
+    }
+    child.dispose()
+    DisposeBag.close(move child)
+    b.add(Subscription.many(move drained))
+}

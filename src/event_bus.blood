@@ -1,0 +1,106 @@
+namespace breactive
+
+/// Transient non-replaying event bus backed by DeliveryQueue<T>.
+/// Events emitted while nobody subscribes are dropped. Supports non-Clone T via emit_single().
+pub linear struct EventBus<T> {
+    priv events: DeliveryQueue<T>
+}
+
+/// Subscribable read-only handle to an EventBus<T>.
+pub linear struct EventStream<T> {
+    priv events: DeliveryQueue<T>
+}
+
+/// Per-subscriber FIFO mailbox receiving transient events emitted after subscription.
+pub linear struct EventMailbox<T> {
+    priv mailbox: DeliveryMailbox<T>
+}
+
+pub fn EventBus.new<T: std.Portable>() -> EventBus<T> {
+    EventBus { events: DeliveryQueue.new<T>() }
+}
+
+pub fn EventBus.share<T: std.Portable>(b: EventBus<T>) -> EventBus<T> {
+    EventBus { events: b.events.share() }
+}
+
+pub fn EventBus.close<T: std.Portable>(move b: EventBus<T>) {
+    let EventBus { events } = b
+    DeliveryQueue.close(move events)
+}
+
+pub fn EventBus.subscriber_count<T: std.Portable>(b: EventBus<T>) -> u64 {
+    b.events.subscriber_count()
+}
+
+pub fn EventBus.pending_count<T: std.Portable>(b: EventBus<T>) -> u64 {
+    b.events.pending_count()
+}
+
+/// Publishes event to all active subscribers in FIFO commit order.
+/// Uses Trap 1 zero-clone direct move when exactly 1 subscriber is active.
+pub fn EventBus.emit<T: std.Clone + std.Portable>(b: EventBus<T>, move event: T) {
+    b.events.push(move event)
+}
+
+/// Publishes a non-Clone event when at most 1 subscriber is active.
+/// Fails CollectionError.Contended if more than 1 subscriber is active.
+pub fn EventBus.emit_single<T: std.Portable>(b: EventBus<T>, move event: T) -> bool fails { CollectionError } {
+    b.events.push_single(move event)?
+}
+
+/// Returns a subscribable EventStream<T> sharing the bus.
+pub fn EventBus.stream<T: std.Portable>(b: EventBus<T>) -> EventStream<T> {
+    EventStream { events: b.events.share() }
+}
+
+/// Subscribes directly to future events on the bus.
+pub fn EventBus.subscribe<T: std.Portable>(b: EventBus<T>) -> EventMailbox<T> {
+    EventMailbox { mailbox: b.events.subscribe() }
+}
+
+pub fn EventStream.share<T: std.Portable>(s: EventStream<T>) -> EventStream<T> {
+    EventStream { events: s.events.share() }
+}
+
+pub fn EventStream.close<T: std.Portable>(move s: EventStream<T>) {
+    let EventStream { events } = s
+    DeliveryQueue.close(move events)
+}
+
+pub fn EventStream.subscribe<T: std.Portable>(s: EventStream<T>) -> EventMailbox<T> {
+    EventMailbox { mailbox: s.events.subscribe() }
+}
+
+pub fn EventStream.subscribe_raw<T: std.Portable>(s: EventStream<T>) -> DeliveryMailbox<T> {
+    s.events.subscribe()
+}
+
+pub fn EventMailbox.has_pending<T: std.Portable>(m: EventMailbox<T>) -> bool {
+    m.mailbox.has_pending()
+}
+
+pub fn EventMailbox.pending_count<T: std.Portable>(m: EventMailbox<T>) -> u64 {
+    m.mailbox.pending_count()
+}
+
+pub fn EventMailbox.pop<T: std.Portable>(m: EventMailbox<T>) -> Option<T> {
+    m.mailbox.pop()
+}
+
+pub fn EventMailbox.drain_into<T: std.Portable>(m: EventMailbox<T>, mut out: Vec<T>) -> u64 {
+    m.mailbox.drain_into(mut out)
+}
+
+pub fn EventMailbox.drain_with<T: std.Portable>(m: EventMailbox<T>, handler: T -> ()) -> u64 {
+    m.mailbox.drain_with(handler)
+}
+
+pub fn EventMailbox.unsubscribe<T: std.Portable>(m: EventMailbox<T>) -> bool {
+    m.mailbox.unsubscribe()
+}
+
+pub fn EventMailbox.close<T: std.Portable>(move m: EventMailbox<T>) {
+    let EventMailbox { mailbox } = m
+    DeliveryMailbox.close(move mailbox)
+}

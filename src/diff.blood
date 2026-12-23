@@ -1,0 +1,807 @@
+namespace breactive
+
+/// Maximum old.len() * new.len() cell budget for bounded LCS list diff.
+pub const LIST_DIFF_WORK_BUDGET: u64 = 4_096
+
+/// Reusable scratch buffer for minimal-delta list diffing (Trap 2).
+pub struct ListDiffWorkspace {
+    priv lcs_table: Vec<u64>
+}
+
+pub fn ListDiffWorkspace.new() -> ListDiffWorkspace {
+    ListDiffWorkspace { lcs_table: [] }
+}
+
+pub fn ListDiffWorkspace.clear(mut ws: ListDiffWorkspace) {
+    ws.lcs_table.clear()
+}
+
+/// One key move emitted by minimal_moves_within.
+@derive(Copy, Eq, Show)
+pub struct KeyMove<K> {
+    pub key: K
+    pub from: u64
+    pub to: u64
+}
+
+/// Reusable scratch buffers for keyed cache diffing and minimal-move calculation (Trap 2).
+pub struct CacheDiffWorkspace<K> {
+    priv next_order: Vec<Option<K>>
+    priv removed_keys: Vec<K>
+    priv ranks: Map<K, u64>
+    priv seq_ranks: Vec<u64>
+    priv seq_keys: Vec<K>
+    priv lis_tails: Vec<u64>
+    priv lis_prev: Vec<u64>
+    priv kept: Set<K>
+    priv ordered: Vec<K>
+}
+
+pub fn CacheDiffWorkspace.new<K>() -> CacheDiffWorkspace<K> {
+    CacheDiffWorkspace {
+        next_order: [],
+        removed_keys: [],
+        ranks: Map.new<K, u64>(),
+        seq_ranks: [],
+        seq_keys: [],
+        lis_tails: [],
+        lis_prev: [],
+        kept: Set.new<K>(),
+        ordered: [],
+    }
+}
+
+pub fn CacheDiffWorkspace.clear<K>(mut ws: CacheDiffWorkspace<K>) {
+    ws.next_order.clear()
+    ws.removed_keys.clear()
+    ws.ranks.clear()
+    ws.seq_ranks.clear()
+    ws.seq_keys.clear()
+    ws.lis_tails.clear()
+    ws.lis_prev.clear()
+    ws.kept.clear()
+    ws.ordered.clear()
+}
+
+/// Appends an Add change, coalescing consecutive inserts into AddRange.
+pub fn push_list_add<T: std.Clone>(mut changes: Vec<ListChange<T>>, index: u64, move item: T) {
+    let last_len: u64 = changes.len()
+    if last_len > 0 {
+        let last_idx: u64 = last_len - 1
+        match changes[last_idx] {
+            .Add { index: prev_idx, .. } if std.u64.saturating_add(prev_idx, 1) == index => {
+                if changes.try_pop() is .Some(.Add { index: p, item: prev_item }) {
+                    changes.push(.AddRange { index: p, items: [move prev_item, move item] })
+                    return
+                }
+            }
+            .AddRange { index: range_idx, items } if std.u64.saturating_add(range_idx, items.len()) == index => {
+                if changes.try_pop() is .Some(.AddRange { index: r, items: existing }) {
+                    existing.push(move item)
+                    changes.push(.AddRange { index: r, items: move existing })
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    changes.push(.Add { index, item })
+}
+
+/// Appends an AddRange change, coalescing contiguous ranges.
+pub fn push_list_add_range<T>(mut changes: Vec<ListChange<T>>, index: u64, move items: Vec<T>) {
+    if items.is_empty() {
+        return
+    }
+    let last_len: u64 = changes.len()
+    if last_len > 0 {
+        let last_idx: u64 = last_len - 1
+        match changes[last_idx] {
+            .AddRange { index: range_idx, items: existing_view } if std.u64.saturating_add(range_idx, existing_view.len()) == index => {
+                if changes.try_pop() is .Some(.AddRange { index: r, items: existing }) {
+                    Vec.append_move(mut existing, move items)
+                    changes.push(.AddRange { index: r, items: move existing })
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    changes.push(.AddRange { index, items })
+}
+
+/// Appends a Remove change, coalescing repeated same-index removals into RemoveRange.
+pub fn push_list_remove<T: std.Clone>(mut changes: Vec<ListChange<T>>, index: u64, move old: T) {
+    let last_len: u64 = changes.len()
+    if last_len > 0 {
+        let last_idx: u64 = last_len - 1
+        match changes[last_idx] {
+            .Remove { index: prev_idx, .. } if prev_idx == index => {
+                if changes.try_pop() is .Some(.Remove { index: p, old: prev_old }) {
+                    changes.push(.RemoveRange { index: p, old: [move prev_old, move old] })
+                    return
+                }
+            }
+            .RemoveRange { index: range_idx, .. } if range_idx == index => {
+                if changes.try_pop() is .Some(.RemoveRange { index: r, old: existing }) {
+                    existing.push(move old)
+                    changes.push(.RemoveRange { index: r, old: move existing })
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    changes.push(.Remove { index, old })
+}
+
+/// Appends a RemoveRange change, coalescing adjacent same-index ranges.
+pub fn push_list_remove_range<T>(mut changes: Vec<ListChange<T>>, index: u64, move old: Vec<T>) {
+    if old.is_empty() {
+        return
+    }
+    let last_len: u64 = changes.len()
+    if last_len > 0 {
+        let last_idx: u64 = last_len - 1
+        match changes[last_idx] {
+            .RemoveRange { index: range_idx, .. } if range_idx == index => {
+                if changes.try_pop() is .Some(.RemoveRange { index: r, old: existing }) {
+                    Vec.append_move(mut existing, move old)
+                    changes.push(.RemoveRange { index: r, old: move existing })
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    changes.push(.RemoveRange { index, old })
+}
+
+priv fn replace_middle<T: std.Clone>(old_slice: [T], new_slice: [T], start_index: u64, mut out: Vec<ListChange<T>>) {
+    let old_vec: Vec<T> = Vec.with_capacity<T>(old_slice.len())
+    for x in old_slice {
+        old_vec.push(x.clone())
+    }
+    let new_vec: Vec<T> = Vec.with_capacity<T>(new_slice.len())
+    for x in new_slice {
+        new_vec.push(x.clone())
+    }
+    out.push(.RemoveRange { index: start_index, old: move old_vec })
+    out.push(.AddRange { index: start_index, items: move new_vec })
+}
+
+priv fn bounded_middle_diff<T: std.Clone>(
+    old_slice: [T],
+    new_slice: [T],
+    start_index: u64,
+    mut ws: ListDiffWorkspace,
+    mut out: Vec<ListChange<T>>,
+    eq_fn: (T, T) -> bool,
+) {
+    let old_len: u64 = old_slice.len()
+    let new_len: u64 = new_slice.len()
+    let work: u64 = std.u64.checked_mul(old_len, new_len) ?? (LIST_DIFF_WORK_BUDGET + 1)
+    if work > LIST_DIFF_WORK_BUDGET {
+        replace_middle(old_slice, new_slice, start_index, mut out)
+        return
+    }
+    let width: u64 = new_len + 1
+    let cells: u64 = (old_len + 1) * width
+    ws.lcs_table.clear()
+    ws.lcs_table.reserve(cells)
+    for _ in 0..cells {
+        ws.lcs_table.push(0)
+    }
+    loop (oi_plus: u64 = old_len) {
+        if oi_plus == 0 {
+            break
+        }
+        let oi: u64 = oi_plus - 1
+        loop (ni_plus: u64 = new_len) {
+            if ni_plus == 0 {
+                break
+            }
+            let ni: u64 = ni_plus - 1
+            let idx: u64 = oi * width + ni
+            if eq_fn(old_slice[oi], new_slice[ni]) {
+                ws.lcs_table[idx] = ws.lcs_table[(oi + 1) * width + ni + 1] + 1
+            } else {
+                let down: u64 = ws.lcs_table[(oi + 1) * width + ni]
+                let right: u64 = ws.lcs_table[oi * width + ni + 1]
+                ws.lcs_table[idx] = if down >= right { down } else { right }
+            }
+            continue(ni)
+        }
+        continue(oi)
+    }
+    loop (oi: u64 = 0, ni: u64 = 0, target_idx: u64 = start_index) {
+        if oi >= old_len && ni >= new_len {
+            break
+        }
+        if oi < old_len && ni < new_len && eq_fn(old_slice[oi], new_slice[ni]) {
+            continue(oi + 1, ni + 1, target_idx + 1)
+        }
+        let add_better: bool = ni < new_len && (oi == old_len || ws.lcs_table[oi * width + ni + 1] > ws.lcs_table[(oi + 1) * width + ni])
+        if add_better {
+            push_list_add(mut out, target_idx, new_slice[ni].clone())
+            continue(oi, ni + 1, target_idx + 1)
+        } else {
+            push_list_remove(mut out, target_idx, old_slice[oi].clone())
+            continue(oi + 1, ni, target_idx)
+        }
+    }
+}
+
+/// Computes minimal-delta list changes into out, reusing ws scratch capacity (Trap 2).
+pub fn diff_list_by_with<T: std.Clone>(
+    old_slice: [T],
+    new_slice: [T],
+    mut ws: ListDiffWorkspace,
+    mut out: Vec<ListChange<T>>,
+    eq_fn: (T, T) -> bool,
+) {
+    out.clear()
+    let old_len: u64 = old_slice.len()
+    let new_len: u64 = new_slice.len()
+    if old_len == new_len {
+        for i in 0..old_len {
+            if !eq_fn(old_slice[i], new_slice[i]) {
+                out.push(.Replace {
+                    index: i,
+                    old: old_slice[i].clone(),
+                    new: new_slice[i].clone(),
+                })
+            }
+        }
+        return
+    }
+    if old_len == 0 {
+        let added: Vec<T> = Vec.with_capacity<T>(new_len)
+        for x in new_slice {
+            added.push(x.clone())
+        }
+        out.push(.AddRange { index: 0, items: move added })
+        return
+    }
+    if new_len == 0 {
+        let removed: Vec<T> = Vec.with_capacity<T>(old_len)
+        for x in old_slice {
+            removed.push(x.clone())
+        }
+        out.push(.Clear { old: move removed })
+        return
+    }
+    let prefix: u64 = loop (p: u64 = 0) {
+        if p < old_len && p < new_len && eq_fn(old_slice[p], new_slice[p]) {
+            continue(p + 1)
+        }
+        break p
+    }
+    let (old_suffix, new_suffix) = loop (os: u64 = old_len, ns: u64 = new_len) {
+        if os > prefix && ns > prefix && eq_fn(old_slice[os - 1], new_slice[ns - 1]) {
+            continue(os - 1, ns - 1)
+        }
+        break (os, ns)
+    }
+    let rem_len: u64 = old_suffix - prefix
+    let add_len: u64 = new_suffix - prefix
+    if rem_len == 1 && add_len == 1 {
+        out.push(.Replace {
+            index: prefix,
+            old: old_slice[prefix].clone(),
+            new: new_slice[prefix].clone(),
+        })
+    } else if rem_len == 0 && add_len == 1 {
+        out.push(.Add { index: prefix, item: new_slice[prefix].clone() })
+    } else if rem_len == 0 && add_len > 1 {
+        let added: Vec<T> = Vec.with_capacity<T>(add_len)
+        for i in prefix..new_suffix {
+            added.push(new_slice[i].clone())
+        }
+        out.push(.AddRange { index: prefix, items: move added })
+    } else if rem_len == 1 && add_len == 0 {
+        out.push(.Remove { index: prefix, old: old_slice[prefix].clone() })
+    } else if rem_len > 1 && add_len == 0 {
+        let removed: Vec<T> = Vec.with_capacity<T>(rem_len)
+        for i in prefix..old_suffix {
+            removed.push(old_slice[i].clone())
+        }
+        out.push(.RemoveRange { index: prefix, old: move removed })
+    } else {
+        bounded_middle_diff(old_slice[prefix..old_suffix], new_slice[prefix..new_suffix], prefix, mut ws, mut out, eq_fn)
+    }
+}
+
+/// Computes minimal-delta list changes using a custom equality closure.
+pub fn diff_list_by<T: std.Clone>(
+    old_slice: [T],
+    new_slice: [T],
+    eq_fn: (T, T) -> bool,
+) -> Vec<ListChange<T>> {
+    let ws: ListDiffWorkspace = ListDiffWorkspace.new()
+    let out: Vec<ListChange<T>> = []
+    diff_list_by_with(old_slice, new_slice, mut ws, mut out, eq_fn)
+    out
+}
+
+/// Computes minimal-delta list changes using Eq.
+pub fn diff_list<T: std.Clone + std.Eq>(old_slice: [T], new_slice: [T]) -> Vec<ListChange<T>> {
+    diff_list_by(old_slice, new_slice) { a, b => a == b }
+}
+
+/// Applies list changes front to back to target (matching SourceList mirror semantics).
+pub fn apply_list_changes<T: std.Clone>(mut target: Vec<T>, changes: [ListChange<T>]) {
+    for change in changes {
+        match change {
+            .Add { index, item } => {
+                if index <= target.len() {
+                    let _ok: bool = try { target.insert(index, item.clone())?; true } catch { NotFound { .. } => false }
+                }
+            }
+            .AddRange { index, items } => {
+                if index <= target.len() {
+                    let count: u64 = items.len()
+                    target.reserve(count)
+                    for i in 0..count {
+                        let _ok: bool = try { target.insert(index + i, items[i].clone())?; true } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .Replace { index, new, .. } => {
+                if index < target.len() {
+                    target[index] = new.clone()
+                }
+            }
+            .Move { from, to, .. } => {
+                if from < target.len() && to < target.len() && from != to {
+                    if target.try_remove(from) is .Some(moved) {
+                        let _ok: bool = try { target.insert(to, move moved)?; true } catch { NotFound { .. } => false }
+                    }
+                }
+            }
+            .Remove { index, .. } => {
+                if index < target.len() {
+                    let _rm: Option<T> = target.try_remove(index)
+                }
+            }
+            .RemoveRange { index, old } => {
+                let count: u64 = old.len()
+                if count > 0 && std.u64.saturating_add(index, count) <= target.len() {
+                    let tail_start: u64 = index + count
+                    let n: u64 = target.len()
+                    let shift_len: u64 = n - tail_start
+                    for i in 0..shift_len {
+                        target.swap(index + i, tail_start + i)
+                    }
+                    target.truncate(n - count)
+                }
+            }
+            .Refresh { index, item } => {
+                if index < target.len() {
+                    target[index] = item.clone()
+                }
+            }
+            .Clear { .. } => {
+                target.clear()
+            }
+        }
+    }
+}
+
+/// Applies cache changes front to back to (items, order).
+pub fn apply_cache_changes<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+    mut items: Map<K, T>,
+    mut order: KeyOrder<K>,
+    changes: [CacheChange<K, T>],
+) {
+    for change in changes {
+        match change {
+            .Add { key, current, current_index } => {
+                let pos: u64 = current_index ?? order.len()
+                let _pos: u64 = order.insert(pos, key.clone())
+                items.insert(key.clone(), current.clone())
+            }
+            .Update { key, current, current_index, previous_index, .. } => {
+                items.insert(key.clone(), current.clone())
+                if current_index is .Some(ci) {
+                    if previous_index is .Some(pi) {
+                        if pi != ci {
+                            if order.index_of(key) is .Some(existing) {
+                                let _m: u64 = order.move_to(existing, ci)
+                            } else {
+                                let _i: u64 = order.insert(ci, key.clone())
+                            }
+                        }
+                    } else if order.index_of(key) is .Some(existing) {
+                        let _m: u64 = order.move_to(existing, ci)
+                    } else {
+                        let _i: u64 = order.insert(ci, key.clone())
+                    }
+                }
+            }
+            .Remove { key, .. } => {
+                let _ri: Option<T> = items.remove(key)
+                let _ro: Option<u64> = order.remove(key)
+            }
+            .Refresh { key, current, current_index } => {
+                items.insert(key.clone(), current.clone())
+                if order.index_of(key) is .None {
+                    let pos: u64 = current_index ?? order.len()
+                    let _i: u64 = order.insert(pos, key.clone())
+                }
+            }
+            .Move { key, current, current_index, .. } => {
+                if !items.contains(key) {
+                    items.insert(key.clone(), current.clone())
+                    let _i: u64 = order.insert(current_index, key.clone())
+                } else if order.index_of(key) is .Some(existing) {
+                    let _m: u64 = order.move_to(existing, current_index)
+                }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    items.clear()
+                    order.clear()
+                } else {
+                    for entry in previous {
+                        let _ri: Option<T> = items.remove(entry.key)
+                        let _ro: Option<u64> = order.remove(entry.key)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn lis_lower_bound(tails: [u64], seq_ranks: [u64], target_rank: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = tails.len()) {
+        if lo >= hi {
+            break lo
+        }
+        let mid: u64 = lo + (hi - lo) / 2
+        if seq_ranks[tails[mid]] < target_rank {
+            continue(mid + 1, hi)
+        } else {
+            continue(lo, mid)
+        }
+    }
+}
+
+/// Computes minimal moves reordering working into target order within budget (moves * len).
+/// Returns None (leaving working untouched) if the move cost exceeds budget.
+pub fn minimal_moves_within<K: std.Clone + std.Eq + std.Hash>(
+    mut working: Vec<K>,
+    target: [K],
+    budget: u64,
+    mut ws: CacheDiffWorkspace<K>,
+) -> Option<Vec<KeyMove<K>>> {
+    let w_len: u64 = working.len()
+    let t_len: u64 = target.len()
+    if w_len == t_len {
+        let same: bool = for i in 0..w_len {
+            if working[i] != target[i] {
+                break false
+            }
+        } else { true }
+        if same {
+            return .Some([])
+        }
+    }
+    ws.ranks.clear()
+    ws.ranks.reserve(t_len)
+    for i in 0..t_len {
+        ws.ranks.insert(target[i].clone(), i)
+    }
+    ws.seq_ranks.clear()
+    ws.seq_keys.clear()
+    for i in 0..w_len {
+        if ws.ranks.get_view(working[i]) is .Some(r) {
+            ws.seq_ranks.push(r.to_owned())
+            ws.seq_keys.push(working[i].clone())
+        }
+    }
+    let seq_len: u64 = ws.seq_ranks.len()
+    ws.lis_tails.clear()
+    ws.lis_prev.clear()
+    ws.lis_prev.reserve(seq_len)
+    for _ in 0..seq_len {
+        ws.lis_prev.push(std.u64.MAX)
+    }
+    for i in 0..seq_len {
+        let slot: u64 = lis_lower_bound(ws.lis_tails.view_of(), ws.seq_ranks.view_of(), ws.seq_ranks[i])
+        if slot > 0 {
+            ws.lis_prev[i] = ws.lis_tails[slot - 1]
+        }
+        if slot == ws.lis_tails.len() {
+            ws.lis_tails.push(i)
+        } else {
+            ws.lis_tails[slot] = i
+        }
+    }
+    ws.kept.clear()
+    if !ws.lis_tails.is_empty() {
+        let start_cur: u64 = ws.lis_tails[ws.lis_tails.len() - 1]
+        loop (cursor: u64 = start_cur) {
+            if cursor == std.u64.MAX {
+                break
+            }
+            let _ins: bool = ws.kept.insert(ws.seq_keys[cursor].clone())
+            continue(ws.lis_prev[cursor])
+        }
+    }
+    let positions: KeyOrder<K> = KeyOrder.with_capacity<K>(w_len)
+    for k in working {
+        let _p: u64 = positions.push(k.clone())
+    }
+    ws.ordered.clear()
+    for k in target {
+        if positions.contains_key(k) {
+            ws.ordered.push(k.clone())
+        }
+    }
+    let ord_len: u64 = ws.ordered.len()
+    let kept_len: u64 = ws.kept.len()
+    let moving: u64 = if ord_len > kept_len { ord_len - kept_len } else { 0 }
+    if std.u64.saturating_mul(moving, w_len) > budget {
+        return .None
+    }
+    let moves: Vec<KeyMove<K>> = []
+    for i in 0..ord_len {
+        if ws.kept.contains(ws.ordered[i]) {
+            continue
+        }
+        let .Some(from) = positions.index_of(ws.ordered[i]) else {
+            continue
+        }
+        let to: u64 = if i == 0 {
+            0
+        } else if positions.index_of(ws.ordered[i - 1]) is .Some(pred_pos) {
+            if pred_pos > from { pred_pos } else { pred_pos + 1 }
+        } else {
+            0
+        }
+        let _m: u64 = positions.move_to(from, to)
+        if from != to {
+            moves.push(KeyMove { key: ws.ordered[i].clone(), from, to })
+        }
+    }
+    working.clear()
+    let moved_keys: Vec<K> = positions.into_keys()
+    Vec.append_move(mut working, move moved_keys)
+    .Some(move moves)
+}
+
+/// Stateful list snapshot differ reusing ListDiffWorkspace across updates (Trap 2).
+pub struct ListSnapshotDiffer<T> {
+    priv items: Vec<T>
+    priv version: u64
+    priv ws: ListDiffWorkspace
+}
+
+pub fn ListSnapshotDiffer.new<T>() -> ListSnapshotDiffer<T> {
+    ListSnapshotDiffer {
+        items: [],
+        version: 0,
+        ws: ListDiffWorkspace.new(),
+    }
+}
+
+pub fn ListSnapshotDiffer.diff_by<T: std.Clone>(
+    mut differ: ListSnapshotDiffer<T>,
+    next: [T],
+    eq_fn: (T, T) -> bool,
+) -> Option<ChangeSet<ListChange<T>>> {
+    let changes: Vec<ListChange<T>> = []
+    diff_list_by_with(differ.items.view_of(), next, mut differ.ws, mut changes, eq_fn)
+    if changes.is_empty() {
+        return .None
+    }
+    apply_list_changes(mut differ.items, changes.view_of())
+    differ.version = std.u64.saturating_add(differ.version, 1)
+    .Some(ChangeSet.new(move changes, differ.version))
+}
+
+pub fn ListSnapshotDiffer.diff<T: std.Clone + std.Eq>(
+    mut differ: ListSnapshotDiffer<T>,
+    next: [T],
+) -> Option<ChangeSet<ListChange<T>>> {
+    differ.diff_by(next) { a, b => a == b }
+}
+
+/// Stateful keyed cache snapshot differ reusing CacheDiffWorkspace across updates (Trap 2).
+pub struct CacheSnapshotDiffer<K, T> {
+    priv items: Map<K, T>
+    priv order: KeyOrder<K>
+    priv version: u64
+    priv ws: CacheDiffWorkspace<K>
+}
+
+pub fn CacheSnapshotDiffer.new<K, T>() -> CacheSnapshotDiffer<K, T> {
+    CacheSnapshotDiffer {
+        items: Map.new<K, T>(),
+        order: KeyOrder.new<K>(),
+        version: 0,
+        ws: CacheDiffWorkspace.new<K>(),
+    }
+}
+
+pub fn CacheSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut differ: CacheSnapshotDiffer<K, T>,
+    next: [T],
+    key_fn: T -> K,
+    eq_fn: (T, T) -> bool,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let next_items: Map<K, T> = Map.with_capacity<K, T>(next.len())
+    let next_pos: Map<K, u64> = Map.with_capacity<K, u64>(next.len())
+    let next_order: Vec<Option<K>> = Vec.with_capacity<Option<K>>(next.len())
+    for item in next {
+        let k: K = key_fn(item)
+        let slot: u64 = next_order.len()
+        if next_pos.replace(k.clone(), slot) is .Some(prev_slot) {
+            next_order[prev_slot] = .None
+        }
+        next_items.insert(k.clone(), item.clone())
+        next_order.push(.Some(move k))
+    }
+    let changes: Vec<CacheChange<K, T>> = []
+    let old_len: u64 = differ.order.len()
+    differ.ws.removed_keys.clear()
+    loop (i_plus: u64 = old_len) {
+        if i_plus == 0 {
+            break
+        }
+        let i: u64 = i_plus - 1
+        if differ.order.get_view(i) is .Some(kv) {
+            if !next_items.contains(kv) {
+                differ.ws.removed_keys.push(clone_detached(kv))
+            }
+        }
+        continue(i)
+    }
+    let rk_len: u64 = differ.ws.removed_keys.len()
+    for ri in 0..rk_len {
+        let key: K = differ.ws.removed_keys[ri].clone()
+        let prev_idx: Option<u64> = differ.order.remove(key)
+        if differ.items.remove(key) is .Some(prev_val) {
+            changes.push(.Remove { key: move key, previous: move prev_val, previous_index: prev_idx })
+        }
+    }
+    let target_idx: u64 = 0
+    for slot_opt in move next_order {
+        if slot_opt is .Some(key) {
+            if next_items.remove(key) is .Some(next_val) {
+                if differ.items.get_view(key) is .Some(cur_val) {
+                    let existing_pos: u64 = differ.order.index_of(key) ?? target_idx
+                    if existing_pos != target_idx {
+                        let moved_to: u64 = differ.order.move_to(existing_pos, target_idx)
+                        changes.push(.Move {
+                            key: key.clone(),
+                            current: clone_detached(cur_val),
+                            current_index: moved_to,
+                            previous_index: existing_pos,
+                        })
+                    }
+                    if !eq_fn(cur_val, next_val) {
+                        let prev_owned: T = clone_detached(cur_val)
+                        differ.items.insert(key.clone(), next_val.clone())
+                        changes.push(.Update {
+                            key: move key,
+                            current: move next_val,
+                            previous: move prev_owned,
+                            current_index: .Some(target_idx),
+                            previous_index: .Some(target_idx),
+                        })
+                    }
+                } else {
+                    let inserted_at: u64 = differ.order.insert(target_idx, key.clone())
+                    differ.items.insert(key.clone(), next_val.clone())
+                    changes.push(.Add {
+                        key: move key,
+                        current: move next_val,
+                        current_index: .Some(inserted_at),
+                    })
+                }
+            }
+            target_idx += 1
+        }
+    }
+    if changes.is_empty() {
+        return .None
+    }
+    differ.version = std.u64.saturating_add(differ.version, 1)
+    .Some(ChangeSet.new(move changes, differ.version))
+}
+
+pub fn CacheSnapshotDiffer.diff<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut differ: CacheSnapshotDiffer<K, T>,
+    next: [T],
+    key_fn: T -> K,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    differ.diff_by(next, key_fn) { a, b => a == b }
+}
+
+/// Stateful single-optional-item snapshot differ emitting 0-or-1 keyed cache changes.
+@derive(Copy)
+pub struct OptionalSnapshotDiffer<K, T> {
+    priv entry: Option<CacheEntry<K, T>>
+    priv version: u64
+}
+
+pub fn OptionalSnapshotDiffer.new<K, T>() -> OptionalSnapshotDiffer<K, T> {
+    OptionalSnapshotDiffer { entry: .None, version: 0 }
+}
+
+pub fn OptionalSnapshotDiffer.diff_by<K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Storable>(
+    mut differ: OptionalSnapshotDiffer<K, T>,
+    next_opt: Option<T>,
+    key_fn: T -> K,
+    eq_fn: (T, T) -> bool,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let changes: Vec<CacheChange<K, T>> = []
+    match move std.mem.take(mut differ.entry) {
+        .None => {
+            if next_opt is .Some(cur) {
+                let k: K = key_fn(cur)
+                changes.push(.Add { key: k.clone(), current: cur.clone(), current_index: .Some(0) })
+                differ.entry = .Some(CacheEntry.new(move k, clone_detached(cur)))
+            }
+        }
+        .Some(prev_entry) => {
+            match next_opt {
+                .None => {
+                    changes.push(.Remove {
+                        key: prev_entry.key.clone(),
+                        previous: prev_entry.value.clone(),
+                        previous_index: .Some(0),
+                    })
+                }
+                .Some(cur) => {
+                    let k: K = key_fn(cur)
+                    if prev_entry.key == k {
+                        if eq_fn(prev_entry.value, cur) {
+                            differ.entry = .Some(move prev_entry)
+                            return .None
+                        }
+                        changes.push(.Update {
+                            key: k.clone(),
+                            current: cur.clone(),
+                            previous: prev_entry.value.clone(),
+                            current_index: .Some(0),
+                            previous_index: .Some(0),
+                        })
+                        differ.entry = .Some(CacheEntry.new(move k, clone_detached(cur)))
+                    } else {
+                        let pk: K = clone_detached(prev_entry.key)
+                        let pv: T = clone_detached(prev_entry.value)
+                        changes.push(.Remove {
+                            key: move pk,
+                            previous: move pv,
+                            previous_index: .Some(0),
+                        })
+                        let nk: K = clone_detached(k)
+                        let nv: T = clone_detached(cur)
+                        changes.push(.Add {
+                            key: move nk,
+                            current: move nv,
+                            current_index: .Some(0),
+                        })
+                        differ.entry = .Some(CacheEntry.new(move k, clone_detached(cur)))
+                    }
+                }
+            }
+        }
+    }
+    if changes.is_empty() {
+        return .None
+    }
+    differ.version = std.u64.saturating_add(differ.version, 1)
+    .Some(ChangeSet.new(move changes, differ.version))
+}
+
+pub fn OptionalSnapshotDiffer.diff<K: std.Clone + std.Eq + std.Storable, T: std.Clone + std.Eq + std.Storable>(
+    mut differ: OptionalSnapshotDiffer<K, T>,
+    next_opt: Option<T>,
+    key_fn: T -> K,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    differ.diff_by(next_opt, key_fn) { a, b => a == b }
+}

@@ -1,0 +1,467 @@
+namespace breactive
+
+/// Closed lifecycle state of a Command or AsyncCommand (no coupled booleans).
+@derive(Eq, Show)
+pub enum CommandState {
+    Idle
+    Running
+    Succeeded
+    Failed(str)
+    Cancelled
+}
+
+/// Policy governing overlapping execute() calls on the same Command or AsyncCommand.
+@derive(Copy, Eq, Show)
+pub enum ExecutionPolicy {
+    RejectConcurrent
+    CancelPrevious
+    Concurrent
+}
+
+priv linear struct CancelSlot {
+    active: Option<std.tasks.CancelSource>
+}
+
+priv fn release_cancel_slot(move slot: CancelSlot) {
+    let CancelSlot { active } = slot
+    match move active {
+        .Some(src) => {
+            src.cancel()
+            std.tasks.CancelSource.close(move src)
+        }
+        .None => {}
+    }
+}
+
+/// Linear execution bookkeeping shared across handles to one command.
+priv linear struct CommandCore {
+    state: Signal<CommandState>
+    executing: Signal<bool>
+    in_flight: Shared<std.sync.CachePadded<Atomic<u64>>>
+    latest: Shared<std.sync.CachePadded<Atomic<u64>>>
+    publish: Shared<Mutex<u64>>
+    cancel_slot: Shared<Mutex<CancelSlot>>
+    policy: ExecutionPolicy
+}
+
+priv fn CommandCore.new(policy: ExecutionPolicy) -> CommandCore {
+    CommandCore {
+        state: Signal.new(CommandState.Idle),
+        executing: Signal.new(false),
+        in_flight: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+        latest: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+        publish: Shared.new_mutex(0u64),
+        cancel_slot: Shared.new_mutex(CancelSlot { active: .None }),
+        policy,
+    }
+}
+
+priv fn CommandCore.share(c: CommandCore) -> CommandCore {
+    CommandCore {
+        state: c.state.share(),
+        executing: c.executing.share(),
+        in_flight: c.in_flight.share(),
+        latest: c.latest.share(),
+        publish: c.publish.share(),
+        cancel_slot: c.cancel_slot.share(),
+        policy: c.policy,
+    }
+}
+
+priv fn CommandCore.close(move c: CommandCore) {
+    let CommandCore { state, executing, in_flight, latest, publish, cancel_slot, policy: _p } = c
+    Signal.close(move state)
+    Signal.close(move executing)
+    Shared.release(move in_flight)
+    Shared.release(move latest)
+    Shared.release_mutex(move publish)
+    Shared.release_mutex_with(move cancel_slot) { move slot =>
+        release_cancel_slot(move slot)
+    }
+}
+
+priv fn try_claim_slot(core: CommandCore) -> Option<u64> {
+    match core.policy {
+        .RejectConcurrent => {
+            let (_old, ok) = core.in_flight.with { p =>
+                p.value.compare_exchange(0u64, 1u64, .AcqRel, .Acquire)
+            }
+            if !ok {
+                return .None
+            }
+        }
+        .CancelPrevious => {
+            let _prev: u64 = core.in_flight.with { p => p.value.fetch_add(1, .AcqRel) }
+        }
+        .Concurrent => {
+            let _prev: u64 = core.in_flight.with { p => p.value.fetch_add(1, .AcqRel) }
+        }
+    }
+    let gen: u64 = Shared.with_mutex(core.publish) { mut _guard =>
+        let g: u64 = core.latest.with { p => p.value.fetch_add(1, .AcqRel) }.wrapping_add(1)
+        let _e: Option<SignalChange<bool>> = core.executing.set(true)
+        let _s: Option<SignalChange<CommandState>> = core.state.set(CommandState.Running)
+        g
+    }
+    .Some(gen)
+}
+
+priv fn finish_slot(core: CommandCore, generation: u64, move terminal: CommandState) {
+    Shared.with_mutex(core.publish) { mut _guard =>
+        let prev_in_flight: u64 = core.in_flight.with { p => p.value.fetch_sub(1, .AcqRel) }
+        let cur_latest: u64 = core.latest.with { p => p.value.load(.Acquire) }
+        if cur_latest == generation {
+            let _s: Option<SignalChange<CommandState>> = core.state.set(move terminal)
+        }
+        if prev_in_flight <= 1 {
+            let _e: Option<SignalChange<bool>> = core.executing.set(false)
+        }
+    }
+}
+
+priv fn command_error_text(e: CommandError) -> str {
+    match e {
+        .Disabled => "command cannot execute"
+        .Cancelled => "command cancelled"
+        .Failed(msg) => "command failed: $msg"
+        .Reactive(re) => match re {
+            .Poisoned => "reactive error: poisoned"
+            .Cycle => "reactive error: cycle"
+            .Disposed => "reactive error: disposed"
+            .External(msg) => "reactive error: $msg"
+        }
+    }
+}
+
+priv fn terminal_from_result(res: Result<(), CommandError>) -> CommandState {
+    match res {
+        .Ok(_) => .Succeeded
+        .Err(.Cancelled) => .Cancelled
+        .Err(err) => .Failed(command_error_text(err))
+    }
+}
+
+/// Synchronous command with observable enablement (can_execute), state, and busy indicator.
+pub linear struct Command {
+    priv can_execute: ReadSignal<bool>
+    priv core: CommandCore
+}
+
+/// Creates a Command that is always enabled with ExecutionPolicy.Concurrent.
+pub fn Command.new() -> Command {
+    let always: Signal<bool> = Signal.new(true)
+    let ro: ReadSignal<bool> = always.read_only()
+    Signal.close(move always)
+    Command {
+        can_execute: move ro,
+        core: CommandCore.new(.Concurrent),
+    }
+}
+
+/// Creates a Command gated by can_execute.
+pub fn Command.with_can_execute(move can_execute: ReadSignal<bool>) -> Command {
+    Command {
+        can_execute: move can_execute,
+        core: CommandCore.new(.Concurrent),
+    }
+}
+
+pub fn Command.with_policy(move cmd: Command, policy: ExecutionPolicy) -> Command {
+    cmd.core.policy = policy
+    cmd
+}
+
+pub fn Command.share(cmd: Command) -> Command {
+    Command {
+        can_execute: cmd.can_execute.share(),
+        core: cmd.core.share(),
+    }
+}
+
+pub fn Command.close(move cmd: Command) {
+    let Command { can_execute, core } = cmd
+    ReadSignal.close(move can_execute)
+    CommandCore.close(move core)
+}
+
+pub fn Command.execution_policy(cmd: Command) -> ExecutionPolicy {
+    cmd.core.policy
+}
+
+pub fn Command.can_execute(cmd: Command) -> ReadSignal<bool> {
+    cmd.can_execute.share()
+}
+
+pub fn Command.state(cmd: Command) -> ReadSignal<CommandState> {
+    cmd.core.state.read_only()
+}
+
+pub fn Command.is_executing(cmd: Command) -> ReadSignal<bool> {
+    cmd.core.executing.read_only()
+}
+
+/// Executes an inline action respecting can_execute and ExecutionPolicy.
+/// Disabled or rejected calls return CommandError.Disabled without publishing any state change.
+pub fn Command.execute(
+    cmd: Command,
+    action: () -> Result<(), CommandError>,
+) -> () fails { CommandError } {
+    if !cmd.can_execute.get() {
+        fail .Disabled
+    }
+    let gen: u64 = match try_claim_slot(cmd.core) {
+        .Some(g) => g
+        .None => fail .Disabled
+    }
+    let res: Result<(), CommandError> = action()
+    let term: CommandState = terminal_from_result(res.clone())
+    finish_slot(cmd.core, gen, move term)
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+}
+
+/// Asynchronous command backed by Blood std.tasks CancelSource / CancelToken.
+pub linear struct AsyncCommand {
+    priv can_execute: ReadSignal<bool>
+    priv core: CommandCore
+}
+
+pub fn AsyncCommand.new() -> AsyncCommand {
+    let always: Signal<bool> = Signal.new(true)
+    let ro: ReadSignal<bool> = always.read_only()
+    Signal.close(move always)
+    AsyncCommand {
+        can_execute: move ro,
+        core: CommandCore.new(.Concurrent),
+    }
+}
+
+pub fn AsyncCommand.with_can_execute(move can_execute: ReadSignal<bool>) -> AsyncCommand {
+    AsyncCommand {
+        can_execute: move can_execute,
+        core: CommandCore.new(.Concurrent),
+    }
+}
+
+pub fn AsyncCommand.with_policy(move cmd: AsyncCommand, policy: ExecutionPolicy) -> AsyncCommand {
+    cmd.core.policy = policy
+    cmd
+}
+
+pub fn AsyncCommand.share(cmd: AsyncCommand) -> AsyncCommand {
+    AsyncCommand {
+        can_execute: cmd.can_execute.share(),
+        core: cmd.core.share(),
+    }
+}
+
+pub fn AsyncCommand.close(move cmd: AsyncCommand) {
+    let AsyncCommand { can_execute, core } = cmd
+    ReadSignal.close(move can_execute)
+    CommandCore.close(move core)
+}
+
+pub fn AsyncCommand.execution_policy(cmd: AsyncCommand) -> ExecutionPolicy {
+    cmd.core.policy
+}
+
+pub fn AsyncCommand.can_execute(cmd: AsyncCommand) -> ReadSignal<bool> {
+    cmd.can_execute.share()
+}
+
+pub fn AsyncCommand.state(cmd: AsyncCommand) -> ReadSignal<CommandState> {
+    cmd.core.state.read_only()
+}
+
+pub fn AsyncCommand.is_executing(cmd: AsyncCommand) -> ReadSignal<bool> {
+    cmd.core.executing.read_only()
+}
+
+/// Cancels any currently active execution under this AsyncCommand.
+pub fn AsyncCommand.cancel_active(cmd: AsyncCommand) {
+    let ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    let sink: std.sync.Sink<std.tasks.CancelSource> = ch.sink()
+    let _moved: bool = Shared.with_mutex(cmd.core.cancel_slot) { mut slot =>
+        match std.mem.replace(mut slot.active, .None) {
+            .Some(prev) => {
+                match sink.try_send(move prev) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.close_drain(move ch) { move src =>
+        src.cancel()
+        std.tasks.CancelSource.close(move src)
+    }
+}
+
+/// Runs an execution receiving a CancelToken under ExecutionPolicy.
+/// Under CancelPrevious, cancels the previous active CancelSource before starting the new run.
+pub fn AsyncCommand.execute(
+    cmd: AsyncCommand,
+    action: std.tasks.CancelToken -> Result<(), CommandError>,
+) -> () needs { std.tasks.Tasks } fails { CommandError } {
+    if !cmd.can_execute.get() {
+        fail .Disabled
+    }
+    if cmd.core.policy is .CancelPrevious {
+        cmd.cancel_active()
+    }
+    let gen: u64 = match try_claim_slot(cmd.core) {
+        .Some(g) => g
+        .None => fail .Disabled
+    }
+    let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let tok_cs: std.tasks.CancelSource = cs.share()
+    let tok: std.tasks.CancelToken = tok_cs.token()
+    // Install cs in cancel_slot strictly before running action, cancelling any superseded handle outside the lock.
+    let old_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    let old_sink: std.sync.Sink<std.tasks.CancelSource> = old_ch.sink()
+    let _swapped: bool = Shared.with_mutex(cmd.core.cancel_slot) { mut slot =>
+        match std.mem.replace(mut slot.active, .Some(move cs)) {
+            .Some(prev) => {
+                match old_sink.try_send(move prev) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move old_sink)
+    std.sync.Channel.close_drain(move old_ch) { move prev =>
+        if cmd.core.policy is .CancelPrevious {
+            prev.cancel()
+        }
+        std.tasks.CancelSource.close(move prev)
+    }
+
+    let res: Result<(), CommandError> = action(tok)
+    let cancelled: bool = tok.is_cancelled()
+    std.tasks.CancelSource.close(move tok_cs)
+    let term: CommandState = if cancelled {
+        .Cancelled
+    } else {
+        terminal_from_result(res.clone())
+    }
+    finish_slot(cmd.core, gen, move term)
+    if cancelled {
+        fail .Cancelled
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(err) => fail err
+    }
+}
+
+/// Ticket representing an in-flight async execution started across tasks (for deterministic overlap/cancel testing).
+pub linear struct CommandExecutionTicket {
+    priv core: CommandCore
+    priv generation: u64
+    priv cancel_source: std.tasks.CancelSource
+    priv finished: bool
+}
+
+/// Begins an async execution slot, returning a ticket whose finish()/cancel() publishes the terminal state.
+pub fn AsyncCommand.begin(cmd: AsyncCommand) -> CommandExecutionTicket fails { CommandError } {
+    if !cmd.can_execute.get() {
+        fail .Disabled
+    }
+    if cmd.core.policy is .CancelPrevious {
+        cmd.cancel_active()
+    }
+    let gen: u64 = match try_claim_slot(cmd.core) {
+        .Some(g) => g
+        .None => fail .Disabled
+    }
+    let cs: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let slot_cs: std.tasks.CancelSource = cs.share()
+    let old_ch: std.sync.Channel<std.tasks.CancelSource> = std.sync.Channel.new<std.tasks.CancelSource>(1)
+    let old_sink: std.sync.Sink<std.tasks.CancelSource> = old_ch.sink()
+    let _swapped: bool = Shared.with_mutex(cmd.core.cancel_slot) { mut slot =>
+        match std.mem.replace(mut slot.active, .Some(move slot_cs)) {
+            .Some(prev) => {
+                match old_sink.try_send(move prev) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        item.cancel()
+                        std.tasks.CancelSource.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move old_sink)
+    std.sync.Channel.close_drain(move old_ch) { move prev =>
+        if cmd.core.policy is .CancelPrevious {
+            prev.cancel()
+        }
+        std.tasks.CancelSource.close(move prev)
+    }
+    CommandExecutionTicket {
+        core: cmd.core.share(),
+        generation: gen,
+        cancel_source: move cs,
+        finished: false,
+    }
+}
+
+pub fn CommandExecutionTicket.is_cancelled(t: CommandExecutionTicket) -> bool {
+    t.cancel_source.is_cancelled()
+}
+
+pub fn CommandExecutionTicket.generation(t: CommandExecutionTicket) -> u64 {
+    t.generation
+}
+
+pub fn CommandExecutionTicket.finish(move t: CommandExecutionTicket, res: Result<(), CommandError>) {
+    let CommandExecutionTicket { core, generation, cancel_source, finished: _f } = t
+    let cancelled: bool = cancel_source.is_cancelled()
+    let term: CommandState = if cancelled {
+        .Cancelled
+    } else {
+        terminal_from_result(res)
+    }
+    finish_slot(core, generation, move term)
+    std.tasks.CancelSource.close(move cancel_source)
+    CommandCore.close(move core)
+}
+
+pub fn CommandExecutionTicket.cancel(move t: CommandExecutionTicket) {
+    let CommandExecutionTicket { core, generation, cancel_source, finished: _f } = t
+    cancel_source.cancel()
+    finish_slot(core, generation, .Cancelled)
+    std.tasks.CancelSource.close(move cancel_source)
+    CommandCore.close(move core)
+}

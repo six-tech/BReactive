@@ -1,0 +1,664 @@
+namespace breactive
+
+priv struct StreamNonCopy {
+    val: u64
+    extra: Vec<u64>
+}
+
+@derive(Copy)
+priv struct EvenFilter {}
+
+impl Predicate<u64> for EvenFilter {
+    fn matches(_s: EvenFilter, item: u64) -> bool {
+        item % 2 == 0
+    }
+}
+
+@derive(Copy)
+priv struct Times10 {}
+
+impl OwnedMapper<u64, u64> for Times10 {
+    fn map_owned(_s: Times10, item: u64) -> u64 {
+        item * 10
+    }
+}
+
+@derive(Copy)
+priv struct ErrPrefix {}
+
+impl OwnedMapper<u64, str> for ErrPrefix {
+    fn map_owned(_s: ErrPrefix, item: u64) -> str {
+        "err:$item"
+    }
+}
+
+@derive(Copy)
+priv struct OnlyEvenOpt {}
+
+impl OwnedMapper<u64, Option<u64>> for OnlyEvenOpt {
+    fn map_owned(_s: OnlyEvenOpt, item: u64) -> Option<u64> {
+        if item % 2 == 0 { .Some(item * 2) } else { .None }
+    }
+}
+
+@derive(Copy)
+priv struct EqMod10 {}
+
+impl ValueEquality<u64> for EqMod10 {
+    fn same(_s: EqMod10, a: u64, b: u64) -> bool {
+        (a % 10) == (b % 10)
+    }
+}
+
+@derive(Copy)
+priv struct CombineLabel {}
+
+impl ValueCombiner<u64, str, str> for CombineLabel {
+    fn combine(_s: CombineLabel, a: u64, b: str) -> str {
+        "$a:$b"
+    }
+}
+
+@derive(Copy)
+priv struct SumAcc {}
+
+impl ValueAccumulator<u64, u64> for SumAcc {
+    fn step(_s: SumAcc, acc: u64, item: u64) -> u64 {
+        acc + item
+    }
+}
+
+priv fn vs_double(x: u64) -> u64 { x * 2 }
+priv fn vs_fmt_err(x: u64) -> str { "e$x" }
+priv fn vs_gt2(x: u64) -> bool { x > 2 }
+priv fn vs_even_double(x: u64) -> Option<u64> { if x % 2 == 0 { .Some(x * 2) } else { .None } }
+priv fn vs_eq_mod10(a: u64, b: u64) -> bool { (a % 10) == (b % 10) }
+priv fn vs_combine_pair(a: u64, b: str) -> str { "$a$b" }
+priv fn vs_acc_sum(acc: u64, item: u64) -> u64 { acc + item }
+
+// ============================================================================
+// Layer A (affine inline-closure state machines) & Layer B (ValuePipe wrappers)
+// ============================================================================
+
+test "value_stream: map Dual API (inline state machine + MapPipe + from_u64_fn)" {
+    let ms: MapState<u64> = MapState.new<u64>()
+    let out_a: Vec<u64> = ms.apply([1u64, 2u64, 3u64]) { x => x * 10 }
+    assert_eq_u64(out_a.len(), 3)
+    assert_eq_u64(out_a[0], 10)
+    assert_eq_u64(out_a[2], 30)
+
+    let v1: Vec<u64> = [1, 2, 3]
+    let p1 = MapPipe.new(VecValuePipe.from_vec(move v1), Times10 {})
+    let out_b: Vec<u64> = p1.poll()?
+    assert_eq_u64(out_b[0], 10)
+    assert_eq_u64(out_b[2], 30)
+
+    let v2: Vec<u64> = [2, 5]
+    let p2 = MapPipe.from_u64_fn(VecValuePipe.from_vec(move v2), vs_double)
+    let out_c: Vec<u64> = p2.poll()?
+    assert_eq_u64(out_c[0], 4)
+    assert_eq_u64(out_c[1], 10)
+}
+
+test "value_stream: map_err Dual API" {
+    let st: MapErrState<u64, str> = MapErrState.new<u64, str>()
+    let batch: Vec<Result<u64, u64>> = [.Ok(1u64), .Err(7u64)]
+    let out_a: Vec<Result<u64, str>> = st.apply(move batch) { e => "code:$e" }
+    assert out_a[0] is .Ok(1)
+    assert out_a[1] is .Err(msg) && msg == "code:7"
+
+    let src: Vec<Result<u64, u64>> = [.Ok(2u64), .Err(9u64)]
+    let p = MapErrPipe.from_str_fn(VecValuePipe.from_vec(move src), vs_fmt_err)
+    let out_b: Vec<Result<u64, str>> = p.poll()?
+    assert out_b[0] is .Ok(2)
+    assert out_b[1] is .Err(msg2) && msg2 == "e9"
+
+    let src2: Vec<Result<u64, u64>> = [.Err(3u64)]
+    let p2 = MapErrPipe.new(VecValuePipe.from_vec(move src2), ErrPrefix {})
+    let out_c: Vec<Result<u64, str>> = p2.poll()?
+    assert out_c[0] is .Err(msg3) && msg3 == "err:3"
+}
+
+test "value_stream: start_with Dual API emits initial exactly once" {
+    let st: StartWithState<u64> = StartWithState.new(0u64)
+    let sb1: Vec<u64> = [1, 2]
+    let b1: Vec<u64> = st.apply(move sb1)
+    assert_eq_u64(b1.len(), 3)
+    assert_eq_u64(b1[0], 0)
+    assert_eq_u64(b1[1], 1)
+    let sb2: Vec<u64> = [3]
+    let b2: Vec<u64> = st.apply(move sb2)
+    assert_eq_u64(b2.len(), 1)
+    assert_eq_u64(b2[0], 3)
+
+    let v5: Vec<u64> = [5]
+    let p = StartWithPipe.new(VecValuePipe.from_vec(move v5), 4u64)
+    assert_true(p.has_pending())
+    let out: Vec<u64> = p.poll()?
+    assert_eq_u64(out.len(), 2)
+    assert_eq_u64(out[0], 4)
+    assert_eq_u64(out[1], 5)
+    assert_false(p.has_pending())
+}
+
+test "value_stream: filter forwards non-Clone values without cloning" {
+    let fs: FilterState<StreamNonCopy> = FilterState.new<StreamNonCopy>()
+    let batch: Vec<StreamNonCopy> = [
+        StreamNonCopy { val: 1, extra: [10] },
+        StreamNonCopy { val: 2, extra: [20, 30] },
+        StreamNonCopy { val: 3, extra: [40] },
+    ]
+    let kept: Vec<StreamNonCopy> = fs.apply(move batch) { item => item.val % 2 == 1 }
+    assert_eq_u64(kept.len(), 2)
+    assert_eq_u64(kept[0].val, 1)
+    assert_eq_u64(kept[1].val, 3)
+
+    let v_f1: Vec<u64> = [1, 2, 3, 4]
+    let p = FilterPipe.from_fn(VecValuePipe.from_vec(move v_f1), vs_gt2)
+    let out: Vec<u64> = p.poll()?
+    assert_eq_u64(out.len(), 2)
+    assert_eq_u64(out[0], 3)
+    assert_eq_u64(out[1], 4)
+
+    let v_f2: Vec<u64> = [1, 2, 3, 4]
+    let p2 = FilterPipe.new(VecValuePipe.from_vec(move v_f2), EvenFilter {})
+    let out2: Vec<u64> = p2.poll()?
+    assert_eq_u64(out2[0], 2)
+    assert_eq_u64(out2[1], 4)
+}
+
+test "value_stream: filter_map Dual API" {
+    let st: FilterMapState<u64> = FilterMapState.new<u64>()
+    let out_a: Vec<u64> = st.apply([1u64, 2u64, 3u64, 4u64]) { x =>
+        if x % 2 == 0 { .Some(x * 10) } else { .None }
+    }
+    assert_eq_u64(out_a.len(), 2)
+    assert_eq_u64(out_a[0], 20)
+    assert_eq_u64(out_a[1], 40)
+
+    let v_fm1: Vec<u64> = [1, 2, 3, 4]
+    let p1 = FilterMapPipe.new(VecValuePipe.from_vec(move v_fm1), OnlyEvenOpt {})
+    let out_b: Vec<u64> = p1.poll()?
+    assert_eq_u64(out_b[0], 4)
+    assert_eq_u64(out_b[1], 8)
+
+    let v_fm2: Vec<u64> = [1, 2, 4]
+    let p2 = FilterMapPipe.from_u64_fn(VecValuePipe.from_vec(move v_fm2), vs_even_double)
+    let out_c: Vec<u64> = p2.poll()?
+    assert_eq_u64(out_c[0], 4)
+    assert_eq_u64(out_c[1], 8)
+}
+
+test "value_stream: distinct_until_changed and distinct_until_changed_by" {
+    let vd1: Vec<u64> = [1, 1, 2, 2, 1]
+    let p = DistinctPipe.new(VecValuePipe.from_vec(move vd1))
+    let out: Vec<u64> = p.poll()?
+    assert_eq_u64(out.len(), 3)
+    assert_eq_u64(out[0], 1)
+    assert_eq_u64(out[1], 2)
+    assert_eq_u64(out[2], 1)
+
+    let vd2: Vec<u64> = [11, 21, 22, 32, 13]
+    let pb = DistinctByPipe.from_fn(VecValuePipe.from_vec(move vd2), vs_eq_mod10)
+    let out_b: Vec<u64> = pb.poll()?
+    assert_eq_u64(out_b.len(), 3)
+    assert_eq_u64(out_b[0], 11)
+    assert_eq_u64(out_b[1], 22)
+    assert_eq_u64(out_b[2], 13)
+
+    let vd3: Vec<u64> = [1, 11, 2]
+    let pb2 = DistinctByPipe.new(VecValuePipe.from_vec(move vd3), EqMod10 {})
+    let out_c: Vec<u64> = pb2.poll()?
+    assert_eq_u64(out_c.len(), 2)
+    assert_eq_u64(out_c[0], 1)
+    assert_eq_u64(out_c[1], 2)
+}
+
+test "value_stream: skip, take, and first" {
+    let vs1: Vec<u64> = [1, 2, 3, 4]
+    let sp = SkipPipe.new(VecValuePipe.from_vec(move vs1), 2)
+    let s_out: Vec<u64> = sp.poll()?
+    assert_eq_u64(s_out.len(), 2)
+    assert_eq_u64(s_out[0], 3)
+    assert_eq_u64(s_out[1], 4)
+
+    let vt1: Vec<u64> = [1, 2, 3]
+    let tp = TakePipe.new(VecValuePipe.from_vec(move vt1), 2)
+    let t_out: Vec<u64> = tp.poll()?
+    assert_eq_u64(t_out.len(), 2)
+    assert_eq_u64(t_out[0], 1)
+    assert_eq_u64(t_out[1], 2)
+    assert_true(tp.is_ended())
+
+    let vf1: Vec<u64> = [9, 8]
+    let fp = TakePipe.first(VecValuePipe.from_vec(move vf1))
+    let f_out: Vec<u64> = fp.poll()?
+    assert_eq_u64(f_out.len(), 1)
+    assert_eq_u64(f_out[0], 9)
+    assert_true(fp.is_ended())
+
+    let vz1: Vec<u64> = [1]
+    let zero = TakePipe.new(VecValuePipe.from_vec(move vz1), 0)
+    assert_true(zero.is_ended())
+    assert_eq_u64(zero.poll()?.len(), 0)
+}
+
+test "value_stream: take_until ends on notifier emission including replaying signal" {
+    let values: EventBus<u64> = EventBus.new()
+    let stop: EventBus<u64> = EventBus.new()
+    let ev_s: EventStream<u64> = values.stream()
+    let st_s: EventStream<u64> = stop.stream()
+    let pipe = TakeUntilPipe.new(ev_s.subscribe_raw(), st_s.subscribe_raw())
+    EventStream.close(move ev_s)
+    EventStream.close(move st_s)
+    values.emit(1u64)
+    values.emit(2u64)
+    let b1_res: Result<Vec<u64>, ReactiveError> = try {
+        let xs: Vec<u64> = TakeUntilPipe.poll<DeliveryMailbox<u64>, DeliveryMailbox<u64>, u64, u64>(mut pipe)?
+        xs
+    }
+    assert b1_res is .Ok(b1) && b1.len() == 2
+    stop.emit(0u64)
+    values.emit(3u64)
+    let b2_res: Result<Vec<u64>, ReactiveError> = try {
+        let xs: Vec<u64> = TakeUntilPipe.poll<DeliveryMailbox<u64>, DeliveryMailbox<u64>, u64, u64>(mut pipe)?
+        xs
+    }
+    assert b2_res is .Ok(b2) && b2.len() == 0
+    assert_true(pipe.is_ended())
+    let TakeUntilPipe { upstream: u_m, notifier: n_m, state: _s, _tag: _t } = pipe
+    DeliveryMailbox.close(move u_m)
+    DeliveryMailbox.close(move n_m)
+    EventBus.close(move values)
+    EventBus.close(move stop)
+
+    // Replaying notifier ends immediately
+    let sig: Signal<bool> = Signal.new(false)
+    let v_tu: Vec<u64> = [10, 20]
+    let src2 = VecValuePipe.from_vec(move v_tu)
+    let pipe2 = TakeUntilPipe.new(move src2, sig.values())
+    let p2_res: Result<Vec<u64>, ReactiveError> = try {
+        let xs: Vec<u64> = TakeUntilPipe.poll<VecValuePipe<u64>, SignalValueStream<bool>, u64, bool>(mut pipe2)?
+        xs
+    }
+    assert p2_res is .Ok(p2_v) && p2_v.len() == 0
+    assert_true(pipe2.is_ended())
+    let TakeUntilPipe { upstream: _u2, notifier: n2, state: _s2, _tag: _t2 } = pipe2
+    SignalValueStream.close(move n2)
+    Signal.close(move sig)
+}
+
+test "value_stream: merge interleaves both streams" {
+    let ml: Vec<u64> = [1, 2]
+    let mr: Vec<u64> = [10, 20]
+    let mp = MergePipe.new(VecValuePipe.from_vec(move ml), VecValuePipe.from_vec(move mr))
+    let out: Vec<u64> = mp.poll()?
+    assert_eq_u64(out.len(), 4)
+    assert_eq_u64(out[0], 1)
+    assert_eq_u64(out[1], 2)
+    assert_eq_u64(out[2], 10)
+    assert_eq_u64(out[3], 20)
+}
+
+test "value_stream: combine_latest waits for both then emits on either" {
+    let st: CombineLatestState<u64, str> = CombineLatestState.new<u64, str>()
+    let cl1: Vec<u64> = [1]
+    assert_eq_u64(st.apply_left(move cl1) { n, s => "$n$s" }.len(), 0)
+    let cr1: Vec<str> = ["a"]
+    let r1: Vec<str> = st.apply_right(move cr1) { n, s => "$n$s" }
+    assert_eq_u64(r1.len(), 1)
+    assert_eq_str(r1[0], "1a")
+    let cl2: Vec<u64> = [2]
+    let r2: Vec<str> = st.apply_left(move cl2) { n, s => "$n$s" }
+    assert_eq_str(r2[0], "2a")
+    let cr2: Vec<str> = ["b"]
+    let r3: Vec<str> = st.apply_right(move cr2) { n, s => "$n$s" }
+    assert_eq_str(r3[0], "2b")
+
+    let cpl: Vec<u64> = [1, 2]
+    let cpr: Vec<str> = ["x", "y"]
+    let cp = CombineLatestPipe.from_str_fn(
+        VecValuePipe.from_vec(move cpl),
+        VecValuePipe.from_vec(move cpr),
+        vs_combine_pair,
+    )
+    let out: Vec<str> = cp.poll()?
+    assert_eq_u64(out.len(), 2)
+    assert_eq_str(out[0], "2x")
+    assert_eq_str(out[1], "2y")
+}
+
+test "value_stream: with_latest_from emits only on primary" {
+    let st: WithLatestFromState<str> = WithLatestFromState.new<str>()
+    let empty_s: Vec<str> = []
+    let empty_u: Vec<u64> = []
+    let s_view: Vec<str> = ["view"]
+    let s_ed: Vec<str> = ["edit", "save"]
+    assert_eq_u64(st.apply([1u64], move empty_s) { n, m => "$n:$m" }.len(), 0)
+    let out1: Vec<str> = st.apply([1u64], move s_view) { n, m => "$n:$m" }
+    assert_eq_str(out1[0], "1:view")
+    let out2: Vec<str> = st.apply(empty_u, move s_ed) { n, m => "$n:$m" }
+    assert_eq_u64(out2.len(), 0)
+    let empty_s2: Vec<str> = []
+    let out3: Vec<str> = st.apply([2u64], move empty_s2) { n, m => "$n:$m" }
+    assert_eq_str(out3[0], "2:save")
+
+    let wpl: Vec<u64> = [3, 4]
+    let wpr: Vec<str> = ["idle", "busy"]
+    let wp = WithLatestFromPipe.new(
+        VecValuePipe.from_vec(move wpl),
+        VecValuePipe.from_vec(move wpr),
+        CombineLabel {},
+    )
+    let out4: Vec<str> = wp.poll()?
+    assert_eq_u64(out4.len(), 2)
+    assert_eq_str(out4[0], "3:busy")
+    assert_eq_str(out4[1], "4:busy")
+}
+
+test "value_stream: switch_map drops superseded inner generations and stops on dispose" {
+    let sw_o: Vec<u64> = [1]
+    let outer: VecValuePipe<u64> = VecValuePipe.from_vec(move sw_o)
+    let q: DeliveryQueue<(u64, u64)> = DeliveryQueue.new<(u64, u64)>()
+    let sw = SwitchMapPipe.new(move outer, q.subscribe())
+    let b1_res: Result<Vec<u64>, ReactiveError> = try { sw.poll()? }
+    let .Ok(b1) = b1_res else {
+        assert false
+        SwitchMapPipe.close(move sw)
+        DeliveryQueue.close(move q)
+        return
+    }
+    assert_eq_u64(b1.len(), 0)
+    assert_eq_u64(sw.generation(), 1)
+    q.push((0u64, 999u64))
+    q.push((1u64, 101u64))
+    q.push((1u64, 102u64))
+    let b2_res: Result<Vec<u64>, ReactiveError> = try { sw.poll()? }
+    let .Ok(b2) = b2_res else {
+        assert false
+        SwitchMapPipe.close(move sw)
+        DeliveryQueue.close(move q)
+        return
+    }
+    assert_eq_u64(b2.len(), 2)
+    assert_eq_u64(b2[0], 101)
+    assert_eq_u64(b2[1], 102)
+    SwitchMapPipe.close(move sw)
+    DeliveryQueue.close(move q)
+
+    let sm: SwitchMapState<str> = SwitchMapState.new<str>()
+    let sa: Vec<str> = ["a"]
+    let sb: Vec<str> = ["b"]
+    let i1: Vec<u64> = [1]
+    let i2: Vec<u64> = [2]
+    let i3: Vec<u64> = [3]
+    assert_true(sm.select_outer(move sa))
+    let g1: u64 = sm.generation()
+    assert_true(sm.select_outer(move sb))
+    let g2: u64 = sm.generation()
+    assert_eq_u64(sm.accept_inner(g1, move i1).len(), 0)
+    assert_eq_u64(sm.accept_inner(g2, move i2)[0], 2)
+    sm.dispose()
+    assert_true(sm.is_disposed())
+    assert_eq_u64(sm.accept_inner(g2, move i3).len(), 0)
+}
+
+test "value_stream: scan accumulates independently per instance" {
+    let sc1: Vec<u64> = [1, 2, 3]
+    let p1 = ScanPipe.from_u64_fn(VecValuePipe.from_vec(move sc1), 0u64, vs_acc_sum)
+    let out1: Vec<u64> = p1.poll()?
+    assert_eq_u64(out1.len(), 3)
+    assert_eq_u64(out1[0], 1)
+    assert_eq_u64(out1[1], 3)
+    assert_eq_u64(out1[2], 6)
+
+    let sc2: Vec<u64> = [3, 4]
+    let p2 = ScanPipe.new(VecValuePipe.from_vec(move sc2), 10u64, SumAcc {})
+    let out2: Vec<u64> = p2.poll()?
+    assert_eq_u64(out2[0], 13)
+    assert_eq_u64(out2[1], 17)
+}
+
+test "value_stream: pairwise emits (previous, current)" {
+    let pw: Vec<u64> = [1, 2, 5]
+    let pp = PairwisePipe.new(VecValuePipe.from_vec(move pw))
+    let out: Vec<(u64, u64)> = pp.poll()?
+    assert_eq_u64(out.len(), 2)
+    assert_eq_u64(out[0].0, 1)
+    assert_eq_u64(out[0].1, 2)
+    assert_eq_u64(out[1].0, 2)
+    assert_eq_u64(out[1].1, 5)
+}
+
+test "value_stream: share multicasts, ignores stale gen, retries failed connect, tears down" {
+    let hub: ShareHub<u64> = ShareHub.new<u64>(false)
+    let (s1, g1_opt) = hub.subscribe()
+    let .Some(g1) = g1_opt else {
+        assert false
+        ShareSubscriber.close(move s1)
+        ShareHub.close(move hub)
+        return
+    }
+    let (s2, g2_opt) = hub.subscribe()
+    assert g2_opt is .None
+    assert_true(hub.is_upstream_connected())
+    assert_eq_u64(hub.subscriber_count(), 2)
+    assert_true(hub.publish(g1, 10u64))
+    assert_true(hub.publish(g1, 20u64))
+    let o1: Vec<u64> = []
+    let o2: Vec<u64> = []
+    assert_eq_u64(s1.drain_into(mut o1), 2)
+    assert_eq_u64(s2.drain_into(mut o2), 2)
+    assert_eq_u64(o1[0], 10)
+    assert_eq_u64(o2[1], 20)
+    ShareSubscriber.close(move s1)
+    assert_true(hub.is_upstream_connected())
+    ShareSubscriber.close(move s2)
+    assert_false(hub.is_upstream_connected())
+
+    // Failed connect rolls back so next subscriber retries
+    let (s3, g3_opt) = hub.subscribe()
+    let .Some(g3) = g3_opt else {
+        assert false
+        ShareSubscriber.close(move s3)
+        ShareHub.close(move hub)
+        return
+    }
+    hub.fail_connect(g3)
+    assert_false(hub.is_upstream_connected())
+    let (s4, g4_opt) = hub.subscribe()
+    let .Some(g4) = g4_opt else {
+        assert false
+        ShareSubscriber.close(move s3)
+        ShareSubscriber.close(move s4)
+        ShareHub.close(move hub)
+        return
+    }
+    // Stale predecessor generation is ignored
+    assert_false(hub.publish(g1, 999u64))
+    assert_true(hub.publish(g4, 55u64))
+    assert_eq_u64(s4.pop() ?? 0, 55)
+    ShareSubscriber.close(move s3)
+    ShareSubscriber.close(move s4)
+    ShareHub.close(move hub)
+}
+
+test "value_stream: share_replay gives late subscribers latest value and resets on last leave" {
+    let hub: ShareHub<u64> = ShareHub.new<u64>(true)
+    let (s1, g1_opt) = hub.subscribe()
+    let .Some(g1) = g1_opt else {
+        assert false
+        ShareSubscriber.close(move s1)
+        ShareHub.close(move hub)
+        return
+    }
+    assert_true(hub.publish(g1, 1u64))
+    assert_true(hub.publish(g1, 2u64))
+    let (late, g2_opt) = hub.subscribe()
+    assert g2_opt is .None
+    assert_true(hub.publish(g1, 3u64))
+    let o1: Vec<u64> = []
+    let o_late: Vec<u64> = []
+    assert_eq_u64(s1.drain_into(mut o1), 3)
+    assert_eq_u64(late.drain_into(mut o_late), 2)
+    assert_eq_u64(o_late[0], 2)
+    assert_eq_u64(o_late[1], 3)
+    ShareSubscriber.close(move s1)
+    ShareSubscriber.close(move late)
+    let (fresh, _g3) = hub.subscribe()
+    assert_false(fresh.has_pending())
+    ShareSubscriber.close(move fresh)
+    ShareHub.close(move hub)
+}
+
+// ============================================================================
+// Virtual-clock timed combinator tests (ManualScheduler mandatory, zero sleep!)
+// ============================================================================
+
+test "value_stream: debounce emits last value of each burst and cancels on close" {
+    let clock: ManualClock = ManualClock.new()
+    let cs: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs) } {
+        let deb: DebounceState<u64> = DebounceState.new<u64>(10_000)
+        let dv1: Vec<u64> = [1]
+        let dv2: Vec<u64> = [2]
+        let dv3: Vec<u64> = [3]
+        assert_eq_u64(deb.ingest(move dv1).len(), 0)
+        assert_eq_u64(clock.advance_ns(6_000).len(), 0)
+        assert_eq_u64(deb.ingest(move dv2).len(), 0)
+        assert_eq_u64(clock.advance_ns(9_000).len(), 0)
+        let due1: Vec<u64> = clock.advance_ns(1_000)
+        assert_eq_u64(due1.len(), 1)
+        assert_eq_u64(deb.fire(due1[0]) ?? 0, 2)
+
+        assert_eq_u64(deb.ingest(move dv3).len(), 0)
+        assert_eq_u64(clock.pending_count(), 1)
+        deb.close()
+        assert_eq_u64(clock.pending_count(), 0)
+    }
+    ManualClock.close(move clock)
+}
+
+test "value_stream: throttle forwards leading value of each window without timers" {
+    let clock: ManualClock = ManualClock.new()
+    let cs: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs) } {
+        let th: ThrottleState = ThrottleState.new(10_000)
+        let tv1: Vec<u64> = [1, 2]
+        let tv2: Vec<u64> = [3]
+        let tv3: Vec<u64> = [4, 5]
+        let o1: Vec<u64> = th.apply(move tv1)
+        assert_eq_u64(o1.len(), 1)
+        assert_eq_u64(o1[0], 1)
+        let _d1: Vec<u64> = clock.advance_ns(9_000)
+        assert_eq_u64(th.apply(move tv2).len(), 0)
+        let _d2: Vec<u64> = clock.advance_ns(1_000)
+        let o2: Vec<u64> = th.apply(move tv3)
+        assert_eq_u64(o2.len(), 1)
+        assert_eq_u64(o2[0], 4)
+        assert_eq_u64(clock.pending_count(), 0)
+    }
+    ManualClock.close(move clock)
+}
+
+test "value_stream: sample aligns to subscription origin grid and stays idle when empty" {
+    let clock: ManualClock = ManualClock.new()
+    let cs: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs) } {
+        let smp: SampleState<u64> = SampleState.new<u64>(10_000)
+        let sv1: Vec<u64> = [1, 2]
+        let sv2: Vec<u64> = [3]
+        let _d0: Vec<u64> = clock.advance_ns(3_000)
+        assert_eq_u64(smp.ingest(move sv1).len(), 0)
+        assert_eq_u64(clock.advance_ns(6_000).len(), 0)
+        let due1: Vec<u64> = clock.advance_ns(1_000)
+        assert_eq_u64(due1.len(), 1)
+        assert_eq_u64(smp.fire(due1[0]) ?? 0, 2)
+        // No value, no timer
+        assert_eq_u64(clock.advance_ns(20_000).len(), 0)
+        assert_eq_u64(clock.pending_count(), 0)
+        // At 35ms, tick lands on 40ms (5ms later)
+        let _d2: Vec<u64> = clock.advance_ns(5_000)
+        assert_eq_u64(smp.ingest(move sv2).len(), 0)
+        assert_eq_u64(clock.advance_ns(4_000).len(), 0)
+        let due2: Vec<u64> = clock.advance_ns(1_000)
+        assert_eq_u64(due2.len(), 1)
+        assert_eq_u64(smp.fire(due2[0]) ?? 0, 3)
+        smp.close()
+    }
+    ManualClock.close(move clock)
+}
+
+test "value_stream: zero durations forward every value immediately" {
+    let clock: ManualClock = ManualClock.new()
+    let cs: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs) } {
+        let deb: DebounceState<u64> = DebounceState.new<u64>(0)
+        let th: ThrottleState = ThrottleState.new(0)
+        let smp: SampleState<u64> = SampleState.new<u64>(0)
+        let z1: Vec<u64> = [1, 2]
+        let z2: Vec<u64> = [1, 2]
+        let z3: Vec<u64> = [1, 2]
+        let o1: Vec<u64> = deb.ingest(move z1)
+        let o2: Vec<u64> = th.apply(move z2)
+        let o3: Vec<u64> = smp.ingest(move z3)
+        assert_eq_u64(o1.len(), 2)
+        assert_eq_u64(o2.len(), 2)
+        assert_eq_u64(o3.len(), 2)
+        deb.close()
+        smp.close()
+    }
+    ManualClock.close(move clock)
+}
+
+test "value_stream: chained ValuePipe over SignalValueStream" {
+    let sig: Signal<u64> = Signal.new(1u64)
+    let vs: SignalValueStream<u64> = sig.values()
+    let p_skip = SkipPipe.new(move vs, 1)
+    let p_filt = FilterPipe.from_fn(move p_skip, vs_gt2)
+    let p_dist = DistinctPipe.new(move p_filt)
+    let _c1: SignalChange<u64> = sig.replace(2u64)
+    let _c2: SignalChange<u64> = sig.replace(3u64)
+    let _c3: SignalChange<u64> = sig.replace(3u64)
+    let _c4: SignalChange<u64> = sig.replace(4u64)
+    let out_res: Result<Vec<u64>, ReactiveError> = try {
+        let xs: Vec<u64> = DistinctPipe.poll<FilterPipe<SkipPipe<SignalValueStream<u64>, u64>, u64, FnPredicate<u64>>, u64>(mut p_dist)?
+        xs
+    }
+    assert out_res is .Ok(out) && out.len() == 2 && out[0] == 3 && out[1] == 4
+    let DistinctPipe { upstream: pf, state: _ds } = p_dist
+    let FilterPipe { upstream: ps, pred: _pr, state: _fs } = pf
+    let SkipPipe { upstream: orig, state: _ss, _tag: _tg } = ps
+    SignalValueStream.close(move orig)
+    Signal.close(move sig)
+}
+
+test "value_stream: timed ValuePipe wrappers (DebouncePipe, ThrottlePipe, SamplePipe)" {
+    let clock: ManualClock = ManualClock.new()
+    let cs: Shared<Mutex<ManualClockState>> = clock.share_state()
+    provide { ManualScheduler(move cs) } {
+        let wp1: Vec<u64> = [5]
+        let deb = DebouncePipe.new(VecValuePipe.from_vec(move wp1), 100)
+        let d_poll: Result<Vec<u64>, ReactiveError> = try { deb.poll()? }
+        assert d_poll is .Ok(dv) && dv.len() == 0
+        assert_true(deb.is_armed())
+        let d_due: Vec<u64> = clock.advance_ns(100)
+        assert_eq_u64(deb.fire(d_due[0]) ?? 0, 5)
+        deb.close()
+
+        let wp2: Vec<u64> = [1, 2]
+        let thr = ThrottlePipe.new(VecValuePipe.from_vec(move wp2), 100)
+        let t_poll: Result<Vec<u64>, ReactiveError> = try { thr.poll()? }
+        assert t_poll is .Ok(tv) && tv.len() == 1 && tv[0] == 1
+
+        let wp3: Vec<u64> = [7, 8]
+        let smp = SamplePipe.new(VecValuePipe.from_vec(move wp3), 100)
+        let s_poll: Result<Vec<u64>, ReactiveError> = try { smp.poll()? }
+        assert s_poll is .Ok(sv) && sv.len() == 0
+        assert_true(smp.is_armed())
+        let s_due: Vec<u64> = clock.advance_ns(100)
+        assert_eq_u64(smp.fire(s_due[0]) ?? 0, 8)
+        smp.close()
+    }
+    ManualClock.close(move clock)
+}

@@ -1,0 +1,53 @@
+namespace breactive
+
+/// Serialized FIFO output queue for operators combining multiple inputs.
+/// Values pushed under the operator's state lock are delivered strictly in compute order
+/// after unlocking, with zero callbacks invoked under lock.
+pub linear struct OrderedEmitter<V> {
+    priv queue: DeliveryQueue<V>
+}
+
+pub fn OrderedEmitter.new<V: std.Portable>() -> OrderedEmitter<V> {
+    OrderedEmitter { queue: DeliveryQueue.new<V>() }
+}
+
+pub fn OrderedEmitter.share<V: std.Portable>(e: OrderedEmitter<V>) -> OrderedEmitter<V> {
+    OrderedEmitter { queue: e.queue.share() }
+}
+
+pub fn OrderedEmitter.subscribe<V: std.Portable>(e: OrderedEmitter<V>) -> DeliveryMailbox<V> {
+    e.queue.subscribe()
+}
+
+pub fn OrderedEmitter.push<V: std.Clone + std.Portable>(e: OrderedEmitter<V>, move value: V) {
+    e.queue.push(move value)
+}
+
+/// Pushes an optional value when Some (convenient inside Shared.with_mutex blocks).
+pub fn OrderedEmitter.push_some<V: std.Clone + std.Portable>(e: OrderedEmitter<V>, move opt: Option<V>) {
+    if opt is .Some(val) {
+        e.queue.push(move val)
+    }
+}
+
+/// Zero-clone single-subscriber push for non-Clone values.
+pub fn OrderedEmitter.push_single<V: std.Portable>(e: OrderedEmitter<V>, move value: V) -> bool fails { CollectionError } {
+    e.queue.push_single(move value)?
+}
+
+pub fn OrderedEmitter.has_pending<V: std.Portable>(e: OrderedEmitter<V>) -> bool {
+    e.queue.has_pending()
+}
+
+pub fn OrderedEmitter.pending_count<V: std.Portable>(e: OrderedEmitter<V>) -> u64 {
+    e.queue.pending_count()
+}
+
+pub fn OrderedEmitter.subscriber_count<V: std.Portable>(e: OrderedEmitter<V>) -> u64 {
+    e.queue.subscriber_count()
+}
+
+pub fn OrderedEmitter.close<V: std.Portable>(move e: OrderedEmitter<V>) {
+    let OrderedEmitter { queue } = e
+    queue.close()
+}

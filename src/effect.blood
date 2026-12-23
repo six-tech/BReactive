@@ -1,0 +1,67 @@
+namespace breactive
+
+/// Functor trait for executing side effects inside Effect.run_with.
+pub trait EffectHandler<T> {
+    fn on_value(s: Self, value: T)
+}
+
+/// Linear mailbox watcher running side effects for every received value until disposed/closed.
+/// Disposing unsubscribes immediately so later emissions are ignored.
+pub linear struct Effect<T> {
+    priv mailbox: DeliveryMailbox<T>
+    priv active: bool
+}
+
+/// Starts watching a DeliveryMailbox.
+pub fn Effect.watch<T: std.Portable>(move mailbox: DeliveryMailbox<T>) -> Effect<T> {
+    Effect { mailbox: move mailbox, active: true }
+}
+
+/// Returns true while the Effect is still active (not disposed).
+pub fn Effect.is_active<T: std.Portable>(e: Effect<T>) -> bool {
+    e.active
+}
+
+/// Returns true if the underlying mailbox has pending items (O(1) lock-free check).
+pub fn Effect.has_pending<T: std.Portable>(e: Effect<T>) -> bool {
+    e.active && e.mailbox.has_pending()
+}
+
+/// Drains all queued items, invoking inline closure handler strictly outside all locks.
+pub fn Effect.drain<T: std.Portable>(e: Effect<T>, handler: T -> ()) -> u64 {
+    if !e.active {
+        return 0
+    }
+    e.mailbox.drain_with(handler)
+}
+
+/// Drains all queued items using a functor trait implementing EffectHandler<T>.
+pub fn Effect.drain_with_handler<T: std.Portable, H: ?Discard + EffectHandler<T>>(e: Effect<T>, handler: H) -> u64 {
+    if !e.active {
+        return 0
+    }
+    loop (count: u64 = 0) {
+        match e.mailbox.pop() {
+            .Some(val) => {
+                handler.on_value(val)
+                continue(count + 1)
+            }
+            .None => break count
+        }
+    }
+}
+
+/// Disposes the Effect immediately, unsubscribing and releasing all shared resources.
+pub fn Effect.dispose<T: std.Portable>(move e: Effect<T>) {
+    let Effect { mailbox, active: _a } = e
+    DeliveryMailbox.close(move mailbox)
+}
+
+/// Moves an Effect into a DisposeBag via its underlying mailbox? No — disposes it cleanly via stop().
+pub fn Effect.stop<T: std.Portable>(mut e: Effect<T>) -> bool {
+    if !e.active {
+        return false
+    }
+    e.active = false
+    e.mailbox.unsubscribe()
+}

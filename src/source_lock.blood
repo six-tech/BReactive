@@ -1,0 +1,128 @@
+namespace breactive
+
+/// Re-entrancy-safe mutex wrapper for SourceList and SourceCache.
+/// Detects same-thread re-entry via Mutex.is_held_by_current_task (zero thread_local!).
+pub linear struct SourceLock<S> {
+    priv state: Shared<Mutex<S>>
+    priv release_requested: Shared<std.sync.CachePadded<Atomic<u8>>>
+}
+
+pub fn SourceLock.new<S: std.Portable>(move value: S) -> SourceLock<S> {
+    SourceLock {
+        state: Shared.new_mutex<S>(move value),
+        release_requested: Shared.new(std.sync.CachePadded.new(Atomic.new(0u8))),
+    }
+}
+
+pub fn SourceLock.share<S: std.Portable>(lock: SourceLock<S>) -> SourceLock<S> {
+    SourceLock {
+        state: lock.state.share(),
+        release_requested: lock.release_requested.share(),
+    }
+}
+
+pub fn SourceLock.close<S: std.Portable>(move lock: SourceLock<S>) {
+    let SourceLock { state, release_requested } = lock
+    Shared.release_mutex(move state)
+    Shared.release(move release_requested)
+}
+
+pub fn SourceLock.close_with<S: ?Discard + std.Portable>(move lock: SourceLock<S>, drop_fn: (move S) -> ()) {
+    let SourceLock { state, release_requested } = lock
+    Shared.release_mutex_with(move state, drop_fn)
+    Shared.release(move release_requested)
+}
+
+/// True when the calling task/thread currently holds this lock (zero thread_local!).
+pub fn SourceLock.is_held_by_current_task<S: std.Portable>(lock: SourceLock<S>) -> bool {
+    Shared.with(lock.state) { m => m.is_held_by_current_task() }
+}
+
+/// True when a previous holder panicked/trapped while holding this lock.
+pub fn SourceLock.is_poisoned<S: std.Portable>(lock: SourceLock<S>) -> bool {
+    Shared.with(lock.state) { m => m.is_poisoned() }
+}
+
+/// Asks the current holder to run deferred suspension resumes upon unlock.
+pub fn SourceLock.request_release<S: std.Portable>(lock: SourceLock<S>) {
+    lock.release_requested.with { p => p.value.store(1u8, .SeqCst) }
+    std.sync.fence(.SeqCst)
+}
+
+/// Consumes any pending release request flag.
+pub fn SourceLock.take_release_request<S: std.Portable>(lock: SourceLock<S>) -> bool {
+    if lock.release_requested.with({ p => p.value.load(.Acquire) }) == 0u8 {
+        return false
+    }
+    lock.release_requested.with { p => p.value.swap(0u8, .AcqRel) != 0u8 }
+}
+
+/// Runs body under the lock, failing NestedUpdate on same-thread re-entry and Poisoned if poisoned.
+@inline
+pub fn SourceLock.with_lock<S: std.Portable, R: ?Discard>(
+    lock: SourceLock<S>,
+    body: (mut S) -> R,
+) -> R fails { CollectionError } {
+    if lock.is_poisoned() {
+        fail .Poisoned
+    }
+    if lock.is_held_by_current_task() {
+        fail .NestedUpdate
+    }
+    Shared.with_mutex(lock.state, body)
+}
+
+/// Runs body under the lock with optional non-blocking contention policy.
+@inline
+pub fn SourceLock.with_lock_policy<S: std.Portable, R: ?Discard>(
+    lock: SourceLock<S>,
+    non_blocking: bool,
+    body: (mut S) -> R,
+) -> R fails { CollectionError } {
+    if lock.is_poisoned() {
+        fail .Poisoned
+    }
+    if lock.is_held_by_current_task() {
+        fail .NestedUpdate
+    }
+    if non_blocking {
+        match Shared.try_with_mutex(lock.state, body) {
+            .Some(val) => move val
+            .None => fail .Contended
+        }
+    } else {
+        Shared.with_mutex(lock.state, body)
+    }
+}
+
+/// Non-blocking lock attempt: returns None if held by this task, another task, or poisoned.
+@inline
+pub fn SourceLock.try_with_lock<S: std.Portable, R: ?Discard>(
+    lock: SourceLock<S>,
+    body: (mut S) -> R,
+) -> Option<R> {
+    if lock.is_poisoned() || lock.is_held_by_current_task() {
+        return .None
+    }
+    Shared.try_with_mutex(lock.state, body)
+}
+
+/// Blocking lock for short internal sections that run no user code and cannot re-enter.
+@inline
+pub fn SourceLock.with_lock_blocking<S: std.Portable, R: ?Discard>(
+    lock: SourceLock<S>,
+    body: (mut S) -> R,
+) -> R fails { CollectionError } {
+    if lock.is_poisoned() {
+        fail .Poisoned
+    }
+    Shared.with_mutex(lock.state, body)
+}
+/// Helper returning an owned clone decoupled from the source's borrow region (Blood 0.0.19).
+pub fn clone_detached<T: std.Clone + std.Storable>(x: T) -> T from {} {
+    let tmp: Vec<T> = [x.clone()]
+    tmp.pop() catch {
+        NotFound { .. } => x.clone()
+    }
+}
+

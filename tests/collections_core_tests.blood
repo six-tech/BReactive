@@ -1,0 +1,572 @@
+namespace breactive
+
+@derive(Copy, Eq, Show)
+priv struct CoreRow {
+    id: u64
+    val: u64
+}
+
+priv fn core_row_id(r: CoreRow) -> u64 { r.id }
+priv fn core_row_same_id(a: CoreRow, b: CoreRow) -> bool { a.id == b.id }
+
+// --- REQ-09: ChangeSet, reasons, Page/Virtual requests, JSON round-trips, errors ---
+
+test "change_set_reasons_and_metadata_json_round_trip" {
+    let cs: ChangeSet<ListChange<u64>> = ChangeSet.new([
+        .Add { index: 0, item: 10 },
+        .AddRange { index: 1, items: [20, 30] },
+        .Replace { index: 0, old: 10, new: 11 },
+        .Move { from: 0, to: 2, item: 11 },
+        .Refresh { index: 1, item: 20 },
+        .Remove { index: 0, old: 20 },
+        .RemoveRange { index: 0, old: [30, 11] },
+        .Clear { old: [] },
+    ], 7)
+    assert !cs.is_empty()
+    assert cs.len() == 8
+    assert cs.changes[0].reason() == .Add
+    assert cs.changes[1].reason() == .AddRange
+    assert cs.changes[2].reason() == .Replace
+    assert cs.changes[3].reason() == .Move
+    assert cs.changes[4].reason() == .Refresh
+    assert cs.changes[5].reason() == .Remove
+    assert cs.changes[6].reason() == .RemoveRange
+    assert cs.changes[7].reason() == .Clear
+
+    let empty_cs: ChangeSet<ListChange<u64>> = ChangeSet.empty<ListChange<u64>>(1)
+    assert empty_cs.is_empty()
+    assert empty_cs.len() == 0
+
+    let pr: PageRequest = PageRequest.new(2, 10)
+    assert pr.start_index() == 20
+    assert pr.end_index() == 30
+    assert PageRequest.default_req() == PageRequest.new(0, PAGE_DEFAULT_SIZE)
+    assert PageRequest.empty().start_index() == 0
+    assert PageRequest.new(std.u64.MAX, 2).start_index() == std.u64.MAX
+    let resp: PageResponse = PageResponse.compute(5, 0, 21, 10)
+    assert resp.total_pages == 3
+    assert PageResponse.compute(0, 0, 0, 10).total_pages == 1
+    assert PageResponse.compute(0, 0, 5, 0).total_pages == 1
+
+    let vr: VirtualRequest = VirtualRequest.new(5, 12)
+    assert vr.end_index() == 17
+    assert VirtualRequest.default_req() == VirtualRequest.new(0, VIRTUAL_DEFAULT_SIZE)
+    assert VirtualRequest.new(std.u64.MAX, 5).end_index() == std.u64.MAX
+
+    // JSON round-trip for serializable change metadata and entry types
+    let pr_json: str = std.json.encode(pr)
+    let pr_dec: PageRequest = std.json.decode<PageRequest>(pr_json)?
+    assert pr_dec == pr
+
+    let resp_json: str = std.json.encode(resp)
+    let resp_dec: PageResponse = std.json.decode<PageResponse>(resp_json)?
+    assert resp_dec == resp
+
+    let vr_json: str = std.json.encode(vr)
+    let vr_dec: VirtualRequest = std.json.decode<VirtualRequest>(vr_json)?
+    assert vr_dec == vr
+
+    let vresp: VirtualResponse = VirtualResponse.new(4, 5, 20)
+    let vresp_dec: VirtualResponse = std.json.decode<VirtualResponse>(std.json.encode(vresp))?
+    assert vresp_dec == vresp
+
+    let lr: ListChangeReason = .RemoveRange
+    let lr_dec: ListChangeReason = std.json.decode<ListChangeReason>(std.json.encode(lr))?
+    assert lr_dec == lr
+
+    let cr: CacheChangeReason = .Refresh
+    let cr_dec: CacheChangeReason = std.json.decode<CacheChangeReason>(std.json.encode(cr))?
+    assert cr_dec == cr
+
+    let ce: CacheEntry<u64, str> = CacheEntry.new(42, "hello")
+    let ce_dec: CacheEntry<u64, str> = std.json.decode<CacheEntry<u64, str>>(std.json.encode(ce))?
+    assert ce_dec == ce
+}
+
+test "projection_group_snapshot_statistics_and_error_helpers" {
+    let rows: Vec<CoreRow> = [
+        CoreRow { id: 1, val: 2 },
+        CoreRow { id: 2, val: 1 },
+        CoreRow { id: 3, val: 2 },
+    ]
+    let proj: Vec<Projection<u64>> = project_stable(
+        rows.view_of(),
+        { r => "row-${r.id}" },
+        { r => r.val },
+        { r => r.val * 10 },
+    )
+    assert proj.len() == 3
+    assert proj[0].key == "row-1"
+    assert proj[0].item == 20
+    assert proj[0].render_version == 2
+
+    let groups: Vec<RayGroup<u64, CoreRow>> = group_snapshot(rows.view_of()) { r => r.val }
+    assert groups.len() == 2
+    assert groups[0].key == 1
+    assert groups[0].items.len() == 1
+    assert groups[1].key == 2
+    assert groups[1].items.len() == 2
+    assert groups[1].items[0].id == 1
+    assert groups[1].items[1].id == 3
+
+    let lbatch: ChangeSet<ListChange<u64>> = ChangeSet.new([
+        .AddRange { index: 0, items: [1, 2, 3] },
+        .Replace { index: 0, old: 1, new: 9 },
+        .Move { from: 0, to: 1, item: 9 },
+        .Refresh { index: 0, item: 2 },
+        .Remove { index: 0, old: 2 },
+    ], 1)
+    let ls: ChangeStatistics = list_batch_statistics(lbatch, 2, 100)
+    assert ls.adds == 3
+    assert ls.updates == 1
+    assert ls.moves == 1
+    assert ls.refreshes == 1
+    assert ls.removes == 1
+    assert ls.count == 2
+
+    assert collection_error_from_reactive(.Poisoned) == .Poisoned
+    assert collection_error_from_reactive(.Disposed) == .Disposed
+    assert collection_error_from_reactive(.Cycle) == .NestedUpdate
+    assert reactive_error_from_collection(.Disposed) == .Disposed
+    assert CollectionError.is_nested(.NestedUpdate)
+    assert CollectionError.is_contended(.Contended)
+    assert CollectionError.is_retryable(.Contended)
+    assert CollectionError.is_poisoned(.Poisoned)
+    assert CollectionError.message(.MissingKey) == "key was not found"
+}
+
+// --- REQ-09: FastHasher ---
+
+test "fast_hasher_distribution_and_separation" {
+    let st: FastState = FastState.new()
+    let low_buckets: Set<u64> = Set.new<u64>()
+    let top_buckets: Set<u64> = Set.new<u64>()
+    for k in 0u32..4096u32 {
+        let h: u64 = st.hash_u32(k)
+        let _l: bool = low_buckets.insert(h & 0xFFFu64)
+        let _t: bool = top_buckets.insert(h >> 57)
+    }
+    assert low_buckets.len() > 2400
+    assert top_buckets.len() == 128
+
+    assert st.hash_str("ab") != st.hash_str("ba")
+    let a_nul: [u8; 2] = b"a\x00"
+    let a_one: [u8; 1] = b"a"
+    assert st.hash_bytes(a_nul) != st.hash_bytes(a_one)
+    assert st.hash_pair_u64(1, 2) != st.hash_pair_u64(2, 1)
+    assert st.hash_str("same") == FastState.new().hash_str("same")
+    assert fast_hash_u64(42) == st.hash_u64(42)
+}
+
+// --- REQ-09: KeyOrder + Fenwick-tree RemovedPositions ---
+
+test "key_order_ticketed_lookup_and_fenwick_front_removals" {
+    let ord: KeyOrder<u64> = KeyOrder.new<u64>()
+    assert ord.is_empty()
+    assert ord.push(10) == 0
+    assert ord.push(20) == 1
+    assert ord.push(30) == 2
+    assert ord.insert(1, 15) == 1
+    assert ord.index_of(10) == .Some(0)
+    assert ord.index_of(15) == .Some(1)
+    assert ord.index_of(20) == .Some(2)
+    assert ord.index_of(30) == .Some(3)
+    assert ord.index_of(99) == .None
+    assert ord.ticket_of_key(15) is .Some(_)
+
+    // Moving existing key via insert and move_to
+    assert ord.move_to(3, 0) == 0
+    assert ord.index_of(30) == .Some(0)
+    assert ord.index_of(10) == .Some(1)
+    assert ord.insert(999, 30) == 3
+    assert ord.index_of(30) == .Some(3)
+
+    // Remove middle and front lazily
+    assert ord.remove(15) == .Some(1)
+    assert ord.index_of(10) == .Some(0)
+    assert ord.index_of(20) == .Some(1)
+    assert ord.index_of(30) == .Some(2)
+    assert ord.remove(99) == .None
+
+    // Retain preserving order
+    ord.retain { k => k >= 20 }
+    assert ord.to_vec() == [20, 30]
+
+    // Reset + 512 front-to-back removals do zero table reindexing!
+    let keys: Vec<u64> = Vec.with_capacity<u64>(512)
+    for i in 0u64..512u64 {
+        keys.push(i)
+    }
+    ord.reset(move keys)
+    ord.reset_reindexed_count()
+    for i in 0u64..512u64 {
+        let pos: Option<u64> = ord.remove(i)
+        assert pos == .Some(0)
+        if i + 1 < 512 {
+            assert ord.index_of(i + 1) == .Some(0)
+            assert ord.index_of(511) == .Some(511 - i - 1)
+        }
+    }
+    assert ord.is_empty()
+    assert ord.reindexed_count() == 0
+}
+
+// --- REQ-10: SourceList convenience, coalescing, read, edit, suspension ---
+
+test "source_list_coalescing_convenience_and_noop_edits" {
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    defer list.close()
+    let live: ListChangesPipe<u64> = list.changes()
+    defer live.close()
+    let counts: CountChangedPipe = list.count_changed()?
+    defer counts.close()
+
+    let b1: ChangeSet<ListChange<u64>> = list.edit { mut u =>
+        u.push(1)
+        u.push(2)
+    }?
+    assert b1.version == 1
+    assert b1.changes == [.AddRange { index: 0, items: [1, 2] }]
+
+    // Empty edit publishes nothing and does not bump version
+    let empty_b: ChangeSet<ListChange<u64>> = list.edit { mut _u => {} }?
+    assert empty_b.is_empty()
+    assert empty_b.version == 1
+
+    let _ = list.add_range([3, 4])?
+    let _ = list.insert(1, 9)?
+    let _ = list.replace(0, 10)?
+    let _ = list.move_item(0, 4)?
+    let _ = list.refresh(1)?
+    let _ = list.remove(0)?
+    let _ = list.remove_range(0, 2)?
+    let _ = list.remove_item(4)?
+    let _ = list.replace_item(10, 20)?
+    let _ = list.add_range([30, 40])?
+    let _ = list.remove_many([30, 999])?
+    assert list.items()? == [20, 40]
+    let _ = list.load([7, 8])?
+    assert list.items()? == [7, 8]
+    let _ = list.clear()?
+    assert list.is_empty()?
+
+    assert ChangePipe.has_pending(live)
+    let polled: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut live)?
+    assert polled.len() == 14
+    assert !ChangePipe.has_pending(live)
+
+    assert counts.has_pending()
+    let seen_counts: Vec<u64> = counts.poll_counts()
+    assert seen_counts[0] == 0
+    assert seen_counts[seen_counts.len() - 1] == 0
+
+}
+
+test "source_lock_nested_update_reentry_rejected" {
+    let list: SourceList<u64> = SourceList.new([1, 2, 3])
+    defer list.close()
+    let nested_in_read: Result<u64, CollectionError> = try {
+        list.read { _xs =>
+            let inner: Result<ChangeSet<ListChange<u64>>, CollectionError> = try { list.push(99)? }
+            assert inner == .Err(.NestedUpdate)
+            let inner_len: Result<u64, CollectionError> = try { list.len()? }
+            assert inner_len == .Err(.NestedUpdate)
+            42
+        }?
+    }
+    assert nested_in_read == .Ok(42)
+
+    let outer: ChangeSet<ListChange<u64>> = list.edit { mut u =>
+        u.push(4)
+        let inner: Result<ChangeSet<ListChange<u64>>, CollectionError> = try { list.push(5)? }
+        assert inner == .Err(.NestedUpdate)
+        u.push(6)
+    }?
+    assert outer.changes == [.AddRange { index: 3, items: [4, 6] }]
+    assert list.items()? == [1, 2, 3, 4, 6]
+
+    let cache: SourceCache<u64, CoreRow> = SourceCache.new<u64, CoreRow>()
+    defer cache.close()
+    let _ = cache.add_or_update_key(1, CoreRow { id: 1, val: 10 })?
+    let cache_nested: Result<u64, CollectionError> = try {
+        cache.read { v =>
+            let inner: Result<Option<CoreRow>, CollectionError> = try { cache.lookup(1)? }
+            assert inner == .Err(.NestedUpdate)
+            v.count()
+        }?
+    }
+    assert cache_nested == .Ok(1)
+    let _ed: ChangeSet<CacheChange<u64, CoreRow>> = cache.edit { mut u =>
+        u.add_or_update_key(2, CoreRow { id: 2, val: 20 })
+        let inner: Result<ChangeSet<CacheChange<u64, CoreRow>>, CollectionError> = try {
+            cache.add_or_update_key(3, CoreRow { id: 3, val: 30 })?
+        }
+        assert inner == .Err(.NestedUpdate)
+    }?
+    assert cache.count()? == 2
+}
+
+priv fn list_writer_from_box(move box_list: Shared<Mutex<SourceList<u64>>>, writer_id: u64) -> u64 {
+    let cloned: SourceList<u64> = Shared.with_mutex(box_list) { mut sl => sl.share() }
+    Shared.release_mutex_with(move box_list) { move sl => sl.close() }
+    list_writer_worker(move cloned, writer_id)
+}
+
+priv fn list_writer_worker(move list: SourceList<u64>, writer_id: u64) -> u64 {
+    let ok_count: u64 = 0
+    for step in 0u64..100u64 {
+        let res: Result<ChangeSet<ListChange<u64>>, CollectionError> = try {
+            list.push(writer_id * 1000 + step)?
+        }
+        if res is .Ok(_) {
+            ok_count += 1
+        }
+    }
+    list.close()
+    ok_count
+}
+
+test "source_list_four_shared_handles_all_writes_succeed" {
+    let list: SourceList<u64> = SourceList.empty<u64>()
+    defer list.close()
+    let box_list: Shared<Mutex<SourceList<u64>>> = Shared.new_mutex(list.share())
+    let c0: u64 = list_writer_from_box(box_list.share(), 0)
+    let c1: u64 = list_writer_from_box(box_list.share(), 1)
+    let c2: u64 = list_writer_from_box(box_list.share(), 2)
+    let c3: u64 = list_writer_from_box(box_list.share(), 3)
+    Shared.release_mutex_with(move box_list) { move sl => sl.close() }
+    assert c0 + c1 + c2 + c3 == 400
+    let items: Vec<u64> = list.items()?
+    assert items.len() == 400
+    items.sort_u64()
+    assert items[0] == 0
+    assert items[399] == 3099
+}
+
+// --- REQ-10: Suspension, segmented versions, StartupConnection, Diagnostics ---
+
+test "source_list_suspension_and_mid_suspension_connect_zero_dupes" {
+    let list: SourceList<u64> = SourceList.new([1])
+    defer list.close()
+    let g1: ListNotificationSuspension<u64> = list.suspend_notifications()?
+    let g2: ListNotificationSuspension<u64> = list.suspend_notifications() catch { e => { g1.close(); fail e } }
+    let _p2 = list.push(2) ?? ChangeSet.empty<ListChange<u64>>(0)
+    let conn: ListConnection<u64> = list.connect() catch { e => { g1.close(); g2.close(); fail e } }
+    defer conn.close()
+    let _p3 = list.push(3) ?? ChangeSet.empty<ListChange<u64>>(0)
+    // First resume keeps notifications suspended
+    g1.close()
+    let mid_batches: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut conn) ?? []
+    assert mid_batches.len() == 1
+    assert mid_batches[0].version == 1
+    assert mid_batches[0].changes == [.AddRange { index: 0, items: [1, 2] }]
+
+    // Second resume publishes segmented batch; conn must receive ONLY item 3 (version 2 > snapshot 1)
+    g2.resume()?
+    assert ChangePipe.has_pending(conn)
+    let after: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut conn) ?? []
+    assert after.len() == 1
+    assert after[0].changes == [.Add { index: 2, item: 3 }]
+
+    let mirror: Vec<u64> = []
+    for b in mid_batches {
+        apply_list_changes(mut mirror, b.changes.view_of())
+    }
+    for b in after {
+        apply_list_changes(mut mirror, b.changes.view_of())
+    }
+    assert mirror == list.items()?
+}
+
+test "startup_connection_phases_and_diagnostics_gauges" {
+    provide { Diagnostics.Live } {
+        let conn: StartupConnection<u64> = StartupConnection.new<u64>()
+        let r1: Option<ChangeSet<u64>> = conn.receive_diag(VersionedChangeSet.new(ChangeSet.new([1], 1)))
+        let r2: Option<ChangeSet<u64>> = conn.receive_diag(VersionedChangeSet.new(ChangeSet.new([2], 2)))
+        assert r1 is .None
+        assert r2 is .None
+        assert conn.buffered_count() == 2
+        assert Diagnostics.snapshot().startup_buffered == 2
+
+        let delivered: Vec<u64> = []
+        let snap: ChangeSet<u64> = ChangeSet.new([10], 1)
+        conn.start_with_diag(.Some(move snap), 1) { batch =>
+            delivered.push(batch.version)
+            if batch.version == 2 {
+                // Re-entrant receive during drain lands in Draining buffer and drains in order
+                let _re: Option<ChangeSet<u64>> = conn.receive_diag(VersionedChangeSet.new(ChangeSet.new([3], 3)))
+            }
+        }
+        assert delivered == [1, 2, 3]
+        assert conn.is_live()
+        assert conn.buffered_count() == 0
+        assert Diagnostics.snapshot().startup_buffered == 0
+
+        // Late batch at/below snapshot_version dropped even in Live phase
+        assert conn.receive_diag(VersionedChangeSet.new(ChangeSet.new([99], 1))) is .None
+        let live_ok: Option<ChangeSet<u64>> = conn.receive_diag(VersionedChangeSet.new(ChangeSet.new([4], 4)))
+        assert live_ok is .Some(_)
+        assert Diagnostics.snapshot().startup_buffered == 0
+
+        // Disposing a buffering connection releases gauge back to 0
+        let conn2: StartupConnection<u64> = StartupConnection.new<u64>()
+        let _d: Option<ChangeSet<u64>> = conn2.receive_diag(VersionedChangeSet.new(ChangeSet.new([7], 1)))
+        assert Diagnostics.snapshot().startup_buffered == 1
+        conn2.close_diag()
+        assert Diagnostics.snapshot().startup_buffered == 0
+        conn.close_diag()
+    }
+}
+
+test "connect_with_hooks_skips_pre_snapshot_and_keeps_post_snapshot" {
+    let list: SourceList<u64> = SourceList.new([1])
+    defer list.close()
+    let conn: ListConnection<u64> = list.connect_with_hooks(
+        { => assert (try list.push(2)).is_ok() },
+        { => assert (try list.push(3)).is_ok() },
+    )?
+    let batches: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut conn) ?? []
+    let mirror: Vec<u64> = []
+    for b in batches {
+        apply_list_changes(mut mirror, b.changes.view_of())
+    }
+    assert mirror == [1, 2, 3]
+    conn.close()
+}
+
+// --- REQ-10: SourceCache, KeyedChangeHub, watch coalescing ---
+
+test "source_cache_equality_aware_upserts_and_keyed_delivery" {
+    let cache: SourceCache<u64, CoreRow> = SourceCache.new<u64, CoreRow>()
+    defer cache.close()
+    let b1: ChangeSet<CacheChange<u64, CoreRow>> = cache.add_or_update(CoreRow { id: 1, val: 10 }, core_row_id)?
+    assert b1.version == 1
+    let b_noop: ChangeSet<CacheChange<u64, CoreRow>> = cache.add_or_update_if_changed(CoreRow { id: 1, val: 10 }, core_row_id)?
+    assert b_noop.is_empty()
+    assert cache.version()? == 1
+
+    // Zero watchers -> zero partitioning overhead (Trap 3)
+    assert cache.keyed_snapshot().partitioned_batches == 0
+
+    let w1: CacheWatchConnection<u64, CoreRow> = cache.watch(1)?
+    let w2: CacheWatchConnection<u64, CoreRow> = cache.watch(2) catch { e => { w1.close(); fail e } }
+    let wval: CacheWatchValuePipe<u64, CoreRow> = cache.watch_value(1) catch { e => { w2.close(); w1.close(); fail e } }
+    let wopt: CacheWatchOptionalPipe<u64, CoreRow> = cache.watch_optional(1, true) catch { e => { wval.close(); w2.close(); w1.close(); fail e } }
+
+    // Multiple edits to key 1 in one batch coalesce to one value in watch_value & watch_optional
+    let _ed: ChangeSet<CacheChange<u64, CoreRow>> = cache.edit { mut u =>
+        u.add_or_update_key(1, CoreRow { id: 1, val: 20 })
+        u.add_or_update_key(1, CoreRow { id: 1, val: 30 })
+        u.add_or_update_key(3, CoreRow { id: 3, val: 99 })
+    } ?? ChangeSet.empty<CacheChange<u64, CoreRow>>(0)
+    let w1_batches: Vec<ChangeSet<CacheChange<u64, CoreRow>>> = ChangePipe.poll_changes(mut w1) ?? []
+    assert w1_batches.len() == 2
+    assert !ChangePipe.has_pending(w2)
+
+    let vals: Vec<CoreRow> = wval.poll_values()
+    assert vals.len() == 2
+    assert vals[0].val == 10
+    assert vals[1].val == 30
+
+    let seen_opts: Vec<Option<CoreRow>> = wopt.poll_options()
+    assert seen_opts.len() == 2
+    assert seen_opts[1] == .Some(CoreRow { id: 1, val: 30 })
+
+    // Clear forwards only watched key's entry
+    let _clr: ChangeSet<CacheChange<u64, CoreRow>> = cache.clear() ?? ChangeSet.empty<CacheChange<u64, CoreRow>>(0)
+    let clear_b: Vec<ChangeSet<CacheChange<u64, CoreRow>>> = ChangePipe.poll_changes(mut w1) ?? []
+    assert clear_b.len() == 1
+    match clear_b[0].changes[0] {
+        .Clear { previous } => {
+            assert previous.len() == 1
+            assert previous[0].key == 1
+        }
+        _ => assert false
+    }
+    let after_opt: Vec<Option<CoreRow>> = wopt.poll_options()
+    wopt.close()
+    wval.close()
+    w2.close()
+    w1.close()
+    assert after_opt == [.None]
+}
+
+test "keyed_hub_diagnostics_records_hits_and_misses" {
+    provide { Diagnostics.Live } {
+        let hub: KeyedChangeHub<u64, u64> = KeyedChangeHub.new<u64, u64>()
+        let m1: KeyedMailbox<u64, u64> = hub.subscribe(10)
+        let miss: u64 = hub.publish_diag(VersionedChangeSet.new(ChangeSet.new([
+            .Add { key: 99, current: 1, current_index: .Some(0) },
+        ], 1)))
+        assert miss == 0
+        assert !m1.has_pending()
+        let hit: u64 = hub.publish_diag(VersionedChangeSet.new(ChangeSet.new([
+            .Add { key: 10, current: 42, current_index: .Some(0) },
+        ], 2)))
+        assert hit == 1
+        assert m1.has_pending()
+        let snap: DiagnosticsSnapshot = Diagnostics.snapshot()
+        assert snap.keyed_hits == 1
+        assert snap.keyed_misses == 1
+        m1.close()
+        hub.close()
+    }
+}
+
+// --- REQ-10/11: OrderedEmitter, ChangePipe, ObservableListView, ObservableCacheView ---
+
+test "ordered_emitter_fifo_and_single_sub_fast_path" {
+    let em: OrderedEmitter<u64> = OrderedEmitter.new<u64>()
+    defer em.close()
+    let m1: DeliveryMailbox<u64> = em.subscribe()
+    defer m1.close()
+    assert !em.has_pending()
+    let sent: bool = em.push_single(11) ?? false
+    assert sent
+    assert em.has_pending()
+    let m2: DeliveryMailbox<u64> = em.subscribe()
+    let contended: Result<bool, CollectionError> = try { em.push_single(22)? }
+    assert contended == .Err(.Contended)
+    em.push(33)
+    assert m1.pop() == .Some(11)
+    assert m1.pop() == .Some(33)
+    assert m2.pop() == .Some(33)
+    m2.close()
+}
+
+test "observable_list_and_cache_lazy_views_auto_sync" {
+    let list: SourceList<u64> = SourceList.new([10, 20])
+    defer list.close()
+    let obs_list: ObservableList<u64> = list.as_observable_list()
+    defer obs_list.close()
+    assert obs_list.len()? == 2
+    let lv: ObservableListView<u64, ListConnection<u64>> = ObservableListView.new<u64, ListConnection<u64>>(obs_list.connect()?)
+    let ok_l1: bool = (lv.len() ?? 0) == 2
+    let ok_l2: bool = (lv.sync() ?? 9) == 0
+    let _p30: ChangeSet<ListChange<u64>> = list.push(30) ?? ChangeSet.empty<ListChange<u64>>(0)
+    let ok_l3: bool = (lv.items() ?? []) == [10, 20, 30]
+    let ok_l4: bool = (lv.get(2) ?? .None) == .Some(30)
+    let ok_l5: bool = lv.contains(20) ?? false
+    let ok_l6: bool = (lv.sync() ?? 9) == 0
+    let lconn: ListConnection<u64> = lv.into_pipe()
+    lconn.close()
+    assert ok_l1 && ok_l2 && ok_l3 && ok_l4 && ok_l5 && ok_l6
+
+    let cache: SourceCache<u64, CoreRow> = SourceCache.new<u64, CoreRow>()
+    defer cache.close()
+    let _ = cache.add_or_update_key(1, CoreRow { id: 1, val: 5 })?
+    let obs_cache: ObservableCache<u64, CoreRow> = cache.as_observable_cache()
+    defer obs_cache.close()
+    assert obs_cache.count()? == 1
+    let cv: ObservableCacheView<u64, CoreRow, CacheConnection<u64, CoreRow>> = ObservableCacheView.new<u64, CoreRow, CacheConnection<u64, CoreRow>>(obs_cache.connect()?)
+    let ok_c1: bool = (cv.count() ?? 0) == 1
+    let ok_c2: bool = (cv.sync() ?? 9) == 0
+    let _p2: ChangeSet<CacheChange<u64, CoreRow>> = cache.add_or_update_key(2, CoreRow { id: 2, val: 9 }) ?? ChangeSet.empty<CacheChange<u64, CoreRow>>(0)
+    let ok_c3: bool = (cv.count() ?? 0) == 2
+    let ok_c4: bool = (cv.lookup(2) ?? .None) == .Some(CoreRow { id: 2, val: 9 })
+    let ok_c5: bool = (cv.keys() ?? []) == [1, 2]
+    let ok_c6: bool = (cv.sync() ?? 9) == 0
+    let cconn: CacheConnection<u64, CoreRow> = cv.into_pipe()
+    cconn.close()
+    assert ok_c1 && ok_c2 && ok_c3 && ok_c4 && ok_c5 && ok_c6
+}

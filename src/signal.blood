@@ -1,0 +1,840 @@
+namespace breactive
+
+/// Shared monotonic write epoch replacing Rust global mutable WRITE_EPOCH (zero globals, zero thread_local!).
+/// Cache-line padded atomic counter incremented on committed writes of signals tracked by a Computed.
+pub linear struct ReactiveEpoch {
+    priv id: u64
+    priv counter: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+pub fn ReactiveEpoch.new() -> ReactiveEpoch {
+    ReactiveEpoch {
+        id: std.sync.next_unique_id(),
+        counter: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+    }
+}
+
+pub fn ReactiveEpoch.share(e: ReactiveEpoch) -> ReactiveEpoch {
+    ReactiveEpoch {
+        id: e.id,
+        counter: e.counter.share(),
+    }
+}
+
+pub fn ReactiveEpoch.close(move e: ReactiveEpoch) {
+    let ReactiveEpoch { id: _id, counter } = e
+    Shared.release(move counter)
+}
+
+pub fn ReactiveEpoch.id(e: ReactiveEpoch) -> u64 {
+    e.id
+}
+
+pub fn ReactiveEpoch.load(e: ReactiveEpoch) -> u64 {
+    e.counter.with { p => p.value.load(.Acquire) }
+}
+
+pub fn ReactiveEpoch.advance(e: ReactiveEpoch) -> u64 {
+    e.counter.with { p => p.value.fetch_add(1, .AcqRel) }
+}
+
+/// Snapshot of one epoch value used by Computed Trap 3 fast-path verification.
+pub linear struct EpochWatch {
+    priv epoch: ReactiveEpoch
+    priv verified: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+pub fn EpochWatch.new(move epoch: ReactiveEpoch, initial: u64) -> EpochWatch {
+    EpochWatch {
+        epoch: move epoch,
+        verified: Shared.new(std.sync.CachePadded.new(Atomic.new(initial))),
+    }
+}
+
+pub fn EpochWatch.share(w: EpochWatch) -> EpochWatch {
+    EpochWatch {
+        epoch: w.epoch.share(),
+        verified: w.verified.share(),
+    }
+}
+
+pub fn EpochWatch.close(move w: EpochWatch) {
+    let EpochWatch { epoch, verified } = w
+    ReactiveEpoch.close(move epoch)
+    Shared.release(move verified)
+}
+
+pub fn EpochWatch.id(w: EpochWatch) -> u64 {
+    w.epoch.id()
+}
+
+pub fn EpochWatch.is_fresh(w: EpochWatch) -> bool {
+    let cur: u64 = w.epoch.load()
+    let ver: u64 = w.verified.with { p => p.value.load(.Acquire) }
+    cur == ver
+}
+
+pub fn EpochWatch.record(w: EpochWatch, value: u64) {
+    w.verified.with { p => p.value.store(value, .Release) }
+}
+
+pub fn EpochWatch.current(w: EpochWatch) -> u64 {
+    w.epoch.load()
+}
+
+/// A committed write to a Signal, published by changes().
+/// Version starts at 0 before the first write, becomes 1 on the first write, and wraps back to 1 (never 0).
+@derive(Copy, Eq, Show)
+pub struct SignalChange<T> {
+    pub previous: T
+    pub current: T
+    pub version: u64
+}
+
+/// A versioned snapshot read returned by Readable.read_versioned.
+@derive(Copy, Eq, Show)
+pub struct VersionedValue<T> {
+    pub version: u64
+    pub value: T
+}
+
+/// Trait implemented by Signal, ReadSignal, and all Computed nodes for glitch-free composition.
+pub trait Readable<T> {
+    fn read_versioned(s: Self, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError }
+    fn version(s: Self) -> u64 fails { ReactiveError }
+}
+
+priv linear struct WriteReq<T> {
+    replace_all: bool
+    value: T
+    reply: std.sync.Sink<SignalChange<T>>
+}
+
+priv fn release_write_req<T: std.Portable>(move req: WriteReq<T>) {
+    let WriteReq { replace_all: _ra, value: _v, reply } = req
+    std.sync.Sink.release(move reply)
+}
+
+priv linear struct SignalState<T> {
+    value: T
+    version: u64
+    inbox: std.sync.Channel<WriteReq<T>>
+    feeds: Shared<std.sync.CachePadded<Atomic<bool>>>
+    epoch: ReactiveEpoch
+}
+
+priv fn release_signal_state<T: std.Portable>(move st: SignalState<T>) {
+    let SignalState { value: _v, version: _ver, inbox, feeds, epoch } = st
+    std.sync.Channel.close_drain(move inbox) { move req => release_write_req(move req) }
+    Shared.release(move feeds)
+    ReactiveEpoch.close(move epoch)
+}
+
+priv fn next_signal_version(v: u64) -> u64 {
+    let n: u64 = v.wrapping_add(1)
+    if n == 0 { 1 } else { n }
+}
+
+priv fn acquire_update_gate(gate: Shared<std.sync.CachePadded<Atomic<bool>>>) {
+    let spins: u64 = 0
+    loop {
+        let (_prev, won) = gate.with { p =>
+            p.value.compare_exchange(false, true, .AcqRel, .Acquire)
+        }
+        if won {
+            break
+        }
+        spins += 1
+        if spins >= 64 {
+            std.sync.fence(.SeqCst)
+            spins = 0
+        }
+    }
+}
+
+priv fn release_update_gate(gate: Shared<std.sync.CachePadded<Atomic<bool>>>) {
+    gate.with { p => p.value.store(false, .Release) }
+}
+
+/// Thread-safe linear handle to a single observable current value.
+/// Cloning/sharing yields another handle to the same state; explicit close() prevents leaks.
+pub linear struct Signal<T> {
+    priv state: Shared<Mutex<SignalState<T>>>
+    priv inbox_sink: std.sync.Sink<WriteReq<T>>
+    priv update_lock: Shared<std.sync.CachePadded<Atomic<bool>>>
+    priv changes: DeliveryQueue<SignalChange<T>>
+    priv epoch: ReactiveEpoch
+    priv feeds_computed: Shared<std.sync.CachePadded<Atomic<bool>>>
+    priv owner_computed_id: u64
+}
+
+/// Thread-safe read-only linear handle to a Signal's state.
+pub linear struct ReadSignal<T> {
+    priv state: Shared<Mutex<SignalState<T>>>
+    priv changes: DeliveryQueue<SignalChange<T>>
+    priv epoch: ReactiveEpoch
+    priv feeds_computed: Shared<std.sync.CachePadded<Atomic<bool>>>
+    priv owner_computed_id: u64
+}
+
+/// Creates a Signal holding value at version 0 with its own ReactiveEpoch.
+pub fn Signal.new<T: std.Portable>(move value: T) -> Signal<T> {
+    Signal.new_in(ReactiveEpoch.new(), move value)
+}
+
+/// Creates a Signal sharing an explicit ReactiveEpoch so connected graphs get 1-load Trap 3 checks.
+pub fn Signal.new_in<T: std.Portable>(move epoch: ReactiveEpoch, move value: T) -> Signal<T> {
+    let inbox: std.sync.Channel<WriteReq<T>> = std.sync.Channel.unbounded<WriteReq<T>>()
+    let inbox_sink: std.sync.Sink<WriteReq<T>> = inbox.sink()
+    let feeds: Shared<std.sync.CachePadded<Atomic<bool>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(false)))
+    let st: SignalState<T> = SignalState {
+        value: move value,
+        version: 0,
+        inbox: move inbox,
+        feeds: feeds.share(),
+        epoch: epoch.share(),
+    }
+    Signal {
+        state: Shared.new_mutex(move st),
+        inbox_sink: move inbox_sink,
+        update_lock: Shared.new(std.sync.CachePadded.new(Atomic.new(false))),
+        changes: DeliveryQueue.new<SignalChange<T>>(),
+        epoch: move epoch,
+        feeds_computed: move feeds,
+        owner_computed_id: 0,
+    }
+}
+
+pub fn Signal.new_for_computed<T: std.Portable>(
+    move epoch: ReactiveEpoch,
+    move value: T,
+    computed_id: u64,
+) -> Signal<T> {
+    let inbox: std.sync.Channel<WriteReq<T>> = std.sync.Channel.unbounded<WriteReq<T>>()
+    let inbox_sink: std.sync.Sink<WriteReq<T>> = inbox.sink()
+    let feeds: Shared<std.sync.CachePadded<Atomic<bool>>> = Shared.new(std.sync.CachePadded.new(Atomic.new(false)))
+    let st: SignalState<T> = SignalState {
+        value: move value,
+        version: 0,
+        inbox: move inbox,
+        feeds: feeds.share(),
+        epoch: epoch.share(),
+    }
+    Signal {
+        state: Shared.new_mutex(move st),
+        inbox_sink: move inbox_sink,
+        update_lock: Shared.new(std.sync.CachePadded.new(Atomic.new(false))),
+        changes: DeliveryQueue.new<SignalChange<T>>(),
+        epoch: move epoch,
+        feeds_computed: move feeds,
+        owner_computed_id: computed_id,
+    }
+}
+
+pub fn Signal.share<T: std.Portable>(s: Signal<T>) -> Signal<T> {
+    Signal {
+        state: s.state.share(),
+        inbox_sink: std.sync.Sink.share(s.inbox_sink),
+        update_lock: s.update_lock.share(),
+        changes: s.changes.share(),
+        epoch: s.epoch.share(),
+        feeds_computed: s.feeds_computed.share(),
+        owner_computed_id: s.owner_computed_id,
+    }
+}
+
+pub fn Signal.read_only<T: std.Portable>(s: Signal<T>) -> ReadSignal<T> {
+    ReadSignal {
+        state: s.state.share(),
+        changes: s.changes.share(),
+        epoch: s.epoch.share(),
+        feeds_computed: s.feeds_computed.share(),
+        owner_computed_id: s.owner_computed_id,
+    }
+}
+
+pub fn Signal.close<T: std.Portable>(move s: Signal<T>) {
+    let Signal { state, inbox_sink, update_lock, changes, epoch, feeds_computed, owner_computed_id: _oid } = s
+    std.sync.Sink.release(move inbox_sink)
+    Shared.release(move update_lock)
+    Shared.release_mutex_with(move state) { move st =>
+        release_signal_state(move st)
+    }
+    DeliveryQueue.close(move changes)
+    ReactiveEpoch.close(move epoch)
+    Shared.release(move feeds_computed)
+}
+
+pub fn Signal.epoch_share<T: std.Portable>(s: Signal<T>) -> ReactiveEpoch {
+    s.epoch.share()
+}
+
+pub fn Signal.epoch_id<T: std.Portable>(s: Signal<T>) -> u64 {
+    s.epoch.id()
+}
+
+pub fn Signal.epoch_load<T: std.Portable>(s: Signal<T>) -> u64 {
+    s.epoch.load()
+}
+
+pub fn Signal.owner_computed_id<T: std.Portable>(s: Signal<T>) -> u64 {
+    s.owner_computed_id
+}
+
+pub fn Signal.mark_computed_input<T: std.Portable>(s: Signal<T>) {
+    s.feeds_computed.with { p => p.value.store(true, .Release) }
+}
+
+pub fn Signal.version<T: std.Portable>(s: Signal<T>) -> u64 {
+    Shared.with_mutex(s.state) { mut st => st.version }
+}
+
+priv fn clone_signal_val<T: std.Clone + std.Portable + std.Storable>(state: Shared<Mutex<SignalState<T>>>) -> T {
+    let ch: std.sync.Channel<T> = std.sync.Channel.new<T>(1)
+    let sink: std.sync.Sink<T> = ch.sink()
+    Shared.with_mutex(state) { mut st =>
+        let _r: std.Result<(), std.sync.SendError<T>> = sink.try_send(st.value.clone())
+    }
+    std.sync.Sink.release(move sink)
+    let out: T = match ch.try_recv() {
+        .Ok(v) => move v
+        .Err(_) => {
+            // unreachable: capacity 1 single producer/consumer
+            std.sync.Channel.release(move ch)
+            assert false
+            let empty: Vec<T> = []
+            empty[0].clone()
+        }
+    }
+    std.sync.Channel.release(move ch)
+    out
+}
+
+priv fn read_signal_versioned_val<T: std.Clone + std.Portable + std.Storable>(
+    state: Shared<Mutex<SignalState<T>>>,
+) -> VersionedValue<T> {
+    let ch: std.sync.Channel<VersionedValue<T>> = std.sync.Channel.new<VersionedValue<T>>(1)
+    let sink: std.sync.Sink<VersionedValue<T>> = ch.sink()
+    Shared.with_mutex(state) { mut st =>
+        let vv: VersionedValue<T> = VersionedValue { version: st.version, value: st.value.clone() }
+        let _r: std.Result<(), std.sync.SendError<VersionedValue<T>>> = sink.try_send(move vv)
+    }
+    std.sync.Sink.release(move sink)
+    let out: VersionedValue<T> = match ch.try_recv() {
+        .Ok(v) => move v
+        .Err(_) => {
+            std.sync.Channel.release(move ch)
+            assert false
+            let empty: Vec<VersionedValue<T>> = []
+            empty[0].clone()
+        }
+    }
+    std.sync.Channel.release(move ch)
+    out
+}
+
+priv fn try_clone_signal_val<T: std.Clone + std.Portable + std.Storable>(state: Shared<Mutex<SignalState<T>>>) -> Option<T> {
+    let ch: std.sync.Channel<T> = std.sync.Channel.new<T>(1)
+    let sink: std.sync.Sink<T> = ch.sink()
+    let got: Option<()> = Shared.try_with_mutex(state) { mut st =>
+        let _r: std.Result<(), std.sync.SendError<T>> = sink.try_send(st.value.clone())
+    }
+    std.sync.Sink.release(move sink)
+    if got.is_none() {
+        std.sync.Channel.release(move ch)
+        return .None
+    }
+    let out: Option<T> = match ch.try_recv() {
+        .Ok(v) => .Some(move v)
+        .Err(_) => .None
+    }
+    std.sync.Channel.release(move ch)
+    out
+}
+
+priv fn drain_signal_writes<T: std.Clone + std.Eq + std.Portable + std.Storable>(
+    state: Shared<Mutex<SignalState<T>>>,
+) -> bool {
+    Shared.with_mutex(state) { mut st =>
+        let any_adv: bool = false
+        loop {
+            match st.inbox.try_recv() {
+                .Ok(req) => {
+                    let WriteReq { replace_all, value: v, reply } = req
+                    if replace_all || !(st.value == v) {
+                        let current: T = v.clone()
+                        let ver: u64 = next_signal_version(st.version)
+                        let prev: T = std.mem.replace(mut st.value, move v)
+                        st.version = ver
+                        let ch: SignalChange<T> = SignalChange { previous: move prev, current: move current, version: ver }
+                        let _sr: std.Result<(), std.sync.SendError<SignalChange<T>>> = reply.try_send(move ch)
+                        if st.feeds.with({ p => p.value.load(.Acquire) }) {
+                            let _pe: u64 = st.epoch.advance()
+                            any_adv = true
+                        }
+                    }
+                    std.sync.Sink.release(move reply)
+                }
+                .Err(_) => break
+            }
+        }
+        any_adv
+    }
+}
+
+priv fn drain_signal_replaces<T: std.Clone + std.Portable + std.Storable>(
+    state: Shared<Mutex<SignalState<T>>>,
+) -> bool {
+    Shared.with_mutex(state) { mut st =>
+        let any_adv: bool = false
+        loop {
+            match st.inbox.try_recv() {
+                .Ok(req) => {
+                    let WriteReq { replace_all: _ra, value: v, reply } = req
+                    let current: T = v.clone()
+                    let ver: u64 = next_signal_version(st.version)
+                    let prev: T = std.mem.replace(mut st.value, move v)
+                    st.version = ver
+                    let ch: SignalChange<T> = SignalChange { previous: move prev, current: move current, version: ver }
+                    let _sr: std.Result<(), std.sync.SendError<SignalChange<T>>> = reply.try_send(move ch)
+                    if st.feeds.with({ p => p.value.load(.Acquire) }) {
+                        let _pe: u64 = st.epoch.advance()
+                        any_adv = true
+                    }
+                    std.sync.Sink.release(move reply)
+                }
+                .Err(_) => break
+            }
+        }
+        any_adv
+    }
+}
+
+/// Functor trait for atomic read projections under Signal's Mutex.
+pub trait SignalReader<T, R> {
+    fn read_item(s: Self, value: T) -> R from {}
+}
+
+/// Functor trait for atomic in-place mutations under Signal's Mutex.
+pub trait SignalUpdater<T> {
+    fn update_item(s: Self, mut value: T)
+}
+
+/// Functor trait for atomic rollback-safe fallible mutations under Signal's Mutex.
+pub trait FallibleSignalUpdater<T, E> {
+    fn try_update_item(s: Self, mut value: T) -> Result<(), E>
+}
+
+/// Projects the current value using a SignalReader functor under the state lock.
+pub fn Signal.read_with<T: std.Clone + std.Portable + std.Storable, R: std.Clone + std.Portable + std.Storable, F: SignalReader<T, R>>(s: Signal<T>, move reader: F) -> R {
+    let val: T = clone_signal_val(s.state)
+    SignalReader.read_item(reader, val)
+}
+
+/// Projects the current value inline after cloning out (non-blocking relative to lock for callback).
+pub fn Signal.read<T: std.Clone + std.Portable + std.Storable, R: ?Discard>(s: Signal<T>, reader: T -> R) -> R {
+    let val: T = s.get()
+    reader(val)
+}
+
+/// Non-blocking inline read projection returning None if the lock is currently contended.
+pub fn Signal.try_read<T: std.Clone + std.Portable + std.Storable, R: ?Discard>(s: Signal<T>, reader: T -> R) -> Option<R> {
+    match s.try_get() {
+        .Some(val) => .Some(reader(val))
+        .None => .None
+    }
+}
+
+pub fn Signal.get<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>) -> T {
+    clone_signal_val(s.state)
+}
+
+pub fn Signal.try_get<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>) -> Option<T> {
+    try_clone_signal_val(s.state)
+}
+
+/// Stores value and always advances version + notifies subscribers, even if equal.
+pub fn Signal.replace<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> SignalChange<T> {
+    let has_subs: bool = s.changes.has_subscribers()
+    let reply_ch: std.sync.Channel<SignalChange<T>> = std.sync.Channel.new<SignalChange<T>>(1)
+    let reply_sink: std.sync.Sink<SignalChange<T>> = reply_ch.sink()
+    let req: WriteReq<T> = WriteReq { replace_all: true, value: move value, reply: move reply_sink }
+    match s.inbox_sink.try_send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => release_write_req(move item)
+        .Err(.Closed { item }) => release_write_req(move item)
+    }
+    let _adv: bool = drain_signal_replaces(s.state)
+    let change: SignalChange<T> = match reply_ch.try_recv() {
+        .Ok(c) => move c
+        .Err(_) => {
+            std.sync.Channel.release(move reply_ch)
+            assert false
+            let empty: Vec<SignalChange<T>> = []
+            empty[0].clone()
+        }
+    }
+    std.sync.Channel.release(move reply_ch)
+    if has_subs {
+        s.changes.push(change.clone())
+    }
+    change
+}
+
+/// Stores value and publishes only when different from current value according to Eq.
+/// Returns None (without advancing version or epoch) when equal.
+pub fn Signal.set<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> Option<SignalChange<T>> {
+    let has_subs: bool = s.changes.has_subscribers()
+    let reply_ch: std.sync.Channel<SignalChange<T>> = std.sync.Channel.new<SignalChange<T>>(1)
+    let reply_sink: std.sync.Sink<SignalChange<T>> = reply_ch.sink()
+    let req: WriteReq<T> = WriteReq { replace_all: false, value: move value, reply: move reply_sink }
+    match s.inbox_sink.try_send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => release_write_req(move item)
+        .Err(.Closed { item }) => release_write_req(move item)
+    }
+    let _adv: bool = drain_signal_writes(s.state)
+    let result: Option<SignalChange<T>> = match reply_ch.try_recv() {
+        .Ok(c) => .Some(move c)
+        .Err(_) => .None
+    }
+    std.sync.Channel.release(move reply_ch)
+    if result is .Some(ch) && has_subs {
+        s.changes.push(ch.clone())
+    }
+    result
+}
+
+/// Alias for set() emphasizing equality-aware suppression.
+pub fn Signal.set_if_changed<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> Option<SignalChange<T>> {
+    s.set(move value)
+}
+
+/// Stores value unless equal(current, value) returns true.
+pub fn Signal.set_by<T: std.Clone + std.Portable + std.Storable>(
+    s: Signal<T>,
+    move value: T,
+    equal: (T, T) -> bool,
+) -> Option<SignalChange<T>> {
+    let cur: T = s.get()
+    if equal(cur, value) {
+        return .None
+    }
+    .Some(s.replace(move value))
+}
+
+/// Serialized atomic in-place update using a SignalUpdater functor.
+pub fn Signal.update_with<T: std.Clone + std.Portable + std.Storable, F: SignalUpdater<T>>(
+    s: Signal<T>,
+    move updater: F,
+) -> SignalChange<T> {
+    acquire_update_gate(s.update_lock)
+    defer release_update_gate(s.update_lock)
+    let next_val: T = clone_signal_val(s.state)
+    SignalUpdater.update_item(updater, mut next_val)
+    s.replace(move next_val)
+}
+
+/// Mutates the value inline (snapshot-based for second-class closure ergonomics) and publishes.
+pub fn Signal.update<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, updater: (mut T) -> ()) -> SignalChange<T> {
+    let next_val: T = s.get()
+    updater(mut next_val)
+    s.replace(move next_val)
+}
+
+/// Rollback-safe update using inline closure: on Err(e), leaves value, version, and epoch untouched.
+pub fn Signal.try_update<T: std.Clone + std.Portable + std.Storable, E>(
+    s: Signal<T>,
+    updater: (mut T) -> Result<(), E>,
+) -> Result<SignalChange<T>, E> {
+    let next_val: T = s.get()
+    match updater(mut next_val) {
+        .Ok(_) => .Ok(s.replace(move next_val))
+        .Err(err) => .Err(move err)
+    }
+}
+
+/// Serialized atomic rollback-safe update using FallibleSignalUpdater<T, E>.
+pub fn Signal.try_update_with<T: std.Clone + std.Portable + std.Storable, E: std.Portable + std.Storable, F: FallibleSignalUpdater<T, E>>(
+    s: Signal<T>,
+    move updater: F,
+) -> Result<SignalChange<T>, E> {
+    acquire_update_gate(s.update_lock)
+    defer release_update_gate(s.update_lock)
+    let next_val: T = clone_signal_val(s.state)
+    match FallibleSignalUpdater.try_update_item(updater, mut next_val) {
+        .Ok(_) => .Ok(s.replace(move next_val))
+        .Err(err) => .Err(move err)
+    }
+}
+
+/// Commits value inside Signal without pushing to subscribers (used by Computed when coordinating epoch).
+pub fn Signal.commit_replace_quiet<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> (SignalChange<T>, bool) {
+    let reply_ch: std.sync.Channel<SignalChange<T>> = std.sync.Channel.new<SignalChange<T>>(1)
+    let reply_sink: std.sync.Sink<SignalChange<T>> = reply_ch.sink()
+    let req: WriteReq<T> = WriteReq { replace_all: true, value: move value, reply: move reply_sink }
+    match s.inbox_sink.try_send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => release_write_req(move item)
+        .Err(.Closed { item }) => release_write_req(move item)
+    }
+    let adv: bool = drain_signal_replaces(s.state)
+    let change: SignalChange<T> = match reply_ch.try_recv() {
+        .Ok(c) => move c
+        .Err(_) => {
+            std.sync.Channel.release(move reply_ch)
+            assert false
+            let empty: Vec<SignalChange<T>> = []
+            empty[0].clone()
+        }
+    }
+    std.sync.Channel.release(move reply_ch)
+    (move change, adv)
+}
+
+/// Commits value if not equal, returning (Option<SignalChange>, advanced_epoch).
+pub fn Signal.commit_set_quiet<T: std.Clone + std.Eq + std.Portable + std.Storable>(s: Signal<T>, move value: T) -> (Option<SignalChange<T>>, bool) {
+    let reply_ch: std.sync.Channel<SignalChange<T>> = std.sync.Channel.new<SignalChange<T>>(1)
+    let reply_sink: std.sync.Sink<SignalChange<T>> = reply_ch.sink()
+    let req: WriteReq<T> = WriteReq { replace_all: false, value: move value, reply: move reply_sink }
+    match s.inbox_sink.try_send(move req) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => release_write_req(move item)
+        .Err(.Closed { item }) => release_write_req(move item)
+    }
+    let adv: bool = drain_signal_writes(s.state)
+    let result: Option<SignalChange<T>> = match reply_ch.try_recv() {
+        .Ok(c) => .Some(move c)
+        .Err(_) => .None
+    }
+    std.sync.Channel.release(move reply_ch)
+    (move result, adv)
+}
+
+/// Publishes a previously committed SignalChange strictly outside the state lock.
+pub fn Signal.publish_change<T: std.Clone + std.Portable>(s: Signal<T>, move change: SignalChange<T>) {
+    if s.changes.has_subscribers() {
+        s.changes.push(move change)
+    }
+}
+
+pub fn ReadSignal.share<T: std.Portable>(s: ReadSignal<T>) -> ReadSignal<T> {
+    ReadSignal {
+        state: s.state.share(),
+        changes: s.changes.share(),
+        epoch: s.epoch.share(),
+        feeds_computed: s.feeds_computed.share(),
+        owner_computed_id: s.owner_computed_id,
+    }
+}
+
+pub fn ReadSignal.close<T: std.Portable>(move s: ReadSignal<T>) {
+    let ReadSignal { state, changes, epoch, feeds_computed, owner_computed_id: _oid } = s
+    Shared.release_mutex_with(move state) { move st =>
+        release_signal_state(move st)
+    }
+    DeliveryQueue.close(move changes)
+    ReactiveEpoch.close(move epoch)
+    Shared.release(move feeds_computed)
+}
+
+pub fn ReadSignal.epoch_share<T: std.Portable>(s: ReadSignal<T>) -> ReactiveEpoch {
+    s.epoch.share()
+}
+
+pub fn ReadSignal.epoch_id<T: std.Portable>(s: ReadSignal<T>) -> u64 {
+    s.epoch.id()
+}
+
+pub fn ReadSignal.epoch_load<T: std.Portable>(s: ReadSignal<T>) -> u64 {
+    s.epoch.load()
+}
+
+pub fn ReadSignal.owner_computed_id<T: std.Portable>(s: ReadSignal<T>) -> u64 {
+    s.owner_computed_id
+}
+
+pub fn ReadSignal.mark_computed_input<T: std.Portable>(s: ReadSignal<T>) {
+    s.feeds_computed.with { p => p.value.store(true, .Release) }
+}
+
+pub fn ReadSignal.version<T: std.Portable>(s: ReadSignal<T>) -> u64 {
+    Shared.with_mutex(s.state) { mut st => st.version }
+}
+
+pub fn ReadSignal.read<T: std.Clone + std.Portable + std.Storable, R: ?Discard>(s: ReadSignal<T>, reader: T -> R) -> R {
+    let val: T = s.get()
+    reader(val)
+}
+
+pub fn ReadSignal.try_read<T: std.Clone + std.Portable + std.Storable, R: ?Discard>(s: ReadSignal<T>, reader: T -> R) -> Option<R> {
+    match s.try_get() {
+        .Some(val) => .Some(reader(val))
+        .None => .None
+    }
+}
+
+pub fn ReadSignal.get<T: std.Clone + std.Portable + std.Storable>(s: ReadSignal<T>) -> T {
+    clone_signal_val(s.state)
+}
+
+pub fn ReadSignal.try_get<T: std.Clone + std.Portable + std.Storable>(s: ReadSignal<T>) -> Option<T> {
+    try_clone_signal_val(s.state)
+}
+
+/// Reads value and version atomically under one lock acquisition.
+pub fn ReadSignal.read_versioned_value<T: std.Clone + std.Portable + std.Storable>(s: ReadSignal<T>) -> VersionedValue<T> {
+    read_signal_versioned_val(s.state)
+}
+
+/// Reads value and version atomically, checking stack for a self-read cycle.
+pub fn ReadSignal.read_versioned_checked<T: std.Clone + std.Portable + std.Storable>(
+    s: ReadSignal<T>,
+    stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if s.owner_computed_id != 0 && stack.contains(s.owner_computed_id) {
+        fail .Cycle
+    }
+    s.read_versioned_value()
+}
+
+impl<T: std.Clone + std.Portable + std.Storable> Readable<T> for Signal<T> {
+    fn read_versioned(s: Signal<T>, mut _stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        if s.owner_computed_id != 0 && _stack.contains(s.owner_computed_id) {
+            fail .Cycle
+        }
+        read_signal_versioned_val(s.state)
+    }
+    fn version(s: Signal<T>) -> u64 fails { ReactiveError } {
+        Shared.with_mutex(s.state) { mut st => st.version }
+    }
+}
+
+impl<T: std.Clone + std.Portable + std.Storable> Readable<T> for ReadSignal<T> {
+    fn read_versioned(s: ReadSignal<T>, mut _stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        if s.owner_computed_id != 0 && _stack.contains(s.owner_computed_id) {
+            fail .Cycle
+        }
+        read_signal_versioned_val(s.state)
+    }
+    fn version(s: ReadSignal<T>) -> u64 fails { ReactiveError } {
+        Shared.with_mutex(s.state) { mut st => st.version }
+    }
+}
+
+/// Mailbox receiving committed SignalChange<T> items without an initial snapshot.
+pub linear struct SignalChangeStream<T> {
+    priv mailbox: DeliveryMailbox<SignalChange<T>>
+}
+
+/// Subscribes to future SignalChange<T> commits.
+pub fn Signal.changes<T: std.Portable>(s: Signal<T>) -> SignalChangeStream<T> {
+    SignalChangeStream { mailbox: s.changes.subscribe() }
+}
+
+pub fn ReadSignal.changes<T: std.Portable>(s: ReadSignal<T>) -> SignalChangeStream<T> {
+    SignalChangeStream { mailbox: s.changes.subscribe() }
+}
+
+pub fn SignalChangeStream.has_pending<T: std.Portable>(st: SignalChangeStream<T>) -> bool {
+    st.mailbox.has_pending()
+}
+
+pub fn SignalChangeStream.pop<T: std.Portable>(st: SignalChangeStream<T>) -> Option<SignalChange<T>> {
+    st.mailbox.pop()
+}
+
+pub fn SignalChangeStream.drain_into<T: std.Portable>(st: SignalChangeStream<T>, mut out: Vec<SignalChange<T>>) -> u64 {
+    st.mailbox.drain_into(mut out)
+}
+
+pub fn SignalChangeStream.drain_with<T: std.Portable>(st: SignalChangeStream<T>, handler: SignalChange<T> -> ()) -> u64 {
+    st.mailbox.drain_with(handler)
+}
+
+pub fn SignalChangeStream.close<T: std.Portable>(move st: SignalChangeStream<T>) {
+    let SignalChangeStream { mailbox } = st
+    DeliveryMailbox.close(move mailbox)
+}
+
+/// Mailbox emitting the baseline snapshot first, then strictly newer Signal values.
+/// Subscribes BEFORE reading the snapshot so no concurrent write is lost or reordered.
+pub linear struct SignalValueStream<T> {
+    priv mailbox: DeliveryMailbox<SignalChange<T>>
+    priv baseline: Option<T>
+    priv delivered: u64
+}
+
+pub fn Signal.values<T: std.Clone + std.Portable + std.Storable>(s: Signal<T>) -> SignalValueStream<T> {
+    let mailbox: DeliveryMailbox<SignalChange<T>> = s.changes.subscribe()
+    let snap: VersionedValue<T> = read_signal_versioned_val(s.state)
+    SignalValueStream {
+        mailbox: move mailbox,
+        baseline: .Some(move snap.value),
+        delivered: snap.version,
+    }
+}
+
+pub fn ReadSignal.values<T: std.Clone + std.Portable + std.Storable>(s: ReadSignal<T>) -> SignalValueStream<T> {
+    let mailbox: DeliveryMailbox<SignalChange<T>> = s.changes.subscribe()
+    let snap: VersionedValue<T> = read_signal_versioned_val(s.state)
+    SignalValueStream {
+        mailbox: move mailbox,
+        baseline: .Some(move snap.value),
+        delivered: snap.version,
+    }
+}
+
+pub fn SignalValueStream.has_pending<T: std.Portable>(st: SignalValueStream<T>) -> bool {
+    st.baseline.is_some() || st.mailbox.has_pending()
+}
+
+/// Pops the next value (baseline first, then strictly newer versions only).
+pub fn SignalValueStream.pop<T: std.Portable + std.Storable>(mut st: SignalValueStream<T>) -> Option<T> {
+    if std.mem.replace(mut st.baseline, .None) is .Some(base) {
+        return .Some(move base)
+    }
+    loop {
+        match st.mailbox.pop() {
+            .Some(ch) => {
+                if ch.version > st.delivered {
+                    st.delivered = ch.version
+                    return .Some(move ch.current)
+                }
+            }
+            .None => return .None
+        }
+    }
+}
+
+/// Drains the baseline (if unsent) and all strictly newer queued values into out.
+pub fn SignalValueStream.drain_into<T: std.Portable + std.Storable>(mut st: SignalValueStream<T>, mut out: Vec<T>) -> u64 {
+    let count: u64 = 0
+    loop {
+        match st.pop() {
+            .Some(val) => {
+                out.push(move val)
+                count += 1
+            }
+            .None => break count
+        }
+    }
+}
+
+/// Drains queued values invoking handler strictly outside all locks.
+pub fn SignalValueStream.drain_with<T: std.Portable + std.Storable>(mut st: SignalValueStream<T>, handler: T -> ()) -> u64 {
+    loop (count: u64 = 0) {
+        match st.pop() {
+            .Some(val) => {
+                handler(val)
+                continue(count + 1)
+            }
+            .None => break count
+        }
+    }
+}
+
+pub fn SignalValueStream.close<T: std.Portable>(move st: SignalValueStream<T>) {
+    let SignalValueStream { mailbox, baseline: _b, delivered: _d } = st
+    DeliveryMailbox.close(move mailbox)
+}

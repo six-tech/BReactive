@@ -1,0 +1,168 @@
+namespace breactive
+
+@derive(Copy, Eq, Show)
+priv struct DiffRow {
+    id: u64
+    val: u64
+}
+
+priv fn diff_row_id(r: DiffRow) -> u64 { r.id }
+priv fn diff_row_same_id(a: DiffRow, b: DiffRow) -> bool { a.id == b.id }
+
+priv fn verify_list_diff_reconstructs(old: [i64], target: [i64]) -> Vec<ListChange<i64>> {
+    let source: SourceList<i64> = SourceList.new(old.to_vec())
+    let batch: ChangeSet<ListChange<i64>> = source.edit_diff(target) ?? ChangeSet.empty<ListChange<i64>>(0)
+    let source_items: Vec<i64> = source.items() ?? []
+    source.close()
+    let reconstructed: Vec<i64> = old.to_vec()
+    apply_list_changes(mut reconstructed, batch.changes.view_of())
+    assert reconstructed == target.to_vec()
+    assert source_items == target.to_vec()
+    batch.changes
+}
+
+test "localized_list_diff_equal_length_emits_only_replace" {
+    let old: Vec<i64> = Vec.with_capacity<i64>(1280)
+    let target: Vec<i64> = Vec.with_capacity<i64>(1280)
+    for i in 0i64..1280i64 {
+        old.push(i)
+        target.push(i)
+    }
+    target[17] = -17
+    target[639] = -639
+    target[1271] = -1271
+
+    let changes: Vec<ListChange<i64>> = verify_list_diff_reconstructs(old.view_of(), target.view_of())
+    assert changes.len() == 3
+    assert changes[0].reason() == .Replace
+    assert changes[1].reason() == .Replace
+    assert changes[2].reason() == .Replace
+    match changes[0] { .Replace { index, .. } => assert index == 17, _ => assert false }
+    match changes[1] { .Replace { index, .. } => assert index == 639, _ => assert false }
+    match changes[2] { .Replace { index, .. } => assert index == 1271, _ => assert false }
+}
+
+test "localized_list_diff_never_clears_non_empty_target_and_clears_empty" {
+    let c1: Vec<ListChange<i64>> = verify_list_diff_reconstructs([1, 2, 3, 4], [1, 8, 2, 3, 4])
+    for ch in c1 { assert ch.reason() != .Clear }
+    let c2: Vec<ListChange<i64>> = verify_list_diff_reconstructs([1, 2, 3, 4], [1, 3, 4])
+    for ch in c2 { assert ch.reason() != .Clear }
+    let c3: Vec<ListChange<i64>> = verify_list_diff_reconstructs([1, 2, 1, 3], [1, 1, 4, 3])
+    for ch in c3 { assert ch.reason() != .Clear }
+    let c4: Vec<ListChange<i64>> = verify_list_diff_reconstructs([1, 2, 3, 4], [3, 4, 1, 2])
+    for ch in c4 { assert ch.reason() != .Clear }
+
+    let empty_target: Vec<i64> = []
+    let cleared: Vec<ListChange<i64>> = verify_list_diff_reconstructs([1, 2, 3], empty_target.view_of())
+    assert cleared.len() == 1
+    assert cleared[0].reason() == .Clear
+}
+
+test "list_diff_deterministic_512_random_cases" {
+    let rng: TestRng = TestRng.new(0x5EED_CAFEu64)
+    let ws: ListDiffWorkspace = ListDiffWorkspace.new()
+    for _case in 0u64..512u64 {
+        let old_len: u64 = rng.next_bound(24)
+        let target_len: u64 = rng.next_bound(24)
+        let old: Vec<i64> = Vec.with_capacity<i64>(old_len)
+        let target: Vec<i64> = Vec.with_capacity<i64>(target_len)
+        for _ in 0..old_len { old.push(rng.next_bound(9).to_i64()) }
+        for _ in 0..target_len { target.push(rng.next_bound(9).to_i64()) }
+        let d1: Vec<ListChange<i64>> = []
+        let d2: Vec<ListChange<i64>> = []
+        diff_list_by_with(old.view_of(), target.view_of(), mut ws, mut d1) { a, b => a == b }
+        diff_list_by_with(old.view_of(), target.view_of(), mut ws, mut d2) { a, b => a == b }
+        assert d1 == d2
+        let rebuilt: Vec<i64> = old.clone()
+        apply_list_changes(mut rebuilt, d1.view_of())
+        assert rebuilt == target
+        if !target.is_empty() {
+            for ch in d1 { assert ch.reason() != .Clear }
+        }
+    }
+}
+
+test "list_diff_large_middle_falls_back_within_budget" {
+    let old: Vec<i64> = Vec.with_capacity<i64>(102)
+    let target: Vec<i64> = Vec.with_capacity<i64>(104)
+    old.push(-1)
+    target.push(-1)
+    for i in 0i64..100i64 { old.push(i) }
+    for i in 0i64..102i64 { target.push(10_000 + i) }
+    old.push(-2)
+    target.push(-2)
+    let changes: Vec<ListChange<i64>> = verify_list_diff_reconstructs(old.view_of(), target.view_of())
+    assert changes.len() == 2
+    assert changes[0].reason() == .RemoveRange
+    assert changes[1].reason() == .AddRange
+}
+
+test "snapshot_differs_list_cache_and_optional" {
+    let ld: ListSnapshotDiffer<u64> = ListSnapshotDiffer.new<u64>()
+    let lb1: Option<ChangeSet<ListChange<u64>>> = ld.diff([1, 2])
+    assert lb1 is .Some(_)
+    assert ld.diff([1, 2]) is .None
+    let lb2: Option<ChangeSet<ListChange<u64>>> = ld.diff([1, 3])
+    assert lb2 is .Some(_)
+    assert (lb2 ?? ChangeSet.empty<ListChange<u64>>(0)) == ChangeSet.new([.Replace { index: 1, old: 2, new: 3 }], 2)
+
+    let cd: CacheSnapshotDiffer<u64, DiffRow> = CacheSnapshotDiffer.new<u64, DiffRow>()
+    let r1: DiffRow = DiffRow { id: 1, val: 10 }
+    let r2: DiffRow = DiffRow { id: 2, val: 20 }
+    let r2_dup: DiffRow = DiffRow { id: 2, val: 25 }
+    let cb1: Option<ChangeSet<CacheChange<u64, DiffRow>>> = cd.diff([r1, r2, r2_dup], diff_row_id)
+    assert cb1 is .Some(_)
+    assert cd.diff([r1, r2_dup], diff_row_id) is .None
+    let cb2: Option<ChangeSet<CacheChange<u64, DiffRow>>> = cd.diff([r2_dup, DiffRow { id: 1, val: 11 }], diff_row_id)
+    assert cb2 is .Some(_)
+
+    let od: OptionalSnapshotDiffer<u64, DiffRow> = OptionalSnapshotDiffer.new<u64, DiffRow>()
+    assert od.diff(.None, diff_row_id) is .None
+    assert od.diff(.Some(r1), diff_row_id) is .Some(_)
+    assert od.diff(.Some(r1), diff_row_id) is .None
+    let upd: Option<ChangeSet<CacheChange<u64, DiffRow>>> = od.diff(.Some(DiffRow { id: 1, val: 11 }), diff_row_id)
+    assert upd is .Some(_)
+    let swap: Option<ChangeSet<CacheChange<u64, DiffRow>>> = od.diff(.Some(r2), diff_row_id)
+    assert (swap ?? ChangeSet.empty<CacheChange<u64, DiffRow>>(0)).len() == 2
+    assert od.diff(.None, diff_row_id) is .Some(_)
+
+    // Custom equality suppresses update on same id
+    let od2: OptionalSnapshotDiffer<u64, DiffRow> = OptionalSnapshotDiffer.new<u64, DiffRow>()
+    assert od2.diff_by(.Some(r1), diff_row_id, diff_row_same_id) is .Some(_)
+    assert od2.diff_by(.Some(DiffRow { id: 1, val: 999 }), diff_row_id, diff_row_same_id) is .None
+}
+
+test "source_cache_edit_diff_and_minimal_moves_within" {
+    let cache: SourceCache<u64, DiffRow> = SourceCache.new<u64, DiffRow>()
+    defer cache.close()
+    let ws: CacheDiffWorkspace<u64> = CacheDiffWorkspace.new<u64>()
+    let _ = cache.edit_diff_with(
+        [DiffRow { id: 1, val: 10 }, DiffRow { id: 2, val: 20 }, DiffRow { id: 3, val: 30 }],
+        mut ws,
+        diff_row_id,
+    ) { a, b => a == b }?
+    assert cache.keys()? == [1, 2, 3]
+    // Duplicate key: last wins at last position
+    let _ = cache.edit_diff_with(
+        [DiffRow { id: 3, val: 30 }, DiffRow { id: 1, val: 10 }, DiffRow { id: 3, val: 35 }],
+        mut ws,
+        diff_row_id,
+    ) { a, b => a == b }?
+    assert cache.keys()? == [1, 3]
+    assert cache.lookup(3)? == .Some(DiffRow { id: 3, val: 35 })
+
+    // Moving 1 element out of 10 emits exactly 1 move via LIS
+    let working: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let target: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 9, 8]
+    let moves: Option<Vec<KeyMove<u64>>> = minimal_moves_within(mut working, target.view_of(), 1000, mut ws)
+    assert moves is .Some(_)
+    assert (moves ?? []).len() == 1
+    assert working == target
+
+    // Exceeding budget returns None and leaves working untouched
+    let working2: Vec<u64> = [5, 4, 3, 2, 1, 0]
+    let target2: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    let over: Option<Vec<KeyMove<u64>>> = minimal_moves_within(mut working2, target2.view_of(), 2, mut ws)
+    assert over is .None
+    assert working2 == [5, 4, 3, 2, 1, 0]
+}

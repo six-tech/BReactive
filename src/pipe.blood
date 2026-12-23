@@ -1,0 +1,204 @@
+namespace breactive
+
+/// Pull-based change stream contract (Proposition 3 Layer B).
+/// has_pending checks atomic pending counts before locking (Trap 3).
+/// poll_changes moves ChangeSets by value without unnecessary cloning (Trap 1).
+pub trait ChangePipe<C> {
+    fn has_pending(s: Self) -> bool
+    fn poll_changes(mut s: Self) -> Vec<ChangeSet<C>> fails { CollectionError }
+}
+
+impl<T: std.Portable + std.Storable> ChangePipe<ListChange<T>> for ListConnection<T> {
+    fn has_pending(s: ListConnection<T>) -> bool {
+        if s.disposed {
+            return false
+        }
+        if s.snapshot is .Some(_) {
+            return true
+        }
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: ListConnection<T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        if s.disposed {
+            return []
+        }
+        let has_snap: bool = s.snapshot is .Some(_)
+        if !has_snap && !s.mailbox.has_pending() {
+            return []
+        }
+        let out: Vec<ChangeSet<ListChange<T>>> = []
+        if std.mem.take(mut s.snapshot) is .Some(snap) {
+            out.push(move snap)
+        }
+        if s.mailbox.has_pending() {
+            let raw: Vec<VersionedChangeSet<ListChange<T>>> = []
+            let _n: u64 = s.mailbox.drain_into(mut raw)
+            for vcs in move raw {
+                if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
+                    out.push(move cs)
+                }
+            }
+        }
+        out
+    }
+}
+
+impl<T: std.Portable> ChangePipe<ListChange<T>> for ListChangesPipe<T> {
+    fn has_pending(s: ListChangesPipe<T>) -> bool {
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: ListChangesPipe<T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        if !s.mailbox.has_pending() {
+            return []
+        }
+        let raw: Vec<VersionedChangeSet<ListChange<T>>> = []
+        let _n: u64 = s.mailbox.drain_into(mut raw)
+        let out: Vec<ChangeSet<ListChange<T>>> = Vec.with_capacity<ChangeSet<ListChange<T>>>(raw.len())
+        for vcs in move raw {
+            out.push(move vcs.change_set)
+        }
+        out
+    }
+}
+
+impl<T: std.Portable> ChangePipe<ListChange<T>> for ListPreviewPipe<T> {
+    fn has_pending(s: ListPreviewPipe<T>) -> bool {
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: ListPreviewPipe<T>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
+        if !s.mailbox.has_pending() {
+            return []
+        }
+        let out: Vec<ChangeSet<ListChange<T>>> = []
+        let _n: u64 = s.mailbox.drain_into(mut out)
+        out
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ChangePipe<CacheChange<K, T>> for CacheConnection<K, T> {
+    fn has_pending(s: CacheConnection<K, T>) -> bool {
+        if s.disposed {
+            return false
+        }
+        if s.snapshot is .Some(_) {
+            return true
+        }
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: CacheConnection<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if s.disposed {
+            return []
+        }
+        let has_snap: bool = s.snapshot is .Some(_)
+        if !has_snap && !s.mailbox.has_pending() {
+            return []
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        if std.mem.take(mut s.snapshot) is .Some(snap) {
+            out.push(move snap)
+        }
+        if s.mailbox.has_pending() {
+            let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
+            let _n: u64 = s.mailbox.drain_into(mut raw)
+            for vcs in move raw {
+                if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
+                    out.push(move cs)
+                }
+            }
+        }
+        out
+    }
+}
+
+impl<K: std.Portable, T: std.Portable> ChangePipe<CacheChange<K, T>> for CacheChangesPipe<K, T> {
+    fn has_pending(s: CacheChangesPipe<K, T>) -> bool {
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: CacheChangesPipe<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !s.mailbox.has_pending() {
+            return []
+        }
+        let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
+        let _n: u64 = s.mailbox.drain_into(mut raw)
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(raw.len())
+        for vcs in move raw {
+            out.push(move vcs.change_set)
+        }
+        out
+    }
+}
+
+impl<K: std.Portable, T: std.Portable> ChangePipe<CacheChange<K, T>> for CachePreviewPipe<K, T> {
+    fn has_pending(s: CachePreviewPipe<K, T>) -> bool {
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: CachePreviewPipe<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if !s.mailbox.has_pending() {
+            return []
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        let _n: u64 = s.mailbox.drain_into(mut out)
+        out
+    }
+}
+
+impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ChangePipe<CacheChange<K, T>> for CacheWatchConnection<K, T> {
+    fn has_pending(s: CacheWatchConnection<K, T>) -> bool {
+        if s.disposed {
+            return false
+        }
+        if s.snapshot is .Some(_) {
+            return true
+        }
+        s.mailbox.has_pending()
+    }
+
+    fn poll_changes(mut s: CacheWatchConnection<K, T>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+        if s.disposed {
+            return []
+        }
+        let has_snap: bool = s.snapshot is .Some(_)
+        if !has_snap && !s.mailbox.has_pending() {
+            return []
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        if std.mem.take(mut s.snapshot) is .Some(snap) {
+            out.push(move snap)
+        }
+        if s.mailbox.has_pending() {
+            let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
+            let _n: u64 = s.mailbox.drain_into(mut raw)
+            for vcs in move raw {
+                if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
+                    out.push(move cs)
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Drains all currently queued batches from any ChangePipe into out (Trap 3 fast path).
+pub fn drain_pipe<C, P: ChangePipe<C>>(mut pipe: P, mut out: Vec<ChangeSet<C>>) -> u64 fails { CollectionError } {
+    if !ChangePipe.has_pending(pipe) {
+        return 0
+    }
+    let batches: Vec<ChangeSet<C>> = ChangePipe.poll_changes(mut pipe)?
+    let n: u64 = batches.len()
+    Vec.append_move(mut out, move batches)
+    n
+}
+
+/// Polls all currently queued batches from any ChangePipe.
+pub fn poll_all_changes<C, P: ChangePipe<C>>(mut pipe: P) -> Vec<ChangeSet<C>> fails { CollectionError } {
+    if !ChangePipe.has_pending(pipe) {
+        return []
+    }
+    ChangePipe.poll_changes(mut pipe)?
+}

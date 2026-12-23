@@ -1,0 +1,1017 @@
+namespace breactive
+
+/// Input version triple tracked by Computed nodes (unused slots stay 0).
+@derive(Copy, Eq, Show)
+pub struct InputVersions {
+    pub v1: u64
+    pub v2: u64
+    pub v3: u64
+}
+
+pub fn InputVersions.one(v1: u64) -> InputVersions {
+    InputVersions { v1, v2: 0, v3: 0 }
+}
+
+pub fn InputVersions.two(v1: u64, v2: u64) -> InputVersions {
+    InputVersions { v1, v2, v3: 0 }
+}
+
+pub fn InputVersions.three(v1: u64, v2: u64, v3: u64) -> InputVersions {
+    InputVersions { v1, v2, v3 }
+}
+
+pub fn InputVersions.supersedes(candidate: InputVersions, published: InputVersions) -> bool {
+    if candidate == published {
+        return false
+    }
+    candidate.v1 >= published.v1 && candidate.v2 >= published.v2 && candidate.v3 >= published.v3
+}
+
+/// 2-input functor trait for Computed2 returning an owned R.
+pub trait Combiner2<A, B, R> {
+    fn combine(s: Self, a: A, b: B) -> R from {}
+}
+
+/// 3-input functor trait for Computed3 returning an owned R.
+pub trait Combiner3<A, B, C, R> {
+    fn combine(s: Self, a: A, b: B, c: C) -> R from {}
+}
+
+/// Stateless fn-pointer wrapper implementing Combiner2<A, B, R>.
+@derive(Copy)
+pub struct FnCombiner2<A, B, R> {
+    pub func: fn(A, B) -> R
+}
+
+pub fn FnCombiner2.new<A, B, R>(func: fn(A, B) -> R) -> FnCombiner2<A, B, R> {
+    FnCombiner2 { func }
+}
+
+impl<A, B> Combiner2<A, B, u64> for FnCombiner2<A, B, u64> {
+    fn combine(s: FnCombiner2<A, B, u64>, a: A, b: B) -> u64 {
+        let f: fn(A, B) -> u64 = s.func
+        f(a, b)
+    }
+}
+
+impl<A, B> Combiner2<A, B, i64> for FnCombiner2<A, B, i64> {
+    fn combine(s: FnCombiner2<A, B, i64>, a: A, b: B) -> i64 {
+        let f: fn(A, B) -> i64 = s.func
+        f(a, b)
+    }
+}
+
+impl<A, B> Combiner2<A, B, bool> for FnCombiner2<A, B, bool> {
+    fn combine(s: FnCombiner2<A, B, bool>, a: A, b: B) -> bool {
+        let f: fn(A, B) -> bool = s.func
+        f(a, b)
+    }
+}
+
+impl<A, B> Combiner2<A, B, (u64, u64)> for FnCombiner2<A, B, (u64, u64)> {
+    fn combine(s: FnCombiner2<A, B, (u64, u64)>, a: A, b: B) -> (u64, u64) {
+        let f: fn(A, B) -> (u64, u64) = s.func
+        f(a, b)
+    }
+}
+
+impl<A, B> Combiner2<A, B, str> for FnCombiner2<A, B, str> {
+    fn combine(s: FnCombiner2<A, B, str>, a: A, b: B) -> str {
+        let f: fn(A, B) -> str = s.func
+        let res: str = f(a, b)
+        res.clone()
+    }
+}
+
+/// Stateless fn-pointer wrapper implementing Combiner3<A, B, C, R>.
+@derive(Copy)
+pub struct FnCombiner3<A, B, C, R> {
+    pub func: fn(A, B, C) -> R
+}
+
+pub fn FnCombiner3.new<A, B, C, R>(func: fn(A, B, C) -> R) -> FnCombiner3<A, B, C, R> {
+    FnCombiner3 { func }
+}
+
+impl<A, B, C> Combiner3<A, B, C, u64> for FnCombiner3<A, B, C, u64> {
+    fn combine(s: FnCombiner3<A, B, C, u64>, a: A, b: B, c: C) -> u64 {
+        let f: fn(A, B, C) -> u64 = s.func
+        f(a, b, c)
+    }
+}
+
+impl<A, B, C> Combiner3<A, B, C, i64> for FnCombiner3<A, B, C, i64> {
+    fn combine(s: FnCombiner3<A, B, C, i64>, a: A, b: B, c: C) -> i64 {
+        let f: fn(A, B, C) -> i64 = s.func
+        f(a, b, c)
+    }
+}
+
+impl<A, B, C> Combiner3<A, B, C, (i64, i64, i64)> for FnCombiner3<A, B, C, (i64, i64, i64)> {
+    fn combine(s: FnCombiner3<A, B, C, (i64, i64, i64)>, a: A, b: B, c: C) -> (i64, i64, i64) {
+        let f: fn(A, B, C) -> (i64, i64, i64) = s.func
+        f(a, b, c)
+    }
+}
+
+/// Owned-output mapper functor trait for Computed1 (avoids generic view_escapes on Wave 0 Mapper's `from { item }`).
+pub trait ComputedMapper<S, T> {
+    fn map_value(s: Self, item: S) -> T from {}
+}
+
+/// Stateless fn-pointer wrapper implementing ComputedMapper<S, T>.
+@derive(Copy)
+pub struct FnComputedMapper<S, T> {
+    pub func: fn(S) -> T
+}
+
+pub fn FnComputedMapper.new<S, T>(func: fn(S) -> T) -> FnComputedMapper<S, T> {
+    FnComputedMapper { func }
+}
+
+impl<S> ComputedMapper<S, u64> for FnComputedMapper<S, u64> {
+    fn map_value(s: FnComputedMapper<S, u64>, item: S) -> u64 {
+        let f: fn(S) -> u64 = s.func
+        f(item)
+    }
+}
+
+impl<S> ComputedMapper<S, i64> for FnComputedMapper<S, i64> {
+    fn map_value(s: FnComputedMapper<S, i64>, item: S) -> i64 {
+        let f: fn(S) -> i64 = s.func
+        f(item)
+    }
+}
+
+impl<S> ComputedMapper<S, bool> for FnComputedMapper<S, bool> {
+    fn map_value(s: FnComputedMapper<S, bool>, item: S) -> bool {
+        let f: fn(S) -> bool = s.func
+        f(item)
+    }
+}
+
+impl<S> ComputedMapper<S, str> for FnComputedMapper<S, str> {
+    fn map_value(s: FnComputedMapper<S, str>, item: S) -> str {
+        let f: fn(S) -> str = s.func
+        let res: str = f(item)
+        res.clone()
+    }
+}
+
+@derive(Copy)
+priv struct ComputedCoreState {
+    versions: InputVersions
+}
+
+priv fn add_epoch_watch(mut watches: Vec<EpochWatch>, move epoch: ReactiveEpoch) {
+    let target_id: u64 = epoch.id()
+    for i in 0..watches.len_linear() {
+        if watches[i].id() == target_id {
+            ReactiveEpoch.close(move epoch)
+            return
+        }
+    }
+    watches.push_linear(EpochWatch.new(move epoch, std.u64.MAX))
+}
+
+priv fn snapshot_watches(watches: Vec<EpochWatch>) -> Vec<u64> {
+    let snap: Vec<u64> = []
+    for i in 0..watches.len_linear() {
+        snap.push(watches[i].current())
+    }
+    snap
+}
+
+priv fn watches_fresh(watches: Vec<EpochWatch>) -> bool {
+    for i in 0..watches.len_linear() {
+        if !watches[i].is_fresh() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record_watches(watches: Vec<EpochWatch>, snap: [u64]) {
+    let n: u64 = watches.len_linear()
+    if snap.len() != n {
+        return
+    }
+    for i in 0..n {
+        if watches[i].current() != snap[i] {
+            return
+        }
+    }
+    for i in 0..n {
+        watches[i].record(snap[i])
+    }
+}
+
+priv fn close_watches(move watches: Vec<EpochWatch>) {
+    Vec.drain_with(move watches) { move w =>
+        EpochWatch.close(move w)
+    }
+}
+
+/// Checks explicit EvalStack for a cycle before entering computed_id.
+priv fn eval_stack_enter(mut stack: Vec<u64>, computed_id: u64) -> () fails { ReactiveError } {
+    if stack.contains(computed_id) {
+        fail .Cycle
+    }
+    stack.push(computed_id)
+}
+
+priv fn eval_stack_leave(mut stack: Vec<u64>, computed_id: u64) {
+    let n: u64 = stack.len()
+    if n > 0 && stack[n - 1] == computed_id {
+        stack.truncate(n - 1)
+        return
+    }
+    for i in 0..n {
+        if stack[i] == computed_id {
+            let _removed: u64 = stack.remove(i) catch { NotFound { .. } => 0 }
+            return
+        }
+    }
+}
+
+/// Single-input glitch-free Computed node with Trap 3 O(1) epoch fast path and EvalStack cycle guard.
+/// Note: mapper F sits outside Shared<Mutex> so single-thread FnMapper<S, T> works cleanly too.
+pub linear struct Computed1<S1, T, F> {
+    priv id: u64
+    priv output: Signal<T>
+    priv core: Shared<Mutex<ComputedCoreState>>
+    priv watches: Vec<EpochWatch>
+    priv source: ReadSignal<S1>
+    priv mapper: F
+    priv distinct: bool
+}
+
+/// Creates a Computed1 deriving T from ReadSignal<S1> via ComputedMapper<S1, T>.
+pub fn Computed1.new<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    move source: ReadSignal<S1>,
+    move mapper: F,
+) -> Computed1<S1, T, F> {
+    source.mark_computed_input()
+    let id: u64 = std.sync.next_unique_id()
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    add_epoch_watch(mut watches, source.epoch_share())
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let first: VersionedValue<S1> = source.read_versioned_value()
+    let initial: T = ComputedMapper.map_value(mapper, first.value)
+    let output: Signal<T> = Signal.new_for_computed(source.epoch_share(), move initial, id)
+    record_watches(watches, snap)
+    Computed1 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.one(first.version) }),
+        watches: move watches,
+        source: move source,
+        mapper: move mapper,
+        distinct: false,
+    }
+}
+
+/// Creates a Computed1 that publishes changes only when the derived value changes (T: Eq).
+pub fn Computed1.new_distinct<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    move source: ReadSignal<S1>,
+    move mapper: F,
+) -> Computed1<S1, T, F> {
+    let c: Computed1<S1, T, F> = Computed1.new(move source, move mapper)
+    c.distinct = true
+    c
+}
+
+pub fn derive_u64_fn<S1: std.Clone + std.Portable + std.Storable>(
+    move source: ReadSignal<S1>,
+    func: fn(S1) -> u64,
+) -> Computed1<S1, u64, FnComputedMapper<S1, u64>> {
+    Computed1.new(move source, FnComputedMapper.new(func))
+}
+
+pub fn derive_distinct_u64_fn<S1: std.Clone + std.Portable + std.Storable>(
+    move source: ReadSignal<S1>,
+    func: fn(S1) -> u64,
+) -> Computed1<S1, u64, FnComputedMapper<S1, u64>> {
+    Computed1.new_distinct(move source, FnComputedMapper.new(func))
+}
+
+pub fn derive_i64_fn<S1: std.Clone + std.Portable + std.Storable>(
+    move source: ReadSignal<S1>,
+    func: fn(S1) -> i64,
+) -> Computed1<S1, i64, FnComputedMapper<S1, i64>> {
+    Computed1.new(move source, FnComputedMapper.new(func))
+}
+
+pub fn derive_bool_fn<S1: std.Clone + std.Portable + std.Storable>(
+    move source: ReadSignal<S1>,
+    func: fn(S1) -> bool,
+) -> Computed1<S1, bool, FnComputedMapper<S1, bool>> {
+    Computed1.new(move source, FnComputedMapper.new(func))
+}
+
+pub fn derive_str_fn<S1: std.Clone + std.Portable + std.Storable>(
+    move source: ReadSignal<S1>,
+    func: fn(S1) -> str,
+) -> Computed1<S1, str, FnComputedMapper<S1, str>> {
+    Computed1.new(move source, FnComputedMapper.new(func))
+}
+
+pub fn Computed1.id<S1: ?Discard, T: ?Discard, F: ?Discard>(c: Computed1<S1, T, F>) -> u64 {
+    c.id
+}
+
+/// Trap 3 O(1) atomic fast-path check returning true if all watched epochs are unchanged.
+pub fn Computed1.is_verified_fresh<S1: ?Discard, T: ?Discard, F: ?Discard>(c: Computed1<S1, T, F>) -> bool {
+    watches_fresh(c.watches)
+}
+
+pub fn Computed1.read_signal<S1: ?Discard, T: std.Portable, F: ?Discard>(c: Computed1<S1, T, F>) -> ReadSignal<T> {
+    c.output.read_only()
+}
+
+pub fn Computed1.changes<S1: ?Discard, T: std.Portable, F: ?Discard>(c: Computed1<S1, T, F>) -> SignalChangeStream<T> {
+    c.output.changes()
+}
+
+pub fn Computed1.values<S1: ?Discard, T: std.Clone + std.Portable + std.Storable, F: ?Discard>(c: Computed1<S1, T, F>) -> SignalValueStream<T> {
+    c.output.values()
+}
+
+priv fn read_output_checked<T: std.Clone + std.Portable + std.Storable>(
+    output: Signal<T>,
+    stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    let ro: ReadSignal<T> = output.read_only()
+    let res: Result<VersionedValue<T>, ReactiveError> = try { ro.read_versioned_checked(stack)? }
+    ReadSignal.close(move ro)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+priv fn read_output_value<T: std.Clone + std.Portable + std.Storable>(
+    output: Signal<T>,
+) -> VersionedValue<T> {
+    let ro: ReadSignal<T> = output.read_only()
+    let vv: VersionedValue<T> = ro.read_versioned_value()
+    ReadSignal.close(move ro)
+    vv
+}
+
+pub fn Computed1.close<S1: std.Portable, T: std.Portable, F>(move c: Computed1<S1, T, F>) {
+    let Computed1 { id: _id, output, core, watches, source, mapper: _m, distinct: _d } = c
+    Signal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadSignal.close(move source)
+}
+
+/// Refreshes the computed value if stale (O(1) fast path when verified epochs match) and returns it.
+pub fn Computed1.get<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+) -> T fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
+    vv.value
+}
+
+/// Refreshes Computed1 without requiring T: Eq (always publishes when input version advances).
+pub fn Computed1.get_any<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+) -> T fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_any(mut stack)?
+    vv.value
+}
+
+pub fn Computed1.read_versioned_any<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_checked(c.output, stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let sv: VersionedValue<S1> = c.source.read_versioned_checked(stack)?
+            let cand: InputVersions = InputVersions.one(sv.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break read_output_checked(c.output, stack)?
+            }
+            let next_val: T = ComputedMapper.map_value(c.mapper, sv.value)
+            let recheck: u64 = c.source.version()
+            if recheck != sv.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = commit_computed_replace(
+                c.core,
+                cand,
+                c.output,
+                c.watches,
+                epoch_snap,
+                move next_val,
+            )
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break read_output_value(c.output)
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+pub fn Computed1.read_versioned_with_stack<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_checked(c.output, stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let sv: VersionedValue<S1> = c.source.read_versioned_checked(stack)?
+            let cand: InputVersions = InputVersions.one(sv.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break read_output_value(c.output)
+            }
+            let next_val: T = ComputedMapper.map_value(c.mapper, sv.value)
+            let recheck: u64 = c.source.version()
+            if recheck != sv.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = if c.distinct {
+                commit_computed_set(c.core, cand, c.output, c.watches, epoch_snap, move next_val)
+            } else {
+                commit_computed_replace(c.core, cand, c.output, c.watches, epoch_snap, move next_val)
+            }
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break read_output_value(c.output)
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+/// Refreshes with explicit inline closure, allowing diamond graphs across Computed outputs without stored closures.
+pub fn Computed1.sync<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Eq + std.Portable + std.Storable, F: ComputedMapper<S1, T>>(
+    c: Computed1<S1, T, F>,
+) -> () fails { ReactiveError } {
+    let _v: T = c.get()?
+}
+
+impl<S1: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ComputedMapper<S1, T>> Readable<T> for Computed1<S1, T, F> {
+    fn read_versioned(s: Computed1<S1, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_any(mut stack)?
+    }
+    fn version(s: Computed1<S1, T, F>) -> u64 fails { ReactiveError } {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<T> = s.read_versioned_any(mut stack)?
+        vv.version
+    }
+}
+
+/// Two-input glitch-free Computed node supporting arbitrary Readable<A>, Readable<B> sources (including Computed diamonds).
+pub linear struct Computed2<SrcA, SrcB, A, B, T, F> {
+    priv id: u64
+    priv output: Signal<T>
+    priv core: Shared<Mutex<ComputedCoreState>>
+    priv watches: Vec<EpochWatch>
+    priv first: SrcA
+    priv second: SrcB
+    priv combiner: F
+    priv distinct: bool
+}
+
+/// Constructs a Computed2 from two ReadSignal inputs with a shared or separate ReactiveEpoch.
+pub fn Computed2.from_signals<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: Combiner2<A, B, T>>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    move combiner: F,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, T, F> {
+    first.mark_computed_input()
+    second.mark_computed_input()
+    let id: u64 = std.sync.next_unique_id()
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    add_epoch_watch(mut watches, first.epoch_share())
+    add_epoch_watch(mut watches, second.epoch_share())
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let va: VersionedValue<A> = first.read_versioned_value()
+    let vb: VersionedValue<B> = second.read_versioned_value()
+    let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let output: Signal<T> = Signal.new_for_computed(first.epoch_share(), move initial, id)
+    record_watches(watches, snap)
+    Computed2 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
+        watches: move watches,
+        first: move first,
+        second: move second,
+        combiner: move combiner,
+        distinct: false,
+    }
+}
+
+priv fn commit_computed_replace<T: std.Clone + std.Portable + std.Storable>(
+    core: Shared<Mutex<ComputedCoreState>>,
+    cand: InputVersions,
+    output: Signal<T>,
+    watches: Vec<EpochWatch>,
+    epoch_snap: [u64],
+    move next_val: T,
+) -> Option<SignalChange<T>> {
+    let should_commit: bool = Shared.with_mutex(core) { mut st =>
+        if !InputVersions.supersedes(cand, st.versions) {
+            false
+        } else {
+            st.versions = cand
+            true
+        }
+    }
+    if !should_commit {
+        return .None
+    }
+    let (ch, adv) = output.commit_replace_quiet(move next_val)
+    if adv && epoch_snap.len() == 1 && output.epoch_id() == watches[0].id() {
+        let expected: u64 = epoch_snap[0].wrapping_add(1)
+        if watches[0].current() == expected {
+            watches[0].record(expected)
+        }
+    } else {
+        record_watches(watches, epoch_snap)
+    }
+    .Some(move ch)
+}
+
+priv fn commit_computed_set<T: std.Clone + std.Eq + std.Portable + std.Storable>(
+    core: Shared<Mutex<ComputedCoreState>>,
+    cand: InputVersions,
+    output: Signal<T>,
+    watches: Vec<EpochWatch>,
+    epoch_snap: [u64],
+    move next_val: T,
+) -> Option<SignalChange<T>> {
+    let should_commit: bool = Shared.with_mutex(core) { mut st =>
+        if !InputVersions.supersedes(cand, st.versions) {
+            false
+        } else {
+            st.versions = cand
+            true
+        }
+    }
+    if !should_commit {
+        return .None
+    }
+    let (maybe_ch, adv) = output.commit_set_quiet(move next_val)
+    if adv && epoch_snap.len() == 1 && output.epoch_id() == watches[0].id() {
+        let expected: u64 = epoch_snap[0].wrapping_add(1)
+        if watches[0].current() == expected {
+            watches[0].record(expected)
+        }
+    } else {
+        record_watches(watches, epoch_snap)
+    }
+    maybe_ch
+}
+
+/// Constructs a Computed2 over a ReadSignal and a Computed1 (consuming both cleanly on error).
+pub fn Computed2.from_diamond_1<S1: std.Clone + std.Portable + std.Storable, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F1: ComputedMapper<S1, B>, F2: Combiner2<A, B, T>>(
+    move first: ReadSignal<A>,
+    move second: Computed1<S1, B, F1>,
+    move watches: Vec<EpochWatch>,
+    move output_epoch: ReactiveEpoch,
+    move combiner: F2,
+) -> Computed2<ReadSignal<A>, Computed1<S1, B, F1>, A, B, T, F2> fails { ReactiveError } {
+    let id: u64 = std.sync.next_unique_id()
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let va: VersionedValue<A> = first.read_versioned_value()
+    let st_b: Vec<u64> = []
+    let vb_res: Result<VersionedValue<B>, ReactiveError> = try { second.read_versioned_any(mut st_b)? }
+    let vb: VersionedValue<B> = match vb_res {
+        .Ok(v) => move v
+        .Err(e) => {
+            ReadSignal.close(move first)
+            Computed1.close(move second)
+            close_watches(move watches)
+            ReactiveEpoch.close(move output_epoch)
+            fail e
+        }
+    }
+    let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let output: Signal<T> = Signal.new_for_computed(move output_epoch, move initial, id)
+    record_watches(watches, snap)
+    Computed2 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
+        watches: move watches,
+        first: move first,
+        second: move second,
+        combiner: move combiner,
+        distinct: false,
+    }
+}
+
+/// Constructs a Computed2 over arbitrary Readable sources using pre-read initial versioned values.
+pub fn Computed2.from_readable_init<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
+    move first: SrcA,
+    move second: SrcB,
+    move va: VersionedValue<A>,
+    move vb: VersionedValue<B>,
+    move watches: Vec<EpochWatch>,
+    move output_epoch: ReactiveEpoch,
+    move combiner: F,
+) -> Computed2<SrcA, SrcB, A, B, T, F> {
+    let id: u64 = std.sync.next_unique_id()
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let initial: T = Combiner2.combine(combiner, va.value, vb.value)
+    let output: Signal<T> = Signal.new_for_computed(move output_epoch, move initial, id)
+    record_watches(watches, snap)
+    Computed2 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.two(va.version, vb.version) }),
+        watches: move watches,
+        first: move first,
+        second: move second,
+        combiner: move combiner,
+        distinct: false,
+    }
+}
+
+/// Shorthand creating Computed2 from two ReadSignals and a stateless fn(A, B) -> u64.
+pub fn combine2_u64_fn<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    func: fn(A, B) -> u64,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, u64, FnCombiner2<A, B, u64>> {
+    Computed2.from_signals(move first, move second, FnCombiner2.new(func))
+}
+
+pub fn combine2_pair_fn<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    func: fn(A, B) -> (u64, u64),
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, (u64, u64), FnCombiner2<A, B, (u64, u64)>> {
+    Computed2.from_signals(move first, move second, FnCombiner2.new(func))
+}
+
+pub fn combine2_str_fn<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    func: fn(A, B) -> str,
+) -> Computed2<ReadSignal<A>, ReadSignal<B>, A, B, str, FnCombiner2<A, B, str>> {
+    Computed2.from_signals(move first, move second, FnCombiner2.new(func))
+}
+
+pub fn Computed2.id<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: ?Discard, F: ?Discard>(c: Computed2<SrcA, SrcB, A, B, T, F>) -> u64 {
+    c.id
+}
+
+pub fn Computed2.is_verified_fresh<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: ?Discard, F: ?Discard>(c: Computed2<SrcA, SrcB, A, B, T, F>) -> bool {
+    watches_fresh(c.watches)
+}
+
+pub fn Computed2.read_signal<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: std.Portable, F: ?Discard>(c: Computed2<SrcA, SrcB, A, B, T, F>) -> ReadSignal<T> {
+    c.output.read_only()
+}
+
+pub fn Computed2.changes<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: std.Portable, F: ?Discard>(c: Computed2<SrcA, SrcB, A, B, T, F>) -> SignalChangeStream<T> {
+    c.output.changes()
+}
+
+pub fn Computed2.values<SrcA: ?Discard, SrcB: ?Discard, A: ?Discard, B: ?Discard, T: std.Clone + std.Portable + std.Storable, F: ?Discard>(c: Computed2<SrcA, SrcB, A, B, T, F>) -> SignalValueStream<T> {
+    c.output.values()
+}
+
+pub fn Computed2.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
+    c: Computed2<SrcA, SrcB, A, B, T, F>,
+) -> T fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
+    vv.value
+}
+
+pub fn Computed2.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>>(
+    c: Computed2<SrcA, SrcB, A, B, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_checked(c.output, stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let va: VersionedValue<A> = c.first.read_versioned(mut stack)?
+            let vb: VersionedValue<B> = c.second.read_versioned(mut stack)?
+            let cand: InputVersions = InputVersions.two(va.version, vb.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break read_output_value(c.output)
+            }
+            let next_val: T = Combiner2.combine(c.combiner, va.value, vb.value)
+            let re_a: u64 = c.first.version()?
+            let re_b: u64 = c.second.version()?
+            if re_a != va.version || re_b != vb.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = commit_computed_replace(
+                c.core,
+                cand,
+                c.output,
+                c.watches,
+                epoch_snap,
+                move next_val,
+            )
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break read_output_value(c.output)
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+pub fn Computed2.close_diamond_1<S1: std.Portable, A: std.Portable, B: std.Portable, T: std.Portable, F1, F2>(
+    move c: Computed2<ReadSignal<A>, Computed1<S1, B, F1>, A, B, T, F2>,
+) {
+    let Computed2 { id: _id, output, core, watches, first, second, combiner: _cb, distinct: _d } = c
+    Signal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadSignal.close(move first)
+    Computed1.close(move second)
+}
+
+pub fn Computed2.close_signals<A: std.Portable, B: std.Portable, T: std.Portable, F>(
+    move c: Computed2<ReadSignal<A>, ReadSignal<B>, A, B, T, F>,
+) {
+    let Computed2 { id: _id, output, core, watches, first, second, combiner: _cb, distinct: _d } = c
+    Signal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadSignal.close(move first)
+    ReadSignal.close(move second)
+}
+
+impl<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner2<A, B, T>> Readable<T> for Computed2<SrcA, SrcB, A, B, T, F> {
+    fn read_versioned(s: Computed2<SrcA, SrcB, A, B, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_with_stack(mut stack)?
+    }
+    fn version(s: Computed2<SrcA, SrcB, A, B, T, F>) -> u64 fails { ReactiveError } {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<T> = s.read_versioned_with_stack(mut stack)?
+        vv.version
+    }
+}
+
+/// Three-input glitch-free Computed node.
+pub linear struct Computed3<SrcA, SrcB, SrcC, A, B, C, T, F> {
+    priv id: u64
+    priv output: Signal<T>
+    priv core: Shared<Mutex<ComputedCoreState>>
+    priv watches: Vec<EpochWatch>
+    priv first: SrcA
+    priv second: SrcB
+    priv third: SrcC
+    priv combiner: F
+}
+
+pub fn Computed3.from_signals<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: Combiner3<A, B, C, T>>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    move third: ReadSignal<C>,
+    move combiner: F,
+) -> Computed3<ReadSignal<A>, ReadSignal<B>, ReadSignal<C>, A, B, C, T, F> {
+    first.mark_computed_input()
+    second.mark_computed_input()
+    third.mark_computed_input()
+    let id: u64 = std.sync.next_unique_id()
+    let watches: Vec<EpochWatch> = Vec.new_linear<EpochWatch>()
+    add_epoch_watch(mut watches, first.epoch_share())
+    add_epoch_watch(mut watches, second.epoch_share())
+    add_epoch_watch(mut watches, third.epoch_share())
+    let snap: Vec<u64> = snapshot_watches(watches)
+    let va: VersionedValue<A> = first.read_versioned_value()
+    let vb: VersionedValue<B> = second.read_versioned_value()
+    let vc: VersionedValue<C> = third.read_versioned_value()
+    let initial: T = Combiner3.combine(combiner, va.value, vb.value, vc.value)
+    let output: Signal<T> = Signal.new_for_computed(first.epoch_share(), move initial, id)
+    record_watches(watches, snap)
+    Computed3 {
+        id,
+        output: move output,
+        core: Shared.new_mutex(ComputedCoreState { versions: InputVersions.three(va.version, vb.version, vc.version) }),
+        watches: move watches,
+        first: move first,
+        second: move second,
+        third: move third,
+        combiner: move combiner,
+    }
+}
+
+pub fn combine3_i64_fn<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    move third: ReadSignal<C>,
+    func: fn(A, B, C) -> i64,
+) -> Computed3<ReadSignal<A>, ReadSignal<B>, ReadSignal<C>, A, B, C, i64, FnCombiner3<A, B, C, i64>> {
+    Computed3.from_signals(move first, move second, move third, FnCombiner3.new(func))
+}
+
+pub fn combine3_triple_fn<A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable>(
+    move first: ReadSignal<A>,
+    move second: ReadSignal<B>,
+    move third: ReadSignal<C>,
+    func: fn(A, B, C) -> (i64, i64, i64),
+) -> Computed3<ReadSignal<A>, ReadSignal<B>, ReadSignal<C>, A, B, C, (i64, i64, i64), FnCombiner3<A, B, C, (i64, i64, i64)>> {
+    Computed3.from_signals(move first, move second, move third, FnCombiner3.new(func))
+}
+
+pub fn Computed3.is_verified_fresh<SrcA: ?Discard, SrcB: ?Discard, SrcC: ?Discard, A: ?Discard, B: ?Discard, C: ?Discard, T: ?Discard, F: ?Discard>(c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>) -> bool {
+    watches_fresh(c.watches)
+}
+
+pub fn Computed3.read_signal<SrcA: ?Discard, SrcB: ?Discard, SrcC: ?Discard, A: ?Discard, B: ?Discard, C: ?Discard, T: std.Portable, F: ?Discard>(c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>) -> ReadSignal<T> {
+    c.output.read_only()
+}
+
+pub fn Computed3.changes<SrcA: ?Discard, SrcB: ?Discard, SrcC: ?Discard, A: ?Discard, B: ?Discard, C: ?Discard, T: std.Portable, F: ?Discard>(c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>) -> SignalChangeStream<T> {
+    c.output.changes()
+}
+
+pub fn Computed3.get<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
+    c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>,
+) -> T fails { ReactiveError } {
+    let stack: Vec<u64> = []
+    let vv: VersionedValue<T> = c.read_versioned_with_stack(mut stack)?
+    vv.value
+}
+
+pub fn Computed3.read_versioned_with_stack<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>>(
+    c: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>,
+    mut stack: Vec<u64>,
+) -> VersionedValue<T> fails { ReactiveError } {
+    if watches_fresh(c.watches) {
+        return read_output_checked(c.output, stack)?
+    }
+    eval_stack_enter(mut stack, c.id)?
+    let res: Result<VersionedValue<T>, ReactiveError> = try {
+        loop {
+            let epoch_snap: Vec<u64> = snapshot_watches(c.watches)
+            let va: VersionedValue<A> = c.first.read_versioned(mut stack)?
+            let vb: VersionedValue<B> = c.second.read_versioned(mut stack)?
+            let vc: VersionedValue<C> = c.third.read_versioned(mut stack)?
+            let cand: InputVersions = InputVersions.three(va.version, vb.version, vc.version)
+            let cur_versions: InputVersions = Shared.with_mutex(c.core) { mut st => st.versions }
+            if cand == cur_versions {
+                record_watches(c.watches, epoch_snap)
+                break read_output_value(c.output)
+            }
+            let next_val: T = Combiner3.combine(c.combiner, va.value, vb.value, vc.value)
+            let re_a: u64 = c.first.version()?
+            let re_b: u64 = c.second.version()?
+            let re_c: u64 = c.third.version()?
+            if re_a != va.version || re_b != vb.version || re_c != vc.version {
+                continue
+            }
+            let committed: Option<SignalChange<T>> = commit_computed_replace(
+                c.core,
+                cand,
+                c.output,
+                c.watches,
+                epoch_snap,
+                move next_val,
+            )
+            if committed is .Some(ch) {
+                c.output.publish_change(move ch)
+            }
+            break read_output_value(c.output)
+        }
+    }
+    eval_stack_leave(mut stack, c.id)
+    match res {
+        .Ok(vv) => vv
+        .Err(e) => fail e
+    }
+}
+
+pub fn Computed3.close_signals<A: std.Portable, B: std.Portable, C: std.Portable, T: std.Portable, F>(
+    move c: Computed3<ReadSignal<A>, ReadSignal<B>, ReadSignal<C>, A, B, C, T, F>,
+) {
+    let Computed3 { id: _id, output, core, watches, first, second, third, combiner: _cb } = c
+    Signal.close(move output)
+    Shared.release_mutex(move core)
+    close_watches(move watches)
+    ReadSignal.close(move first)
+    ReadSignal.close(move second)
+    ReadSignal.close(move third)
+}
+
+impl<SrcA: ?Discard + Readable<A>, SrcB: ?Discard + Readable<B>, SrcC: ?Discard + Readable<C>, A: std.Clone + std.Portable + std.Storable, B: std.Clone + std.Portable + std.Storable, C: std.Clone + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, F: ?Discard + Combiner3<A, B, C, T>> Readable<T> for Computed3<SrcA, SrcB, SrcC, A, B, C, T, F> {
+    fn read_versioned(s: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>, mut stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        s.read_versioned_with_stack(mut stack)?
+    }
+    fn version(s: Computed3<SrcA, SrcB, SrcC, A, B, C, T, F>) -> u64 fails { ReactiveError } {
+        let stack: Vec<u64> = []
+        let vv: VersionedValue<T> = s.read_versioned_with_stack(mut stack)?
+        vv.version
+    }
+}
+
+/// Holds the latest value emitted by a DeliveryMailbox / stream as a ReadSignal-backed Computed.
+pub linear struct ComputedFromStream<T> {
+    priv output: Signal<T>
+    priv mailbox: DeliveryMailbox<T>
+    priv active: bool
+}
+
+pub fn ComputedFromStream.new<T: std.Clone + std.Portable>(
+    move initial: T,
+    move mailbox: DeliveryMailbox<T>,
+) -> ComputedFromStream<T> {
+    ComputedFromStream {
+        output: Signal.new(move initial),
+        mailbox: move mailbox,
+        active: true,
+    }
+}
+
+pub fn ComputedFromStream.poll<T: std.Clone + std.Portable + std.Storable>(mut c: ComputedFromStream<T>) -> u64 {
+    if !c.active {
+        return 0
+    }
+    loop (count: u64 = 0) {
+        match c.mailbox.pop() {
+            .Some(val) => {
+                let _ch: SignalChange<T> = c.output.replace(move val)
+                continue(count + 1)
+            }
+            .None => break count
+        }
+    }
+}
+
+pub fn ComputedFromStream.push_latest<T: std.Clone + std.Portable + std.Storable>(c: ComputedFromStream<T>, move val: T) {
+    if c.active {
+        let _ch: SignalChange<T> = c.output.replace(move val)
+    }
+}
+
+pub fn ComputedFromStream.get<T: std.Clone + std.Portable + std.Storable>(mut c: ComputedFromStream<T>) -> T {
+    let _n: u64 = c.poll()
+    c.output.get()
+}
+
+pub fn ComputedFromStream.read_signal<T: std.Portable>(c: ComputedFromStream<T>) -> ReadSignal<T> {
+    c.output.read_only()
+}
+
+pub fn ComputedFromStream.detach<T: std.Portable>(mut c: ComputedFromStream<T>) {
+    if c.active {
+        c.active = false
+        let _did: bool = c.mailbox.unsubscribe()
+    }
+}
+
+pub fn ComputedFromStream.close<T: std.Portable>(move c: ComputedFromStream<T>) {
+    let ComputedFromStream { output, mailbox, active: _a } = c
+    Signal.close(move output)
+    DeliveryMailbox.close(move mailbox)
+}
+
+impl<T: std.Clone + std.Portable + std.Storable> Readable<T> for ComputedFromStream<T> {
+    fn read_versioned(s: ComputedFromStream<T>, mut _stack: Vec<u64>) -> VersionedValue<T> fails { ReactiveError } {
+        let ro: ReadSignal<T> = s.output.read_only()
+        let vv: VersionedValue<T> = ro.read_versioned_value()
+        ReadSignal.close(move ro)
+        vv
+    }
+    fn version(s: ComputedFromStream<T>) -> u64 fails { ReactiveError } {
+        s.output.version()
+    }
+}

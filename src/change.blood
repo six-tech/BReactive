@@ -1,0 +1,540 @@
+namespace breactive
+
+/// Reason a cache entry changed, returned by CacheChange.reason().
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum CacheChangeReason {
+    Add
+    Update
+    Remove
+    Refresh
+    Move
+    Clear
+}
+
+/// Reason a list entry changed, returned by ListChange.reason().
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ListChangeReason {
+    Add
+    AddRange
+    Replace
+    Remove
+    RemoveRange
+    Refresh
+    Move
+    Clear
+}
+
+/// One atomic batch of changes stamped with the emitting stream's monotonic version.
+@derive(Eq, Show)
+pub struct ChangeSet<C> {
+    pub changes: Vec<C>
+    pub version: u64
+}
+
+pub fn ChangeSet.new<C>(move changes: Vec<C>, version: u64) -> ChangeSet<C> {
+    ChangeSet { changes, version }
+}
+
+pub fn ChangeSet.empty<C>(version: u64) -> ChangeSet<C> {
+    ChangeSet { changes: [], version }
+}
+
+pub fn ChangeSet.is_empty<C>(batch: ChangeSet<C>) -> bool {
+    batch.changes.is_empty()
+}
+
+pub fn ChangeSet.len<C>(batch: ChangeSet<C>) -> u64 {
+    batch.changes.len()
+}
+
+/// Contiguous run of items starting at index.
+@derive(Eq, Show)
+pub struct RangeChange<T> {
+    pub index: u64
+    pub items: Vec<T>
+}
+
+pub fn RangeChange.new<T>(index: u64, move items: Vec<T>) -> RangeChange<T> {
+    RangeChange { index, items }
+}
+
+/// One change to an ordered list. Indexes apply in order within the batch.
+@derive(Eq, Show)
+pub enum ListChange<T> {
+    Add { index: u64, item: T }
+    AddRange { index: u64, items: Vec<T> }
+    Replace { index: u64, old: T, new: T }
+    Move { from: u64, to: u64, item: T }
+    Remove { index: u64, old: T }
+    RemoveRange { index: u64, old: Vec<T> }
+    Refresh { index: u64, item: T }
+    Clear { old: Vec<T> }
+}
+
+pub fn ListChange.reason<T>(change: ListChange<T>) -> ListChangeReason {
+    match change {
+        .Add { .. } => .Add
+        .AddRange { .. } => .AddRange
+        .Replace { .. } => .Replace
+        .Move { .. } => .Move
+        .Remove { .. } => .Remove
+        .RemoveRange { .. } => .RemoveRange
+        .Refresh { .. } => .Refresh
+        .Clear { .. } => .Clear
+    }
+}
+
+/// One list change flattened to a single item record.
+@derive(Copy, Eq, Show)
+pub struct ListItemChange<T> {
+    pub reason: ListChangeReason
+    pub current: T
+    pub previous: Option<T>
+    pub current_index: Option<u64>
+    pub previous_index: Option<u64>
+}
+
+pub fn ListItemChange.without_indexes<T>(move c: ListItemChange<T>) -> ListItemChange<T> {
+    ListItemChange {
+        reason: c.reason,
+        current: c.current,
+        previous: c.previous,
+        current_index: .None,
+        previous_index: .None,
+    }
+}
+
+pub fn ListItemChange.to_without_indexes<T: std.Clone>(c: ListItemChange<T>) -> ListItemChange<T> {
+    ListItemChange {
+        reason: c.reason,
+        current: c.current.clone(),
+        previous: c.previous.clone(),
+        current_index: .None,
+        previous_index: .None,
+    }
+}
+
+/// A key-value entry carried inside CacheChange.Clear.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CacheEntry<K, T> {
+    pub key: K
+    pub value: T
+}
+
+pub fn CacheEntry.new<K, T>(move key: K, move value: T) -> CacheEntry<K, T> {
+    CacheEntry { key, value }
+}
+
+/// One change to a keyed collection. Indexes refer to the emitting operator's own output order.
+@derive(Eq, Show)
+pub enum CacheChange<K, T> {
+    Add { key: K, current: T, current_index: Option<u64> }
+    Update { key: K, current: T, previous: T, current_index: Option<u64>, previous_index: Option<u64> }
+    Remove { key: K, previous: T, previous_index: Option<u64> }
+    Refresh { key: K, current: T, current_index: Option<u64> }
+    Move { key: K, current: T, current_index: u64, previous_index: u64 }
+    Clear { previous: Vec<CacheEntry<K, T>> }
+}
+
+pub fn CacheChange.reason<K, T>(change: CacheChange<K, T>) -> CacheChangeReason {
+    match change {
+        .Add { .. } => .Add
+        .Update { .. } => .Update
+        .Remove { .. } => .Remove
+        .Refresh { .. } => .Refresh
+        .Move { .. } => .Move
+        .Clear { .. } => .Clear
+    }
+}
+
+/// Returns the key associated with a non-Clear cache change.
+pub fn CacheChange.key_view<K, T>(change: CacheChange<K, T>) -> Option<view K> {
+    match change {
+        .Add { key, .. } => .Some(key)
+        .Update { key, .. } => .Some(key)
+        .Remove { key, .. } => .Some(key)
+        .Refresh { key, .. } => .Some(key)
+        .Move { key, .. } => .Some(key)
+        .Clear { .. } => .None
+    }
+}
+
+/// Default page size for PageRequest.
+pub const PAGE_DEFAULT_SIZE: u64 = 25
+
+/// Zero-based request for one page of an ordered collection.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PageRequest {
+    pub page: u64
+    pub size: u64
+}
+
+pub fn PageRequest.new(page: u64, size: u64) -> PageRequest {
+    PageRequest { page, size }
+}
+
+pub fn PageRequest.empty() -> PageRequest {
+    PageRequest { page: 0, size: 0 }
+}
+
+pub fn PageRequest.default_req() -> PageRequest {
+    PageRequest { page: 0, size: PAGE_DEFAULT_SIZE }
+}
+
+pub fn PageRequest.start_index(req: PageRequest) -> u64 {
+    std.u64.saturating_mul(req.page, req.size)
+}
+
+pub fn PageRequest.end_index(req: PageRequest) -> u64 {
+    std.u64.saturating_add(req.start_index(), req.size)
+}
+
+/// Metadata reported with every page of a paged stream.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PageResponse {
+    pub visible_count: u64
+    pub page: u64
+    pub total_count: u64
+    pub total_pages: u64
+}
+
+pub fn PageResponse.new(visible_count: u64, page: u64, total_count: u64, total_pages: u64) -> PageResponse {
+    PageResponse { visible_count, page, total_count, total_pages }
+}
+
+pub fn PageResponse.compute(visible_count: u64, page: u64, total_count: u64, page_size: u64) -> PageResponse {
+    let total_pages: u64 = if page_size == 0 || total_count == 0 {
+        1
+    } else {
+        (total_count - 1) / page_size + 1
+    }
+    PageResponse { visible_count, page, total_count, total_pages }
+}
+
+/// A list page's changes paired with its PageResponse metadata.
+@derive(Eq, Show)
+pub struct PageChangeSet<T> {
+    pub changes: ChangeSet<ListChange<T>>
+    pub response: PageResponse
+}
+
+pub fn PageChangeSet.new<T>(move changes: ChangeSet<ListChange<T>>, response: PageResponse) -> PageChangeSet<T> {
+    PageChangeSet { changes, response }
+}
+
+/// A keyed page's changes paired with its PageResponse metadata.
+@derive(Eq, Show)
+pub struct KeyedPageChangeSet<K, T> {
+    pub changes: ChangeSet<CacheChange<K, T>>
+    pub response: PageResponse
+}
+
+pub fn KeyedPageChangeSet.new<K, T>(move changes: ChangeSet<CacheChange<K, T>>, response: PageResponse) -> KeyedPageChangeSet<K, T> {
+    KeyedPageChangeSet { changes, response }
+}
+
+/// Default scroll window size for VirtualRequest.
+pub const VIRTUAL_DEFAULT_SIZE: u64 = 25
+
+/// Request for a scroll window of size items starting at start.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct VirtualRequest {
+    pub start: u64
+    pub size: u64
+}
+
+pub fn VirtualRequest.new(start: u64, size: u64) -> VirtualRequest {
+    VirtualRequest { start, size }
+}
+
+pub fn VirtualRequest.default_req() -> VirtualRequest {
+    VirtualRequest { start: 0, size: VIRTUAL_DEFAULT_SIZE }
+}
+
+pub fn VirtualRequest.end_index(req: VirtualRequest) -> u64 {
+    std.u64.saturating_add(req.start, req.size)
+}
+
+/// Metadata reported with every window of a virtualized stream.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct VirtualResponse {
+    pub visible_count: u64
+    pub start: u64
+    pub total_count: u64
+}
+
+pub fn VirtualResponse.new(visible_count: u64, start: u64, total_count: u64) -> VirtualResponse {
+    VirtualResponse { visible_count, start, total_count }
+}
+
+/// A list window's changes paired with its VirtualResponse metadata.
+@derive(Eq, Show)
+pub struct VirtualChangeSet<T> {
+    pub changes: ChangeSet<ListChange<T>>
+    pub response: VirtualResponse
+}
+
+pub fn VirtualChangeSet.new<T>(move changes: ChangeSet<ListChange<T>>, response: VirtualResponse) -> VirtualChangeSet<T> {
+    VirtualChangeSet { changes, response }
+}
+
+/// A keyed window's changes paired with its VirtualResponse metadata.
+@derive(Eq, Show)
+pub struct KeyedVirtualChangeSet<K, T> {
+    pub changes: ChangeSet<CacheChange<K, T>>
+    pub response: VirtualResponse
+}
+
+pub fn KeyedVirtualChangeSet.new<K, T>(move changes: ChangeSet<CacheChange<K, T>>, response: VirtualResponse) -> KeyedVirtualChangeSet<K, T> {
+    KeyedVirtualChangeSet { changes, response }
+}
+
+/// A segment of changes committed at a single version while notifications were suspended.
+@derive(Eq, Show)
+pub struct VersionSegment<C> {
+    pub version: u64
+    pub changes: Vec<C>
+}
+
+pub fn VersionSegment.new<C>(version: u64, move changes: Vec<C>) -> VersionSegment<C> {
+    VersionSegment { version, changes }
+}
+
+/// A change paired with the exact version it was committed at.
+@derive(Copy, Eq, Show)
+pub struct VersionedChange<C> {
+    pub version: u64
+    pub change: C
+}
+
+pub fn VersionedChange.new<C>(version: u64, move change: C) -> VersionedChange<C> {
+    VersionedChange { version, change }
+}
+
+/// A published ChangeSet plus optional per-change commit versions for post-suspension batches.
+@derive(Eq, Show)
+pub struct VersionedChangeSet<C> {
+    pub change_set: ChangeSet<C>
+    pub change_versions: Option<Vec<u64>>
+}
+
+pub fn VersionedChangeSet.new<C>(move change_set: ChangeSet<C>) -> VersionedChangeSet<C> {
+    VersionedChangeSet { change_set, change_versions: .None }
+}
+
+pub fn VersionedChangeSet.segmented<C>(move segments: Vec<VersionSegment<C>>, version: u64) -> VersionedChangeSet<C> {
+    let total: u64 = 0
+    for seg in segments {
+        total += seg.changes.len()
+    }
+    let changes: Vec<C> = Vec.with_capacity<C>(total)
+    let versions: Vec<u64> = Vec.with_capacity<u64>(total)
+    for seg in move segments {
+        let seg_ver: u64 = seg.version
+        for item in move seg.changes {
+            versions.push(seg_ver)
+            changes.push(move item)
+        }
+    }
+    VersionedChangeSet {
+        change_set: ChangeSet.new(move changes, version),
+        change_versions: .Some(move versions),
+    }
+}
+
+pub fn VersionedChangeSet.from_versioned_changes<C>(move entries: Vec<VersionedChange<C>>, version: u64) -> VersionedChangeSet<C> {
+    let n: u64 = entries.len()
+    let changes: Vec<C> = Vec.with_capacity<C>(n)
+    let versions: Vec<u64> = Vec.with_capacity<u64>(n)
+    for entry in move entries {
+        versions.push(entry.version)
+        changes.push(move entry.change)
+    }
+    VersionedChangeSet {
+        change_set: ChangeSet.new(move changes, version),
+        change_versions: .Some(move versions),
+    }
+}
+
+pub fn VersionedChangeSet.has_change_versions<C>(v: VersionedChangeSet<C>) -> bool {
+    v.change_versions is .Some(_)
+}
+
+pub fn VersionedChangeSet.version<C>(v: VersionedChangeSet<C>) -> u64 {
+    v.change_set.version
+}
+
+pub fn VersionedChangeSet.change_version_at<C>(v: VersionedChangeSet<C>, index: u64) -> u64 {
+    if v.change_versions is .Some(versions) {
+        if index < versions.len() {
+            return versions[index]
+        }
+    }
+    v.change_set.version
+}
+
+pub fn VersionedChangeSet.is_entirely_after<C>(v: VersionedChangeSet<C>, snapshot_version: u64) -> bool {
+    if v.change_versions is .Some(versions) {
+        for ver in versions {
+            if ver <= snapshot_version {
+                return false
+            }
+        }
+        true
+    } else {
+        v.change_set.version > snapshot_version
+    }
+}
+
+pub fn VersionedChangeSet.after_cloned<C: std.Clone>(v: VersionedChangeSet<C>, snapshot_version: u64) -> Option<ChangeSet<C>> {
+    if v.change_set.version <= snapshot_version {
+        return .None
+    }
+    if v.is_entirely_after(snapshot_version) {
+        return .Some(v.change_set.clone())
+    }
+    let filtered: Vec<C> = []
+    let n: u64 = v.change_set.changes.len()
+    for i in 0..n {
+        if v.change_version_at(i) > snapshot_version {
+            filtered.push(v.change_set.changes[i].clone())
+        }
+    }
+    if filtered.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new(move filtered, v.change_set.version))
+    }
+}
+
+pub fn VersionedChangeSet.take_after<C>(move v: VersionedChangeSet<C>, snapshot_version: u64) -> Option<ChangeSet<C>> {
+    if v.change_set.version <= snapshot_version {
+        return .None
+    }
+    if v.is_entirely_after(snapshot_version) {
+        return .Some(move v.change_set)
+    }
+    let ver: u64 = v.change_set.version
+    let filtered: Vec<C> = []
+    if v.change_versions is .Some(versions) {
+        let i: u64 = 0
+        for item in move v.change_set.changes {
+            if i < versions.len() && versions[i] > snapshot_version {
+                filtered.push(move item)
+            }
+            i += 1
+        }
+    }
+    if filtered.is_empty() {
+        .None
+    } else {
+        .Some(ChangeSet.new(move filtered, ver))
+    }
+}
+
+/// Group key paired with the items that share it in source order.
+@derive(Eq, Show)
+pub struct RayGroup<K, T> {
+    pub key: K
+    pub items: Vec<T>
+}
+
+pub fn RayGroup.new<K, T>(move key: K, move items: Vec<T>) -> RayGroup<K, T> {
+    RayGroup { key, items }
+}
+
+/// Projected item carrying a stable string key and render version.
+@derive(Eq, Show)
+pub struct Projection<T> {
+    pub key: str
+    pub item: T
+    pub render_version: u64
+}
+
+pub fn Projection.new<T>(move key: str, move item: T, render_version: u64) -> Projection<T> {
+    Projection { key, item, render_version }
+}
+
+/// Projects every item with its stable string key and render version in input order.
+pub fn project_stable<T, U>(
+    items: [T],
+    key_fn: T -> str,
+    version_fn: T -> u64,
+    project_fn: T -> U,
+) -> Vec<Projection<U>> {
+    let out: Vec<Projection<U>> = Vec.with_capacity<Projection<U>>(items.len())
+    for item in items {
+        out.push(Projection {
+            key: key_fn(item),
+            item: project_fn(item),
+            render_version: version_fn(item),
+        })
+    }
+    out
+}
+
+/// Groups items by group_key into groups sorted by key, keeping input order inside each group.
+pub fn group_snapshot<T: std.Clone, G: std.Clone + std.Eq + std.Ord + std.Hash>(
+    items: [T],
+    group_key: T -> G,
+) -> Vec<RayGroup<G, T>> {
+    let keys: Vec<G> = []
+    let buckets: Map<G, Vec<T>> = Map.new<G, Vec<T>>()
+    for item in items {
+        let k: G = group_key(item)
+        if !buckets.contains(k) {
+            keys.push(k.clone())
+        }
+        buckets.push_entry(move k, item.clone())
+    }
+    keys.sort()
+    let out: Vec<RayGroup<G, T>> = Vec.with_capacity<RayGroup<G, T>>(keys.len())
+    for k in move keys {
+        if buckets.remove(k) is .Some(group_items) {
+            out.push(RayGroup { key: move k, items: move group_items })
+        }
+    }
+    out
+}
+
+/// Computes ChangeStatistics counts for a list batch given the resulting list length.
+pub fn list_batch_statistics<T>(batch: ChangeSet<ListChange<T>>, count: u64, timestamp_ns: u64) -> ChangeStatistics {
+    let adds: u64 = 0
+    let updates: u64 = 0
+    let removes: u64 = 0
+    let refreshes: u64 = 0
+    let moves: u64 = 0
+    for c in batch.changes {
+        match c {
+            .Add { .. } => adds += 1
+            .AddRange { items, .. } => adds += items.len()
+            .Replace { .. } => updates += 1
+            .Remove { .. } => removes += 1
+            .RemoveRange { old, .. } => removes += old.len()
+            .Refresh { .. } => refreshes += 1
+            .Move { .. } => moves += 1
+            .Clear { old } => removes += old.len()
+        }
+    }
+    ChangeStatistics.new(batch.version.to_i64(), adds, updates, removes, refreshes, moves, count, timestamp_ns)
+}
+
+/// Computes ChangeStatistics counts for a cache batch given the resulting cache count.
+pub fn cache_batch_statistics<K, T>(batch: ChangeSet<CacheChange<K, T>>, count: u64, timestamp_ns: u64) -> ChangeStatistics {
+    let adds: u64 = 0
+    let updates: u64 = 0
+    let removes: u64 = 0
+    let refreshes: u64 = 0
+    let moves: u64 = 0
+    for c in batch.changes {
+        match c {
+            .Add { .. } => adds += 1
+            .Update { .. } => updates += 1
+            .Remove { .. } => removes += 1
+            .Refresh { .. } => refreshes += 1
+            .Move { .. } => moves += 1
+            .Clear { previous } => removes += previous.len()
+        }
+    }
+    ChangeStatistics.new(batch.version.to_i64(), adds, updates, removes, refreshes, moves, count, timestamp_ns)
+}

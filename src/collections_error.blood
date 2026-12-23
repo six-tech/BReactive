@@ -1,0 +1,55 @@
+namespace breactive
+
+/// Converts a scalar ReactiveError to a CollectionError without losing Poisoned or Disposed.
+pub fn collection_error_from_reactive(err: ReactiveError) -> CollectionError {
+    match err {
+        .Poisoned => .Poisoned
+        .Disposed => .Disposed
+        .Cycle => .NestedUpdate
+        .External(_) => .Poisoned
+    }
+}
+
+/// Converts a CollectionError into a scalar ReactiveError.
+pub fn reactive_error_from_collection(err: CollectionError) -> ReactiveError {
+    match err {
+        .Poisoned => .Poisoned
+        .Disposed => .Disposed
+        .MissingKey => .External("key was not found")
+        .IndexOutOfRange => .External("index was out of range")
+        .NestedUpdate => .External("nested updates are not supported")
+        .Contended => .External("collection state is in use by another thread")
+    }
+}
+
+/// Human-readable message for a CollectionError.
+pub fn CollectionError.message(err: CollectionError) -> str {
+    match err {
+        .Poisoned => "collection state is poisoned"
+        .MissingKey => "key was not found"
+        .IndexOutOfRange => "index was out of range"
+        .NestedUpdate => "nested updates are not supported"
+        .Contended => "collection state is in use by another thread"
+        .Disposed => "collection subscription is disposed"
+    }
+}
+
+/// True when the error indicates a poisoned collection lock.
+pub fn CollectionError.is_poisoned(err: CollectionError) -> bool {
+    err is .Poisoned
+}
+
+/// True when the error indicates same-thread re-entrant access.
+pub fn CollectionError.is_nested(err: CollectionError) -> bool {
+    err is .NestedUpdate
+}
+
+/// True when the error indicates lock contention from another thread.
+pub fn CollectionError.is_contended(err: CollectionError) -> bool {
+    err is .Contended
+}
+
+/// True when retrying later may succeed (Contended).
+pub fn CollectionError.is_retryable(err: CollectionError) -> bool {
+    err is .Contended
+}

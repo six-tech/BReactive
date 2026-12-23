@@ -1,0 +1,315 @@
+namespace breactive
+
+/// Closed lifecycle phase for StartupConnection (no coupled booleans).
+priv enum StartupPhase<C> {
+    Buffering { buf: std.VecDeque<VersionedChangeSet<C>> }
+    Draining { buf: std.VecDeque<VersionedChangeSet<C>>, snapshot_version: u64 }
+    Live { snapshot_version: u64 }
+    Disposed
+}
+
+priv struct StartupState<C> {
+    phase: StartupPhase<C>
+}
+
+/// Coordinates initial snapshot delivery with concurrent live batches so every change
+/// with version > snapshot_version is delivered once and none are dropped or duplicated.
+pub linear struct StartupConnection<C> {
+    priv state: Shared<Mutex<StartupState<C>>>
+    priv buffered_count: Shared<std.sync.CachePadded<Atomic<u64>>>
+}
+
+pub fn StartupConnection.new<C: std.Portable + std.Storable>() -> StartupConnection<C> {
+    StartupConnection {
+        state: Shared.new_mutex(StartupState {
+            phase: .Buffering { buf: std.VecDeque.new<VersionedChangeSet<C>>() },
+        }),
+        buffered_count: Shared.new(std.sync.CachePadded.new(Atomic.new(0u64))),
+    }
+}
+
+pub fn StartupConnection.share<C: std.Portable + std.Storable>(c: StartupConnection<C>) -> StartupConnection<C> {
+    StartupConnection {
+        state: c.state.share(),
+        buffered_count: c.buffered_count.share(),
+    }
+}
+
+pub fn StartupConnection.close<C: std.Portable + std.Storable>(move c: StartupConnection<C>) {
+    let StartupConnection { state, buffered_count } = c
+    Shared.release_mutex(move state)
+    Shared.release(move buffered_count)
+}
+
+/// Closes the connection and reports any released buffered batch count to Diagnostics.
+pub fn StartupConnection.close_diag<C: std.Portable + std.Storable>(move c: StartupConnection<C>) needs { Diagnostics } {
+    let released: u64 = c.dispose()
+    if released > 0 {
+        Diagnostics.record_startup_buffered(0 - released.to_i64())
+    }
+    c.close()
+}
+
+/// O(1) lock-free count of currently buffered startup batches.
+pub fn StartupConnection.buffered_count<C: std.Portable + std.Storable>(c: StartupConnection<C>) -> u64 {
+    c.buffered_count.with { p => p.value.load(.Acquire) }
+}
+
+/// True when the connection is in the Live phase.
+pub fn StartupConnection.is_live<C: std.Portable + std.Storable>(c: StartupConnection<C>) -> bool {
+    Shared.with_mutex(c.state) { mut st =>
+        st.phase is .Live { .. }
+    }
+}
+
+/// True when the connection has been disposed.
+pub fn StartupConnection.is_disposed<C: std.Portable + std.Storable>(c: StartupConnection<C>) -> bool {
+    Shared.with_mutex(c.state) { mut st =>
+        st.phase is .Disposed
+    }
+}
+
+/// Receives a live versioned batch.
+/// While Buffering/Draining, retains it and returns None.
+/// While Live, filters out changes covered by snapshot_version and returns the remainder (zero-copy when all qualify).
+pub fn StartupConnection.receive<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+    move versioned: VersionedChangeSet<C>,
+) -> Option<ChangeSet<C>> {
+    let stage: std.sync.Channel<VersionedChangeSet<C>> = std.sync.Channel.new<VersionedChangeSet<C>>(1)
+    let _sent: std.Result<(), std.sync.SendError<VersionedChangeSet<C>>> = stage.try_send(move versioned)
+    let (live_snap, retained): (Option<u64>, bool) = Shared.with_mutex(c.state) { mut st =>
+        match std.mem.replace(mut st.phase, .Disposed) {
+            .Buffering { buf } => {
+                let did: bool = if stage.try_recv() is .Ok(v) {
+                    buf.push_back(move v)
+                    true
+                } else {
+                    false
+                }
+                st.phase = .Buffering { buf }
+                (.None, did)
+            }
+            .Draining { buf, snapshot_version } => {
+                let did: bool = if stage.try_recv() is .Ok(v) {
+                    buf.push_back(move v)
+                    true
+                } else {
+                    false
+                }
+                st.phase = .Draining { buf, snapshot_version }
+                (.None, did)
+            }
+            .Live { snapshot_version } => {
+                st.phase = .Live { snapshot_version }
+                (.Some(snapshot_version), false)
+            }
+            .Disposed => {
+                st.phase = .Disposed
+                (.None, false)
+            }
+        }
+    }
+    if retained {
+        let _p: u64 = c.buffered_count.with { p => p.value.fetch_add(1, .AcqRel) }
+    }
+    let out: Option<ChangeSet<C>> = if live_snap is .Some(snap_ver) {
+        if stage.try_recv() is .Ok(v) {
+            VersionedChangeSet.take_after(move v, snap_ver)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    std.sync.Channel.release(move stage)
+    out
+}
+
+/// Diagnostics-instrumented variant of receive() updating Diagnostics.record_startup_buffered.
+pub fn StartupConnection.receive_diag<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+    move versioned: VersionedChangeSet<C>,
+) -> Option<ChangeSet<C>> needs { Diagnostics } {
+    let before: u64 = c.buffered_count()
+    let out: Option<ChangeSet<C>> = c.receive(move versioned)
+    let after: u64 = c.buffered_count()
+    if after > before {
+        Diagnostics.record_startup_buffered((after - before).to_i64())
+    }
+    out
+}
+
+/// Transitions from Buffering -> Draining for snapshot_version.
+pub fn StartupConnection.begin_start<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+    snapshot_version: u64,
+) -> bool {
+    Shared.with_mutex(c.state) { mut st =>
+        match std.mem.replace(mut st.phase, .Disposed) {
+            .Buffering { buf } => {
+                st.phase = .Draining { buf, snapshot_version }
+                true
+            }
+            .Draining { buf, snapshot_version: prev } => {
+                st.phase = .Draining { buf, snapshot_version: prev }
+                true
+            }
+            .Live { snapshot_version: prev } => {
+                st.phase = .Live { snapshot_version: prev }
+                false
+            }
+            .Disposed => {
+                st.phase = .Disposed
+                false
+            }
+        }
+    }
+}
+
+/// Pops the next buffered batch containing changes after snapshot_version, or transitions Draining -> Live when empty.
+/// Returns (next_batch, discarded_or_popped_count).
+pub fn StartupConnection.pop_next_drain_counted<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+) -> (Option<ChangeSet<C>>, u64) {
+    let pair: (Option<ChangeSet<C>>, u64) = Shared.with_mutex(c.state) { mut st =>
+        match std.mem.replace(mut st.phase, .Disposed) {
+            .Draining { buf, snapshot_version } => {
+                let (next_opt, popped) = loop (popped_count: u64 = 0) {
+                    match buf.pop_front() {
+                        .Some(versioned) => {
+                            let next_pop: u64 = popped_count + 1
+                            if VersionedChangeSet.take_after(move versioned, snapshot_version) is .Some(cs) {
+                                let out_opt: Option<ChangeSet<C>> = .Some(move cs)
+                                break (move out_opt, next_pop)
+                            }
+                            continue(next_pop)
+                        }
+                        .None => {
+                            let none_opt: Option<ChangeSet<C>> = .None; break (none_opt, popped_count)
+                        }
+                    }
+                }
+                if next_opt is .Some(cs) {
+                    st.phase = .Draining { buf, snapshot_version }
+                    (.Some(move cs), popped)
+                } else {
+                    st.phase = .Live { snapshot_version }
+                    (.None, popped)
+                }
+            }
+            other => {
+                st.phase = other
+                (.None, 0)
+            }
+        }
+    }
+    let (batch_opt, popped) = pair
+    if popped > 0 {
+        let _p: u64 = c.buffered_count.with { p => p.value.fetch_sub(popped, .AcqRel) }
+    }
+    (batch_opt, popped)
+}
+
+/// Pops the next buffered batch ready for delivery during Draining, transitioning to Live once empty.
+pub fn StartupConnection.pop_next_drain<C: std.Portable + std.Storable>(c: StartupConnection<C>) -> Option<ChangeSet<C>> {
+    let (batch, _n) = c.pop_next_drain_counted()
+    batch
+}
+
+/// Delivers snapshot (if any) and then drains every buffered batch with version > snapshot_version
+/// strictly OUTSIDE the internal Mutex so handler may safely re-enter receive() or dispose().
+pub fn StartupConnection.start_with<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+    move snapshot: Option<ChangeSet<C>>,
+    snapshot_version: u64,
+    handler: (ChangeSet<C>) -> (),
+) {
+    if snapshot is .Some(snap) {
+        handler(snap)
+    }
+    if !c.begin_start(snapshot_version) {
+        return
+    }
+    loop {
+        if c.pop_next_drain() is .Some(batch) {
+            handler(batch)
+            continue
+        }
+        break
+    }
+}
+
+/// Diagnostics-instrumented variant of start_with() releasing startup buffer gauges accurately.
+pub fn StartupConnection.start_with_diag<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+    move snapshot: Option<ChangeSet<C>>,
+    snapshot_version: u64,
+    handler: (ChangeSet<C>) -> (),
+) needs { Diagnostics } {
+    if snapshot is .Some(snap) {
+        handler(snap)
+    }
+    if !c.begin_start(snapshot_version) {
+        return
+    }
+    loop {
+        let (next_batch, released) = c.pop_next_drain_counted()
+        if released > 0 {
+            Diagnostics.record_startup_buffered(0 - released.to_i64())
+        }
+        if next_batch is .Some(batch) {
+            handler(batch)
+            continue
+        }
+        break
+    }
+}
+
+/// Collects snapshot (if any) and all buffered batches with version > snapshot_version into out.
+pub fn StartupConnection.start_into<C: std.Portable + std.Storable>(
+    c: StartupConnection<C>,
+    move snapshot: Option<ChangeSet<C>>,
+    snapshot_version: u64,
+    mut out: Vec<ChangeSet<C>>,
+) {
+    if snapshot is .Some(snap) {
+        out.push(move snap)
+    }
+    if !c.begin_start(snapshot_version) {
+        return
+    }
+    loop {
+        if c.pop_next_drain() is .Some(batch) {
+            out.push(move batch)
+            continue
+        }
+        break
+    }
+}
+
+/// Disposes the startup connection, dropping any buffered batches and returning how many were released.
+pub fn StartupConnection.dispose<C: std.Portable + std.Storable>(c: StartupConnection<C>) -> u64 {
+    let released: u64 = Shared.with_mutex(c.state) { mut st =>
+        let dropped: u64 = match std.mem.replace(mut st.phase, .Disposed) {
+            .Buffering { buf } => buf.len()
+            .Draining { buf, .. } => buf.len()
+            .Live { .. } => 0
+            .Disposed => 0
+        }
+        st.phase = .Disposed
+        dropped
+    }
+    if released > 0 {
+        c.buffered_count.with { p => p.value.store(0, .Release) }
+    }
+    released
+}
+
+/// Diagnostics-instrumented dispose() releasing startup buffer gauges.
+pub fn StartupConnection.dispose_diag<C: std.Portable + std.Storable>(c: StartupConnection<C>) needs { Diagnostics } {
+    let released: u64 = c.dispose()
+    if released > 0 {
+        Diagnostics.record_startup_buffered(0 - released.to_i64())
+    }
+}

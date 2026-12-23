@@ -1,0 +1,511 @@
+namespace breactive
+
+const ACTIVATION_PHASE_ACTIVATING: u8 = 0
+const ACTIVATION_PHASE_ACTIVE: u8 = 1
+const ACTIVATION_PHASE_ENDED: u8 = 2
+
+priv linear struct ActivationGeneration {
+    id: u64
+    active_count: u64
+    bag: DisposeBag
+    phase: Shared<std.sync.CachePadded<Atomic<u8>>>
+}
+
+priv fn release_generation(move gen: ActivationGeneration) {
+    let ActivationGeneration { id: _id, active_count: _c, bag, phase } = gen
+    bag.dispose()
+    DisposeBag.close(move bag)
+    Shared.release(move phase)
+}
+
+priv linear struct ActivationState {
+    next_generation: u64
+    active_generation: Option<ActivationGeneration>
+}
+
+priv fn release_activation_state(move st: ActivationState) {
+    let ActivationState { next_generation: _ng, active_generation } = st
+    match move active_generation {
+        .Some(gen) => release_generation(move gen)
+        .None => {}
+    }
+}
+
+/// Scopes a ViewModel's subscriptions to the time a view is active, by reference count.
+/// The first live ActivationToken starts a generation with a fresh DisposeBag; further
+/// tokens increment the count; disposing the last token disposes the generation's bag
+/// strictly outside the activator's Mutex.
+pub linear struct ViewModelActivator {
+    priv state: Shared<Mutex<ActivationState>>
+}
+
+/// Linear token keeping one ViewModelActivator generation alive.
+/// A token remembers its generation ID so an old token can never dispose a newer generation.
+pub linear struct ActivationToken {
+    priv activator: ViewModelActivator
+    priv generation: u64
+    priv phase: Shared<std.sync.CachePadded<Atomic<u8>>>
+    priv active: bool
+}
+
+/// Outcome of beginning an activation attempt before running callbacks.
+priv linear enum BeginOutcome {
+    Started {
+        generation: u64
+        phase: Shared<std.sync.CachePadded<Atomic<u8>>>
+        bag: DisposeBag
+    }
+    Joined {
+        generation: u64
+        phase: Shared<std.sync.CachePadded<Atomic<u8>>>
+    }
+}
+
+pub fn ViewModelActivator.new() -> ViewModelActivator {
+    let init: ActivationState = ActivationState {
+        next_generation: 0,
+        active_generation: .None,
+    }
+    ViewModelActivator {
+        state: Shared.new_mutex(move init),
+    }
+}
+
+pub fn ViewModelActivator.share(a: ViewModelActivator) -> ViewModelActivator {
+    ViewModelActivator { state: a.state.share() }
+}
+
+pub fn ViewModelActivator.close(move a: ViewModelActivator) {
+    let ViewModelActivator { state } = a
+    Shared.release_mutex_with(move state) { move st =>
+        release_activation_state(move st)
+    }
+}
+
+pub fn ViewModelActivator.is_active(a: ViewModelActivator) -> bool {
+    Shared.with_mutex(a.state) { mut st =>
+        match st.active_generation {
+            .Some(gen) => gen.phase.with { p => p.value.load(.Acquire) == ACTIVATION_PHASE_ACTIVE }
+            .None => false
+        }
+    }
+}
+
+pub fn ViewModelActivator.active_count(a: ViewModelActivator) -> u64 {
+    Shared.with_mutex(a.state) { mut st =>
+        match st.active_generation {
+            .Some(gen) => gen.active_count
+            .None => 0
+        }
+    }
+}
+
+priv fn detach_generation(a: ViewModelActivator, generation_id: u64) -> Option<ActivationGeneration> {
+    let out: std.sync.Channel<ActivationGeneration> = std.sync.Channel.new<ActivationGeneration>(1)
+    let sink: std.sync.Sink<ActivationGeneration> = out.sink()
+    let detached: bool = Shared.with_mutex(a.state) { mut st =>
+        let matches: bool = match st.active_generation {
+            .Some(gen) => gen.id == generation_id
+            .None => false
+        }
+        if matches {
+            if std.mem.replace(mut st.active_generation, .None) is .Some(gen) {
+                match sink.try_send(move gen) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        release_generation(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        release_generation(move item)
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+    std.sync.Sink.release(move sink)
+    if detached {
+        match out.try_recv() {
+            .Ok(gen) => {
+                std.sync.Channel.close_drain(move out) { move g => release_generation(move g) }
+                .Some(move gen)
+            }
+            .Err(_) => {
+                std.sync.Channel.close_drain(move out) { move g => release_generation(move g) }
+                .None
+            }
+        }
+    } else {
+        std.sync.Channel.close_drain(move out) { move g => release_generation(move g) }
+        .None
+    }
+}
+
+priv fn step_begin_activation(
+    mut st: ActivationState,
+    sink: std.sync.Sink<BeginOutcome>,
+) -> bool {
+    let taken: Option<ActivationGeneration> = std.mem.replace(mut st.active_generation, .None)
+    match move taken {
+        .Some(gen) => {
+            gen.active_count = std.u64.saturating_add(gen.active_count, 1)
+            let outcome: BeginOutcome = .Joined {
+                generation: gen.id,
+                phase: gen.phase.share(),
+            }
+            let _old_none: Option<ActivationGeneration> = std.mem.replace(mut st.active_generation, .Some(move gen))
+            release_opt_gen(move _old_none)
+            match sink.try_send(move outcome) {
+                .Ok(_) => true
+                .Err(.Full { item }) => {
+                    release_begin(move item)
+                    false
+                }
+                .Err(.Closed { item }) => {
+                    release_begin(move item)
+                    false
+                }
+            }
+        }
+        .None => {
+            let next: u64 = st.next_generation.wrapping_add(1)
+            let gen_id: u64 = if next == 0 { 1 } else { next }
+            st.next_generation = gen_id
+            let bag: DisposeBag = DisposeBag.new()
+            let bag_ret: DisposeBag = bag.share()
+            let phase: Shared<std.sync.CachePadded<Atomic<u8>>> =
+                Shared.new(std.sync.CachePadded.new(Atomic.new(ACTIVATION_PHASE_ACTIVATING)))
+            let phase_ret: Shared<std.sync.CachePadded<Atomic<u8>>> = phase.share()
+            let gen: ActivationGeneration = ActivationGeneration {
+                id: gen_id,
+                active_count: 1,
+                bag: move bag,
+                phase: move phase,
+            }
+            let _old_none: Option<ActivationGeneration> = std.mem.replace(mut st.active_generation, .Some(move gen))
+            release_opt_gen(move _old_none)
+            let outcome: BeginOutcome = .Started {
+                generation: gen_id,
+                phase: move phase_ret,
+                bag: move bag_ret,
+            }
+            match sink.try_send(move outcome) {
+                .Ok(_) => true
+                .Err(.Full { item }) => {
+                    release_begin(move item)
+                    false
+                }
+                .Err(.Closed { item }) => {
+                    release_begin(move item)
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn release_opt_gen(move opt: Option<ActivationGeneration>) {
+    match move opt {
+        .Some(g) => release_generation(move g)
+        .None => {}
+    }
+}
+
+priv fn step_deactivate(
+    mut st: ActivationState,
+    generation: u64,
+    sink: std.sync.Sink<ActivationGeneration>,
+) -> bool {
+    let taken: Option<ActivationGeneration> = std.mem.replace(mut st.active_generation, .None)
+    match move taken {
+        .Some(gen) => {
+            if gen.id != generation {
+                let _old_none: Option<ActivationGeneration> = std.mem.replace(mut st.active_generation, .Some(move gen))
+                release_opt_gen(move _old_none)
+                false
+            } else {
+                gen.active_count = std.u64.saturating_sub(gen.active_count, 1)
+                if gen.active_count == 0 {
+                    gen.phase.with { p => p.value.store(ACTIVATION_PHASE_ENDED, .Release) }
+                    match sink.try_send(move gen) {
+                        .Ok(_) => true
+                        .Err(.Full { item }) => {
+                            release_generation(move item)
+                            false
+                        }
+                        .Err(.Closed { item }) => {
+                            release_generation(move item)
+                            false
+                        }
+                    }
+                } else {
+                    let _old_none: Option<ActivationGeneration> = std.mem.replace(mut st.active_generation, .Some(move gen))
+                    release_opt_gen(move _old_none)
+                    false
+                }
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn begin_activation(a: ViewModelActivator) -> BeginOutcome {
+    let out: std.sync.Channel<BeginOutcome> = std.sync.Channel.new<BeginOutcome>(1)
+    let sink: std.sync.Sink<BeginOutcome> = out.sink()
+    let _sent: bool = Shared.with_mutex(a.state) { mut st =>
+        step_begin_activation(mut st, sink)
+    }
+    std.sync.Sink.release(move sink)
+    let result: BeginOutcome = match out.try_recv() {
+        .Ok(outcome) => move outcome
+        .Err(_) => .Joined {
+            generation: 0,
+            phase: Shared.new(std.sync.CachePadded.new(Atomic.new(ACTIVATION_PHASE_ENDED))),
+        }
+    }
+    std.sync.Channel.close_drain(move out) { move item => release_begin(move item) }
+    result
+}
+
+priv fn release_begin(move o: BeginOutcome) {
+    match move o {
+        .Started { generation: _g, phase, bag } => {
+            Shared.release(move phase)
+            DisposeBag.close(move bag)
+        }
+        .Joined { generation: _g, phase } => {
+            Shared.release(move phase)
+        }
+    }
+}
+
+priv fn current_active_bag(a: ViewModelActivator) -> Option<DisposeBag> {
+    let out: std.sync.Channel<DisposeBag> = std.sync.Channel.new<DisposeBag>(1)
+    let sink: std.sync.Sink<DisposeBag> = out.sink()
+    let has_bag: bool = Shared.with_mutex(a.state) { mut st =>
+        match st.active_generation {
+            .Some(gen) => {
+                let b: DisposeBag = gen.bag.share()
+                match sink.try_send(move b) {
+                    .Ok(_) => true
+                    .Err(.Full { item }) => {
+                        DisposeBag.close(move item)
+                        false
+                    }
+                    .Err(.Closed { item }) => {
+                        DisposeBag.close(move item)
+                        false
+                    }
+                }
+            }
+            .None => false
+        }
+    }
+    std.sync.Sink.release(move sink)
+    if has_bag {
+        match out.try_recv() {
+            .Ok(b) => {
+                std.sync.Channel.close_drain(move out) { move item => DisposeBag.close(move item) }
+                .Some(move b)
+            }
+            .Err(_) => {
+                std.sync.Channel.close_drain(move out) { move item => DisposeBag.close(move item) }
+                .None
+            }
+        }
+    } else {
+        std.sync.Channel.close_drain(move out) { move item => DisposeBag.close(move item) }
+        .None
+    }
+}
+
+/// Acquires an ActivationToken without running setup callbacks.
+/// Starts a new Active generation if none is live, otherwise increments the ref-count.
+pub fn ViewModelActivator.activate(a: ViewModelActivator) -> ActivationToken {
+    let outcome: BeginOutcome = begin_activation(a)
+    match move outcome {
+        .Started { generation, phase, bag } => {
+            phase.with { p => p.value.store(ACTIVATION_PHASE_ACTIVE, .Release) }
+            DisposeBag.close(move bag)
+            ActivationToken {
+                activator: a.share(),
+                generation,
+                phase: move phase,
+                active: true,
+            }
+        }
+        .Joined { generation, phase } => {
+            ActivationToken {
+                activator: a.share(),
+                generation,
+                phase: move phase,
+                active: true,
+            }
+        }
+    }
+}
+
+/// Acquires an ActivationToken; if this call started a new generation, runs setup against
+/// the generation's DisposeBag strictly outside the Mutex. If setup fails, partially
+/// registered work is disposed, the generation is abandoned (joining tokens report
+/// is_active() == false), and the error is returned.
+pub fn ViewModelActivator.activate_with(
+    a: ViewModelActivator,
+    setup: (DisposeBag) -> Result<(), ReactiveError>,
+) -> ActivationToken fails { ReactiveError } {
+    let outcome: BeginOutcome = begin_activation(a)
+    match move outcome {
+        .Started { generation, phase, bag } => {
+            let child: DisposeBag = DisposeBag.new()
+            let res: Result<(), ReactiveError> = setup(child)
+            match res {
+                .Ok(_) => {
+                    bag.add_child(move child)
+                    DisposeBag.close(move bag)
+                    phase.with { p => p.value.store(ACTIVATION_PHASE_ACTIVE, .Release) }
+                    ActivationToken {
+                        activator: a.share(),
+                        generation,
+                        phase: move phase,
+                        active: true,
+                    }
+                }
+                .Err(err) => {
+                    child.dispose()
+                    DisposeBag.close(move child)
+                    phase.with { p => p.value.store(ACTIVATION_PHASE_ENDED, .Release) }
+                    if detach_generation(a, generation) is .Some(gen) {
+                        release_generation(move gen)
+                    }
+                    bag.dispose()
+                    DisposeBag.close(move bag)
+                    Shared.release(move phase)
+                    fail err
+                }
+            }
+        }
+        .Joined { generation, phase } => {
+            ActivationToken {
+                activator: a.share(),
+                generation,
+                phase: move phase,
+                active: true,
+            }
+        }
+    }
+}
+
+/// Runs setup once against the current active (or activating) generation's bag only.
+/// Does nothing when no generation is active. Disposes partial child work on error.
+pub fn ViewModelActivator.when_activated_scoped(
+    a: ViewModelActivator,
+    setup: (DisposeBag) -> Result<(), ReactiveError>,
+) -> () fails { ReactiveError } {
+    let active_bag: Option<DisposeBag> = current_active_bag(a)
+    match move active_bag {
+        .Some(bag) => {
+            let child: DisposeBag = DisposeBag.new()
+            let res: Result<(), ReactiveError> = setup(child)
+            match res {
+                .Ok(_) => {
+                    bag.add_child(move child)
+                    DisposeBag.close(move bag)
+                }
+                .Err(err) => {
+                    child.dispose()
+                    DisposeBag.close(move child)
+                    DisposeBag.close(move bag)
+                    fail err
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Starts a generation whose bag stays in Activating state until finish_activating or
+/// abandon_activating is called (enables multi-thread concurrent join tests without stored closures).
+pub linear struct PendingActivation {
+    priv activator: ViewModelActivator
+    priv generation: u64
+    priv phase: Shared<std.sync.CachePadded<Atomic<u8>>>
+    priv bag: DisposeBag
+}
+
+pub fn ViewModelActivator.begin_pending(a: ViewModelActivator) -> Option<PendingActivation> {
+    let outcome: BeginOutcome = begin_activation(a)
+    match move outcome {
+        .Started { generation, phase, bag } => {
+            .Some(PendingActivation {
+                activator: a.share(),
+                generation,
+                phase: move phase,
+                bag: move bag,
+            })
+        }
+        .Joined { generation: _g, phase } => {
+            Shared.release(move phase)
+            .None
+        }
+    }
+}
+
+pub fn PendingActivation.bag(p: PendingActivation) -> DisposeBag {
+    p.bag.share()
+}
+
+pub fn PendingActivation.commit(move p: PendingActivation) -> ActivationToken {
+    let PendingActivation { activator, generation, phase, bag } = p
+    DisposeBag.close(move bag)
+    phase.with { ph => ph.value.store(ACTIVATION_PHASE_ACTIVE, .Release) }
+    ActivationToken {
+        activator: move activator,
+        generation,
+        phase: move phase,
+        active: true,
+    }
+}
+
+pub fn PendingActivation.abort(move p: PendingActivation) {
+    let PendingActivation { activator, generation, phase, bag } = p
+    phase.with { ph => ph.value.store(ACTIVATION_PHASE_ENDED, .Release) }
+    if detach_generation(activator, generation) is .Some(gen) {
+        release_generation(move gen)
+    }
+    bag.dispose()
+    DisposeBag.close(move bag)
+    Shared.release(move phase)
+    ViewModelActivator.close(move activator)
+}
+
+/// Returns true while this token is held and its generation reached Active phase.
+pub fn ActivationToken.is_active(t: ActivationToken) -> bool {
+    t.active && t.phase.with { p => p.value.load(.Acquire) == ACTIVATION_PHASE_ACTIVE }
+}
+
+pub fn ActivationToken.generation(t: ActivationToken) -> u64 {
+    t.generation
+}
+
+/// Releases this token; if it was the last token of its generation, disposes the generation's
+/// DisposeBag strictly outside the activator's Mutex.
+pub fn ActivationToken.dispose(move t: ActivationToken) {
+    let ActivationToken { activator, generation, phase, active } = t
+    if active {
+        let out: std.sync.Channel<ActivationGeneration> = std.sync.Channel.new<ActivationGeneration>(1)
+        let sink: std.sync.Sink<ActivationGeneration> = out.sink()
+        let should_dispose: bool = Shared.with_mutex(activator.state) { mut st =>
+            step_deactivate(mut st, generation, sink)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.close_drain(move out) { move gen => release_generation(move gen) }
+        let _did_dispose: bool = should_dispose
+    }
+    Shared.release(move phase)
+    ViewModelActivator.close(move activator)
+}

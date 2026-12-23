@@ -22,7 +22,7 @@ priv trait SmokePipe<C> {
     fn has_pending(s: Self) -> bool
     fn poll_items(mut s: Self) -> Vec<C>
     fn is_idle(s: Self) -> bool {
-        !s.has_pending()
+        !SmokePipe.has_pending(s)
     }
 }
 
@@ -47,7 +47,7 @@ priv struct SmokeFilter<P: SmokePipe<u64>, F: Predicate<u64>> {
 
 impl<P: SmokePipe<u64>, F: Predicate<u64>> SmokePipe<u64> for SmokeFilter<P, F> {
     fn has_pending(s: SmokeFilter<P, F>) -> bool {
-        s.upstream.has_pending()
+        SmokePipe.has_pending(s.upstream)
     }
     fn poll_items(mut s: SmokeFilter<P, F>) -> Vec<u64> {
         let out: Vec<u64> = []
@@ -69,7 +69,7 @@ priv struct SmokeMap<P: SmokePipe<u64>, M: Mapper<u64, u64>> {
 
 impl<P: SmokePipe<u64>, M: Mapper<u64, u64>> SmokePipe<u64> for SmokeMap<P, M> {
     fn has_pending(s: SmokeMap<P, M>) -> bool {
-        s.upstream.has_pending()
+        SmokePipe.has_pending(s.upstream)
     }
     fn poll_items(mut s: SmokeMap<P, M>) -> Vec<u64> {
         let out: Vec<u64> = []

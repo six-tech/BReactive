@@ -1,0 +1,378 @@
+namespace breactive
+
+@derive(Copy, Eq, Show)
+priv struct FuzzRow {
+    id: u64
+    val: u64
+}
+
+priv fn fuzz_row_id(r: FuzzRow) -> u64 { r.id }
+
+/// Strict list mirror verifying every change index and carried old item against contract.
+priv struct StrictList {
+    items: Vec<u64>
+}
+
+priv fn check_strict_list_apply(mut m: StrictList, changes: [ListChange<u64>]) {
+    for ch in changes {
+        let len: u64 = m.items.len()
+        match ch {
+            .Add { index, item } => {
+                assert index <= len
+                m.items.insert(index, item) catch { NotFound { .. } => assert false }
+            }
+            .AddRange { index, items } => {
+                assert index <= len
+                let n: u64 = items.len()
+                for i in 0..n {
+                    m.items.insert(index + i, items[i]) catch { NotFound { .. } => assert false }
+                }
+            }
+            .Replace { index, old, new } => {
+                assert index < len
+                assert m.items[index] == old
+                m.items[index] = new
+            }
+            .Move { from, to, item } => {
+                assert from < len && to < len
+                assert m.items[from] == item
+                if from != to {
+                    let moved: u64 = m.items.try_remove(from) ?? 0
+                    m.items.insert(to, moved) catch { NotFound { .. } => assert false }
+                }
+            }
+            .Remove { index, old } => {
+                assert index < len
+                assert m.items[index] == old
+                let _r: Option<u64> = m.items.try_remove(index)
+            }
+            .RemoveRange { index, old } => {
+                let cnt: u64 = old.len()
+                assert index + cnt <= len
+                for i in 0..cnt {
+                    assert m.items[index + i] == old[i]
+                }
+                let tail: u64 = index + cnt
+                let shift: u64 = len - tail
+                for i in 0..shift {
+                    m.items.swap(index + i, tail + i)
+                }
+                m.items.truncate(len - cnt)
+            }
+            .Refresh { index, item } => {
+                assert index < len
+                m.items[index] = item
+            }
+            .Clear { old } => {
+                assert old == m.items
+                m.items.clear()
+            }
+        }
+    }
+}
+
+/// Strict ordered keyed cache mirror enforcing the CacheChange index contract.
+priv struct StrictCache {
+    entries: Vec<CacheEntry<u64, FuzzRow>>
+}
+
+priv fn strict_cache_pos(m: StrictCache, key: u64) -> Option<u64> {
+    let n: u64 = m.entries.len()
+    for i in 0..n {
+        if m.entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_strict_cache_apply(mut m: StrictCache, changes: [CacheChange<u64, FuzzRow>]) {
+    for ch in changes {
+        match ch {
+            .Add { key, current, current_index } => {
+                assert strict_cache_pos(m, key) is .None
+                let pos: u64 = current_index ?? m.entries.len()
+                assert pos <= m.entries.len()
+                m.entries.insert(pos, CacheEntry.new(key, current)) catch { NotFound { .. } => assert false }
+            }
+            .Update { key, current, previous, current_index, previous_index } => {
+                let .Some(existing) = strict_cache_pos(m, key) else {
+                    assert false
+                    return
+                }
+                assert m.entries[existing].value == previous
+                if previous_index is .Some(pi) {
+                    assert pi == existing
+                }
+                let dst: u64 = current_index ?? existing
+                assert dst < m.entries.len()
+                if dst == existing {
+                    m.entries[existing] = CacheEntry.new(key, current)
+                } else {
+                    let _r: Option<CacheEntry<u64, FuzzRow>> = m.entries.try_remove(existing)
+                    m.entries.insert(dst, CacheEntry.new(key, current)) catch { NotFound { .. } => assert false }
+                }
+            }
+            .Remove { key, previous, previous_index } => {
+                let .Some(existing) = strict_cache_pos(m, key) else {
+                    assert false
+                    return
+                }
+                assert m.entries[existing].value == previous
+                if previous_index is .Some(pi) {
+                    assert pi == existing
+                }
+                let _r: Option<CacheEntry<u64, FuzzRow>> = m.entries.try_remove(existing)
+            }
+            .Refresh { key, current, current_index } => {
+                let .Some(existing) = strict_cache_pos(m, key) else {
+                    assert false
+                    return
+                }
+                if current_index is .Some(ci) {
+                    assert ci == existing
+                }
+                m.entries[existing] = CacheEntry.new(key, current)
+            }
+            .Move { key, current, current_index, previous_index } => {
+                let .Some(existing) = strict_cache_pos(m, key) else {
+                    assert false
+                    return
+                }
+                assert previous_index == existing
+                assert current_index < m.entries.len()
+                assert m.entries[existing].value == current
+                let moved: CacheEntry<u64, FuzzRow> = m.entries.try_remove(existing) ?? CacheEntry.new(key, current)
+                m.entries.insert(current_index, moved) catch { NotFound { .. } => assert false }
+            }
+            .Clear { previous } => {
+                if previous.is_empty() {
+                    m.entries.clear()
+                } else {
+                    for e in previous {
+                        let .Some(existing) = strict_cache_pos(m, e.key) else {
+                            assert false
+                            return
+                        }
+                        assert m.entries[existing].value == e.value
+                        let _r: Option<CacheEntry<u64, FuzzRow>> = m.entries.try_remove(existing)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn random_list_edit(mut rng: TestRng, list: SourceList<u64>) fails { CollectionError } {
+    let _ = list.edit { mut u =>
+        let ops: u64 = 1 + rng.next_bound(4)
+        for _ in 0..ops {
+            let kind: u64 = rng.next_bound(7)
+            let len: u64 = u.len()
+            let val: u64 = rng.next_bound(50)
+            if kind == 0 {
+                u.push(val)
+            } else if kind == 1 {
+                u.insert(rng.next_bound(len + 1), val)
+            } else if kind == 2 && len > 0 {
+                let _o: Option<u64> = u.replace(rng.next_bound(len), val)
+            } else if kind == 3 && len > 1 {
+                let _ok: bool = u.move_item(rng.next_bound(len), rng.next_bound(len))
+            } else if kind == 4 && len > 0 {
+                let _o: Option<u64> = u.remove(rng.next_bound(len))
+            } else if kind == 5 && len > 0 {
+                let _ok: bool = u.refresh(rng.next_bound(len))
+            } else if kind == 6 && rng.next_bound(6) == 0 {
+                u.clear()
+            }
+        }
+    }?
+}
+
+priv fn random_cache_edit(mut rng: TestRng, cache: SourceCache<u64, FuzzRow>) fails { CollectionError } {
+    let _ = cache.edit { mut u =>
+        let ops: u64 = 1 + rng.next_bound(4)
+        for _ in 0..ops {
+            let kind: u64 = rng.next_bound(6)
+            let key: u64 = rng.next_bound(12)
+            let val: u64 = rng.next_bound(100)
+            let cnt: u64 = u.count()
+            if kind == 0 {
+                u.add_or_update_key(key, FuzzRow { id: key, val })
+            } else if kind == 1 {
+                u.add_or_update_key_at(key, FuzzRow { id: key, val }, .Some(rng.next_bound(cnt + 1)))
+            } else if kind == 2 {
+                let _o: Option<FuzzRow> = u.remove_key(key)
+            } else if kind == 3 && cnt > 0 {
+                let _ok: bool = u.move_key(key, rng.next_bound(cnt))
+            } else if kind == 4 {
+                let _ok: bool = u.refresh_key(key)
+            } else if kind == 5 && rng.next_bound(8) == 0 {
+                u.clear()
+            }
+        }
+    }?
+}
+
+test "fuzzer_source_list_strict_mirror_100_seeds" {
+    for seed in 1u64..101u64 {
+        let rng: TestRng = TestRng.new(seed)
+        let list: SourceList<u64> = SourceList.empty<u64>()
+        defer list.close()
+        let conn: ListConnection<u64> = list.connect()?
+        defer conn.close()
+        let mirror: StrictList = StrictList { items: [] }
+        for _step in 0u64..60u64 {
+            random_list_edit(mut rng, list)?
+            let batches: Vec<ChangeSet<ListChange<u64>>> = ChangePipe.poll_changes(mut conn)?
+            for b in batches {
+                check_strict_list_apply(mut mirror, b.changes.view_of())
+            }
+            assert mirror.items == list.items()?
+        }
+
+    }
+}
+
+test "fuzzer_source_cache_strict_mirror_100_seeds" {
+    for seed in 1u64..101u64 {
+        let rng: TestRng = TestRng.new(seed)
+        let cache: SourceCache<u64, FuzzRow> = SourceCache.new<u64, FuzzRow>()
+        defer cache.close()
+        let conn: CacheConnection<u64, FuzzRow> = cache.connect()?
+        defer conn.close()
+        let mirror: StrictCache = StrictCache { entries: [] }
+        for _step in 0u64..60u64 {
+            random_cache_edit(mut rng, cache)?
+            let batches: Vec<ChangeSet<CacheChange<u64, FuzzRow>>> = ChangePipe.poll_changes(mut conn) ?? []
+            for b in batches {
+                check_strict_cache_apply(mut mirror, b.changes.view_of())
+            }
+            assert mirror.entries == cache.key_values()?
+        }
+
+    }
+}
+
+test "fuzzer_key_order_against_vec_oracle_50_seeds" {
+    for seed in 1u64..51u64 {
+        let rng: TestRng = TestRng.new(seed + 1000)
+        let ord: KeyOrder<u64> = KeyOrder.new<u64>()
+        let oracle: Vec<u64> = []
+        for _step in 0u64..40u64 {
+            let op: u64 = rng.next_bound(6)
+            let k: u64 = rng.next_bound(16)
+            let n: u64 = oracle.len()
+            if op == 0 {
+                let p: u64 = ord.push(k)
+                let old_pos: Option<u64> = (try oracle.index_of(k)).ok()
+                if old_pos is .Some(old_p) {
+                    let moved: u64 = oracle.try_remove(old_p) ?? 0
+                    oracle.push(moved)
+                } else {
+                    oracle.push(k)
+                }
+                assert p == oracle.len() - 1
+            } else if op == 1 {
+                let target: u64 = rng.next_bound(n + 1)
+                let _p: u64 = ord.insert(target, k)
+                let found_idx: Option<u64> = .None
+                for i in 0..n {
+                    if oracle[i] == k { found_idx = .Some(i); break }
+                }
+                if found_idx is .Some(from) {
+                    let dst: u64 = if target < n - 1 { target } else { n - 1 }
+                    if from != dst {
+                        let m: u64 = oracle.try_remove(from) ?? 0
+                        oracle.insert(dst, m) catch { NotFound { .. } => assert false }
+                    }
+                } else {
+                    let pos: u64 = if target < n { target } else { n }
+                    oracle.insert(pos, k) catch { NotFound { .. } => assert false }
+                }
+            } else if op == 2 {
+                let removed: Option<u64> = ord.remove(k)
+                let found_idx: Option<u64> = .None
+                for i in 0..n {
+                    if oracle[i] == k { found_idx = .Some(i); break }
+                }
+                assert removed == found_idx
+                if found_idx is .Some(ri) {
+                    let _r: Option<u64> = oracle.try_remove(ri)
+                }
+            } else if op == 3 && n > 0 {
+                let from: u64 = rng.next_bound(n)
+                let to: u64 = rng.next_bound(n)
+                let res: u64 = ord.move_to(from, to)
+                assert res == to
+                if from != to {
+                    let m: u64 = oracle.try_remove(from) ?? 0
+                    oracle.insert(to, m) catch { NotFound { .. } => assert false }
+                }
+            } else if op == 4 {
+                ord.retain { x => x % 3 != 0 }
+                oracle.retain { x => x % 3 != 0 }
+            } else if op == 5 && rng.next_bound(5) == 0 {
+                ord.clear()
+                oracle.clear()
+            }
+            assert ord.len() == oracle.len()
+            assert ord.to_vec() == oracle
+            for i in 0..oracle.len() {
+                assert ord.index_of(oracle[i]) == .Some(i)
+            }
+        }
+    }
+}
+
+test "fuzzer_suspension_mid_connect_and_edit_diff_50_seeds" {
+    for seed in 1u64..51u64 {
+        let rng: TestRng = TestRng.new(seed + 2000)
+        let cache: SourceCache<u64, FuzzRow> = SourceCache.new<u64, FuzzRow>()
+        defer cache.close()
+        let guard: CacheNotificationSuspension<u64, FuzzRow> = cache.suspend_notifications()?
+        let _e1 = try { random_cache_edit(mut rng, cache)? }
+        let conn: CacheConnection<u64, FuzzRow> = cache.connect() catch { e => { guard.close(); fail e } }
+        let w: CacheWatchConnection<u64, FuzzRow> = cache.watch(3) catch { e => { conn.close(); guard.close(); fail e } }
+        let _e2 = try { random_cache_edit(mut rng, cache)? }
+        guard.close()
+        let mirror: StrictCache = StrictCache { entries: [] }
+        let batches: Vec<ChangeSet<CacheChange<u64, FuzzRow>>> = ChangePipe.poll_changes(mut conn) ?? []
+        for b in batches {
+            check_strict_cache_apply(mut mirror, b.changes.view_of())
+        }
+        let mid_kv: Vec<CacheEntry<u64, FuzzRow>> = cache.key_values() ?? []
+        assert mirror.entries == mid_kv
+
+        // Also run edit_diff and verify mirror converges
+        let next_rows: Vec<FuzzRow> = []
+        let rcount: u64 = rng.next_bound(10)
+        for _ in 0..rcount {
+            next_rows.push(FuzzRow { id: rng.next_bound(12), val: rng.next_bound(50) })
+        }
+        let _ed: ChangeSet<CacheChange<u64, FuzzRow>> = cache.edit_diff(next_rows.view_of(), fuzz_row_id) ?? ChangeSet.empty<CacheChange<u64, FuzzRow>>(0)
+        let diff_batches: Vec<ChangeSet<CacheChange<u64, FuzzRow>>> = ChangePipe.poll_changes(mut conn) ?? []
+        for b in diff_batches {
+            check_strict_cache_apply(mut mirror, b.changes.view_of())
+        }
+        let cur_kv: Vec<CacheEntry<u64, FuzzRow>> = cache.key_values() ?? []
+        assert mirror.entries == cur_kv
+
+        // Watch batches must all pertain strictly to key 3
+        let wbatches: Vec<ChangeSet<CacheChange<u64, FuzzRow>>> = ChangePipe.poll_changes(mut w) ?? []
+        for wb in wbatches {
+            for ch in wb.changes {
+                match ch {
+                    .Clear { previous } => {
+                        for e in previous { assert e.key == 3 }
+                    }
+                    other => {
+                        assert match other.key_view() { .Some(kv) => kv.to_owned() == 3, .None => false }
+                    }
+                }
+            }
+        }
+        w.close()
+        conn.close()
+    }
+}

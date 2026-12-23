@@ -1,0 +1,156 @@
+namespace breactive
+
+priv const FAST_HASH_DEFAULT_SEED: u64 = 0x5EED_9E37_79B9_7F4Au64
+priv const FAST_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const FAST_HASH_LENGTH_MUL: u64 = 0xD6E8_FEB8_6659_FD93u64
+
+/// Process-wide seed latched once via std.sync.latch_process_seed.
+pub fn fast_hash_process_seed() -> u64 {
+    std.sync.latch_process_seed(FAST_HASH_DEFAULT_SEED)
+}
+
+/// Seeded factory for folded-multiply FastHasher instances.
+@derive(Copy, Eq, Show)
+pub struct FastState {
+    priv seed: u64
+}
+
+pub fn FastState.new() -> FastState {
+    FastState { seed: fast_hash_process_seed() }
+}
+
+pub fn FastState.with_seed(seed: u64) -> FastState {
+    FastState { seed }
+}
+
+pub fn FastState.seed(st: FastState) -> u64 {
+    st.seed
+}
+
+pub fn FastState.build_hasher(st: FastState) -> FastHasher {
+    FastHasher { state: st.seed }
+}
+
+/// Folded 64x64->128 multiply hasher matching upstream collections FastHasher.
+@derive(Copy, Eq, Show)
+pub struct FastHasher {
+    priv state: u64
+}
+
+pub fn FastHasher.new(seed: u64) -> FastHasher {
+    FastHasher { state: seed }
+}
+
+@overflow(wrap)
+pub fn FastHasher.mix(mut h: FastHasher, word: u64) {
+    h.state = std.hash.wymix(h.state ^ word, FAST_HASH_MULTIPLIER)
+}
+
+pub fn FastHasher.write_u8(mut h: FastHasher, value: u8) {
+    h.mix(value.to_u64())
+}
+
+pub fn FastHasher.write_u16(mut h: FastHasher, value: u16) {
+    h.mix(value.to_u64())
+}
+
+pub fn FastHasher.write_u32(mut h: FastHasher, value: u32) {
+    h.mix(value.to_u64())
+}
+
+pub fn FastHasher.write_u64(mut h: FastHasher, value: u64) {
+    h.mix(value)
+}
+
+pub fn FastHasher.write_i64(mut h: FastHasher, value: i64) {
+    h.mix(value.to_u64())
+}
+
+pub fn FastHasher.write_u128_parts(mut h: FastHasher, lo: u64, hi: u64) {
+    h.mix(lo)
+    h.mix(hi)
+}
+
+@overflow(wrap)
+priv fn load_word_le(bytes: [u8], at: u64, count: u64) -> u64 {
+    loop (i: u64 = 0, word: u64 = 0) {
+        if i >= count {
+            break word
+        }
+        let shifted: u64 = bytes[at + i].to_u64() << (i * 8)
+        continue(i + 1, word | shifted)
+    }
+}
+
+@overflow(wrap)
+pub fn FastHasher.write_bytes(mut h: FastHasher, bytes: [u8]) {
+    let n: u64 = bytes.len()
+    let at: u64 = 0
+    while at + 8 <= n {
+        h.mix(load_word_le(bytes, at, 8))
+        at += 8
+    }
+    let rem: u64 = n - at
+    if rem > 0 {
+        h.mix(load_word_le(bytes, at, rem))
+    }
+    // Length separates inputs differing only by trailing zero bytes.
+    h.mix(n * FAST_HASH_LENGTH_MUL)
+}
+
+pub fn FastHasher.write_str(mut h: FastHasher, s: str) {
+    h.write_bytes(s)
+}
+
+pub fn FastHasher.finish(h: FastHasher) -> u64 {
+    h.state
+}
+
+pub fn FastState.hash_u32(st: FastState, value: u32) -> u64 {
+    let h: FastHasher = st.build_hasher()
+    h.write_u32(value)
+    h.finish()
+}
+
+pub fn FastState.hash_u64(st: FastState, value: u64) -> u64 {
+    let h: FastHasher = st.build_hasher()
+    h.write_u64(value)
+    h.finish()
+}
+
+pub fn FastState.hash_i64(st: FastState, value: i64) -> u64 {
+    let h: FastHasher = st.build_hasher()
+    h.write_i64(value)
+    h.finish()
+}
+
+pub fn FastState.hash_pair_u64(st: FastState, a: u64, b: u64) -> u64 {
+    let h: FastHasher = st.build_hasher()
+    h.write_u64(a)
+    h.write_u64(b)
+    h.finish()
+}
+
+pub fn FastState.hash_bytes(st: FastState, bytes: [u8]) -> u64 {
+    let h: FastHasher = st.build_hasher()
+    h.write_bytes(bytes)
+    h.finish()
+}
+
+pub fn FastState.hash_str(st: FastState, s: str) -> u64 {
+    let h: FastHasher = st.build_hasher()
+    h.write_str(s)
+    h.finish()
+}
+
+pub fn fast_hash_u64(value: u64) -> u64 {
+    FastState.new().hash_u64(value)
+}
+
+pub fn fast_hash_bytes(bytes: [u8]) -> u64 {
+    FastState.new().hash_bytes(bytes)
+}
+
+pub fn fast_hash_str(s: str) -> u64 {
+    FastState.new().hash_str(s)
+}
