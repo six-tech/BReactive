@@ -125,7 +125,7 @@ BReactive omits `rxrust` (`changes_rx`), `dyn Any` `of_type`, legacy `SortReason
 
 A filtered, keyed-sorted, paged view built with `*_fn` shorthands and materialized into an `ObservableListView` (explicitly unwinding every linear handle on exit):
 
-```blood
+```rust
 namespace breactive_docs_example
 
 @derive(Copy, Eq)

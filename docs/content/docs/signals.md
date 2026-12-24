@@ -7,7 +7,7 @@ order: 30
 
 A signal is a single observable current value. Reach for it for search text, a selected key, a sort mode, a page request, or a loading flag: any single value that changes over time and that other code reads or watches.
 
-```blood
+```rust
 let query: Signal<str> = Signal.new<str>("blood")
 assert query.get() == "blood"
 
@@ -21,7 +21,7 @@ Signal.close(move query)
 
 A `Signal<T>` is a `linear struct` backed by a `Shared<Mutex<SignalState<T>>>`, a lock-free `ReactiveEpoch`, and a `DeliveryQueue<SignalChange<T>>`. Call `.share()` to create another handle to the **same** state, `.read_only()` to hand out a `ReadSignal<T>`, and `.close()` to release each handle:
 
-```blood
+```rust
 let original: Signal<u64> = Signal.new<u64>(1)
 let handle: Signal<u64> = original.share()
 let ro: ReadSignal<u64> = original.read_only()
@@ -65,7 +65,7 @@ Every write commits atomically, advances both `version` and `ReactiveEpoch`, and
 | `update_with(move updater)` | always; functor `F: SignalUpdater<T>` | `SignalChange<T>` |
 | `try_update(updater)` | only if closure returns `.Ok(())` | `Result<Option<SignalChange<T>>, E>` |
 
-```blood
+```rust
 let count: Signal<u64> = Signal.new<u64>(0)
 
 // Equal write is suppressed; version remains 0.
@@ -100,7 +100,7 @@ Each signal carries a cache-padded atomic `ReactiveEpoch`. Observers hold an `Ep
 
 Both types are linear mailboxes implementing `ValuePipe<T>` (see [Value streams and subscriptions](./streams.md)) with `has_pending()`, `pop()`, `drain_into(mut out)`, `drain_with(handler)`, and `close()`. Because `values()` subscribes to `DeliveryQueue` **before** reading the baseline snapshot, no write concurrent with subscribing can be lost.
 
-```blood
+```rust
 let mode: Signal<str> = Signal.new<str>("light")
 let values: SignalValueStream<str> = mode.values()
 let changes: SignalChangeStream<str> = mode.changes()
@@ -132,7 +132,7 @@ Derived scalar state lives in `Computed1<S1, T, F>`, `Computed2<SrcA, SrcB, A, B
 
 All three expose `get() -> T fails { ReactiveError }`, `is_verified_fresh() -> bool`, `read_signal() -> ReadSignal<T>`, and `changes() -> SignalChangeStream<T>` (`Computed1` and `Computed2` also expose `values()`). `Computed1` additionally provides `sync()` and `get_any()` (when `T` does not implement `Eq`).
 
-```blood
+```rust
 priv fn times_ten(x: u64) -> u64 { x * 10 }
 priv fn make_pair(a: u64, b: u64) -> (u64, u64) { (a, b) }
 
@@ -175,7 +175,7 @@ pub fn diamond_demo() -> () fails { ReactiveError } {
 
 For any 64-bit atomic scalar (`u8`..`u64`, `i8`..`i64`, `bool`, `f32`, `f64`, or any user type implementing `AtomicScalar`), `AtomicSignal<T>` (`src/atomic_signal.blood`) stores values in a cache-padded `Atomic<u64>` with **zero `Mutex`** and **zero staging `Channel`** (`5.33 ns` multi-writer `set` + `get`, `0.96 ns` single-writer):
 
-```blood
+```rust
 priv fn multiply(a: u64, b: u64) -> u64 { a * b }
 
 pub fn atomic_price_demo() -> u64 fails { ReactiveError } {
@@ -201,7 +201,7 @@ pub fn atomic_price_demo() -> u64 fails { ReactiveError } {
 
 When state stays on a single thread (such as a UI loop), `CellSignal<T>`, `CellEpoch`, `CellComputed1`, and `CellComputed2` (`src/cell_reactive.blood`) use `std.cell.Cell<T>` (`T: Copy + Storable`) with **zero atomics**, **zero locks**, and **non-linear value semantics** (no `.close()` required):
 
-```blood
+```rust
 priv fn multiply(a: u64, b: u64) -> u64 { a * b }
 
 pub fn cell_price_demo() -> u64 {

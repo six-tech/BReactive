@@ -29,7 +29,7 @@ Prefer the **keyed** family whenever rows keep identity (selection, focus, expan
 - `resort_into(cmp, mut out)` / `resort(cmp)` / `resort_by_key(key_fn)`.
 - Layer B `ListSortPipe.set_comparer(...)` triggers an incremental resort emitting minimal `Move`s (bounded by `RESORT_MOVE_BUDGET = 16_384`).
 
-```blood
+```rust
 pub fn list_sort_demo() -> () fails { CollectionError } {
     let words: SourceList<str> = SourceList.new<str>(["pear", "fig", "banana"])
     let conn: ListConnection<str> = words.connect()?
@@ -59,7 +59,7 @@ pub fn list_sort_demo() -> () fails { CollectionError } {
 
 Key methods: `new()`, `with_options(config)`, `reserve(cap)`, `len()`, `is_empty()`, `version()`, `entries()`, `index_of(key)`, `options()`, `set_options(config)`, `update_index_with(...)`, `apply_keyed_into(batch, cmp, mut out_buf)`, `apply_keyed`, `apply_keyed_by_key`, `resort_keyed_into`, `resort_keyed`, `apply_to_list`, `resort_to_list`.
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct FileEntry {
     pub id: u64
@@ -109,7 +109,7 @@ Request and response structs live in `src/change.blood` (zero-based `u64` indexe
 
 Both reserve scratch storage via `reserve(total_cap, window_cap)` and expose `apply_into(batch, mut out) -> Option<PageResponse>` (or `Option<VirtualResponse>`) for zero-allocation steady-state updates:
 
-```blood
+```rust
 pub fn page_demo() -> () fails { CollectionError } {
     let people: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
     let pager: CachePage<u64, u64> = CachePage.with_request<u64, u64>(PageRequest.new(0, 2))

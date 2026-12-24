@@ -20,7 +20,7 @@ var subscription = _people.Connect()
     .Subscribe();
 ```
 
-```blood
+```rust
 namespace breactive_docs_example
 
 @derive(Copy, Eq)

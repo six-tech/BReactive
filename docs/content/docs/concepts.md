@@ -50,7 +50,7 @@ Blood closures are second-class: inline closures (`{ x => ... }`) can borrow loc
 - **Layer A — Affine state machines.** Plain structs (`ListFilter`, `CacheFilter`, `CacheKeyedSort`, `CachePage`, `CacheGroup`, `CacheJoin`, `MapState`, `ScanState`, etc.) own only data and reusable scratch buffers. You pass inline second-class closures directly to `.apply(...)` or `.apply_into(..., mut out_buf)`. This is the fastest path and supports zero-allocation steady-state updates.
 - **Layer B — Composable pull pipes.** Linear or affine structs (`ListFilterPipe`, `CacheKeyedSortPipe`, `CacheJoinPipe`, `MapPipe`, etc.) implement `ChangePipe<C>` or `ValuePipe<T>` using functor traits (`Predicate`, `StatePredicate`, `Mapper`, `FallibleMapper`, `KeySelector`, `Comparer`). For stateless function pointers, `*_fn` constructors wrap `FnPredicate`, `FnMapper`, `FnKeySelector`, and `FnComparer` automatically.
 
-```blood
+```rust
 // Layer A: inline closure, reusable state machine
 let f: CacheFilter<u64, u64> = CacheFilter.new<u64, u64>()
 let out_opt = f.apply(batch) { v => v > 10 }
@@ -75,7 +75,7 @@ Blood uses typed `fails { ... }` effect rows instead of panicking or boxing erro
 
 `src/collections_error.blood` converts cleanly between scalar and collection errors (`collection_error_from_reactive`, `reactive_error_from_collection`; note `ReactiveError.Cycle` maps to `CollectionError.NestedUpdate`). `CollectionError` also provides `.message()`, `.is_poisoned()`, `.is_nested()`, `.is_contended()`, and `.is_retryable()`.
 
-```blood
+```rust
 pub fn reentrancy_demo() -> () fails { CollectionError } {
     let list: SourceList<u64> = SourceList.empty<u64>()
     let inner: SourceList<u64> = list.share()

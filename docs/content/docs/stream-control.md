@@ -11,7 +11,7 @@ This guide covers operators that shape **when** batches are delivered (`src/ops_
 
 BReactive replaces upstream's legacy `ConnectionStatus::{Pending, Loaded, Errored, Completed}` with a closed two-state enum:
 
-```blood
+```rust
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum StreamStatus {
     Pending
@@ -43,7 +43,7 @@ Timed operators never accept `Arc<dyn Scheduler>` and never call `sleep`. Instea
 - **Live apps:** provide `TasksScheduler` (`needs { std.sys.Clock }`) backed by `TasksClock`.
 - Every timed operator manages cancellation and stale-generation guards through `OperatorTimer`. Call `.close()` on timed pipes to disarm pending timers before dropping them.
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_batch_timed(src: SourceCache<u64, u64>) fails { CollectionError } {
@@ -85,7 +85,7 @@ Use `batch_if` (or its alias `buffer_if`) to suspend updates during drags or bul
 
 Upstream Rust used `TypeId` / `Any` inside `RunningTotal`. BReactive replaces that with a closed, zero-reflection `@derive(Copy, Eq)` accumulator and a trait (`src/numeric.blood`):
 
-```blood
+```rust
 @derive(Copy, Eq)
 pub enum NumericAcc {
     Float { sum: f64, comp: f64 }
@@ -114,7 +114,7 @@ Prefer incremental aggregates (`ListCountState`, `ListSumState`, `CacheAvgState`
 
 BReactive does not ship `where_reasons_are`, `where_reasons_are_not`, `suppress_refresh`, or `treat_moves_as_remove_add` pipe adapters, and has no legacy `SortReason` enum. Every change exposes `.reason()` returning `ListChangeReason` or `CacheChangeReason` (`@derive(Copy, Eq, Ord, Hash, Show, std.Json)`), so reason filtering is a direct `match` over `batch.changes`:
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn collect_removed_keys<K: std.Clone, T>(batch: ChangeSet<CacheChange<K, T>>) -> Vec<K> {
@@ -151,7 +151,7 @@ Keep `Refresh` changes alive upstream of filters, sorts, groupers, and `CacheTra
 
 Instead of Rust's compile-time `#[cfg(feature = "diagnostics")]` gate and `collect_update_stats()` / `retained_implicit_batch_count()` globals, BReactive exposes a zero-cost service (`src/diagnostics.blood`):
 
-```blood
+```rust
 pub shareable service Diagnostics default Diagnostics.Noop {
     fn record_change_batch(adds: u64, updates: u64, removes: u64, moves: u64, refreshes: u64)
     fn record_startup_buffered(delta: i64)
@@ -164,7 +164,7 @@ pub shareable service Diagnostics default Diagnostics.Noop {
 - **Live (`layer Diagnostics.Live`):** tracks batch counts (`batches`, `adds`, `updates`, `removes`, `moves`, `refreshes`), buffered startup batches (`startup_buffered`, replacing `retained_implicit_batch_count()`), and keyed watcher routing (`keyed_hits`, `keyed_misses`) in a `Shared<Mutex<DiagnosticsSnapshot>>`.
 - `ChangeStatistics` and `ChangeSummary` (`combine(previous, latest_raw, timestamp_ns)`) are also available for tracking per-batch vs cumulative counts using explicit monotonic `timestamp_ns` values (never requiring `SystemTime`).
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_diagnostics() {

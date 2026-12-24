@@ -11,7 +11,7 @@ Commands model **actions the user triggers** (save, refresh, submit) with observ
 
 Both `Command` and `AsyncCommand` share closed enums with zero coupled booleans:
 
-```blood
+```rust
 @derive(Eq, Show)
 pub enum CommandState {
     Idle
@@ -53,7 +53,7 @@ A `Command` is a linear handle owning `can_execute: ReadSignal<bool>`, `state: R
 | `execution_policy()` | Returns the active `ExecutionPolicy`. |
 | `execute(action) -> () fails { CommandError }` | Checks `can_execute`, transitions state to `Running`, runs `action: () -> Result<(), CommandError>`, and publishes `Succeeded`, `Failed(msg)`, or `Cancelled`. |
 
-```blood
+```rust
 pub fn command_demo() -> () fails { CommandError } {
     let allowed: Signal<bool> = Signal.new<bool>(false)
     let save: Command = Command.with_can_execute(allowed.read_only())
@@ -90,7 +90,7 @@ pub fn command_demo() -> () fails { CommandError } {
 
 For structured manual lifetimes (such as driving work on a custom executor or worker task), use the ticket API:
 
-```blood
+```rust
 pub fn ticket_demo() -> () fails { CommandError } {
     let load: AsyncCommand = AsyncCommand.new().with_policy(.CancelPrevious)
     let state: ReadSignal<CommandState> = load.state()
@@ -126,7 +126,7 @@ An `EventBus<T>` publishes transient notifications that are **not stored**. Subs
 | `subscribe() -> EventMailbox<T>` | Per-subscriber FIFO mailbox (`has_pending`, `pending_count`, `pop`, `drain_into`, `drain_with`, `unsubscribe`, `close`). |
 | `subscriber_count()`, `pending_count()` | Active subscriber and pending item counts. |
 
-```blood
+```rust
 @derive(Eq, Show)
 pub enum Notice {
     Saved

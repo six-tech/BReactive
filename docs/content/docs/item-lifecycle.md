@@ -28,7 +28,7 @@ BReactive does not ship `auto_refresh_buffered` (compose `CacheAutoRefresh` with
 
 `CacheAutoRefresh<K, T>` and `ListAutoRefresh<T>` (Layer A) remember live items so you can emit targeted `Refresh` batches when a predicate matches or when an external `ValuePipe` trigger fires. Refreshes flow downstream so filters re-test items, sorts reposition them, and groupers move them without replacing the item itself.
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_auto_refresh() {
@@ -60,7 +60,7 @@ To coalesce high-frequency refresh bursts, place `BatchTimed<C>` or `BatchTimedP
 
 `CacheFilterOnObservable<K, T>` and `ListFilterOnObservable<T>` show an item only while its per-item boolean state is `true`; items stay hidden until toggled `true`. Both track monotonic item generations (`generation_of`) so stale notifications from an older item version are ignored after an update or removal.
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_filter_on_observable() {
@@ -111,7 +111,7 @@ Items that own resources should be finalized when removed, replaced, cleared, or
 | `ListDisposeState<T>` / `CacheDisposeState<K, T>` | track live items; `apply_batch_by` skips disposing equal replacements, and `take_remaining` drains live items on teardown |
 | `ListDisposePipe<T, P>` / `CacheDisposePipe<K, T, P>` | forward batches first, then finalize removed/replaced items; `.close(...)` disposes remaining items and returns the upstream pipe |
 
-```blood
+```rust
 namespace breactive_docs_example
 
 @derive(Copy, Eq)

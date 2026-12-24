@@ -91,7 +91,7 @@ blood pkg add github:six-tech/BReactive@v0.1.0
 
 Or declare the dependency in `package.blood`:
 
-```blood
+```rust
 Dep {
     name: "breactive"
     source: .Git { url: "https://github.com/six-tech/BReactive", tag: "v0.1.0" }

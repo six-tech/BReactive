@@ -11,7 +11,7 @@ order: 10
 
 Declare `breactive` in your `package.blood` manifest pointing to a release tag on GitHub:
 
-```blood
+```rust
 Package {
     name: "my_app"
     version: "0.1.0"
@@ -41,7 +41,7 @@ Use the latest tag from the repository's Releases page. Pure library code keeps 
 
 Instead of a compile-time feature flag like Cargo's `diagnostics`, `breactive` provides a pluggable service that defaults to zero-cost no-op:
 
-```blood
+```rust
 // Default everywhere: Diagnostics.Noop compiles away counter work.
 // Opt in per scope during tests, profiling, or telemetry capture:
 provide { Diagnostics.Live } {
@@ -67,7 +67,7 @@ If you know the upstream Rust crate, five Blood-native design choices shape ever
 
 The to-do list below exercises every major part of `breactive`: a keyed collection (`SourceCache`), input state (`Signal`), derived enablement (`Computed1`), a `Command`, an incremental dynamic filter and sort (`CacheDynamicFilter` + `CacheKeyedSort`), and an activation scope (`ViewModelActivator`).
 
-```blood
+```rust
 namespace breactive
 
 // 1. Plain value model with a stable key.
@@ -163,7 +163,7 @@ pub fn TodoListViewModel.close(move vm: TodoListViewModel) {
 
 Wiring an incremental filtered and sorted view takes a `CacheConnection`, a `CacheDynamicFilter`, and a `CacheKeyedSort`:
 
-```blood
+```rust
 pub fn run_todo_demo() -> () fails { ReactiveError, CommandError, CollectionError } {
     let vm: TodoListViewModel = TodoListViewModel.new()
     let conn: CacheConnection<u64, Todo> = vm.todos.connect()?

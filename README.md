@@ -24,7 +24,7 @@ blood pkg add github:six-tech/BReactive@v0.1.0
 
 Or declare it in `package.blood`:
 
-```blood
+```rust
 Package {
     name: "my_app"
     deps: [
@@ -40,7 +40,7 @@ Package {
 
 ### Lock-free Signals & Computed
 
-```blood
+```rust
 namespace demo
 
 priv fn multiply(a: u64, b: u64) -> u64 { a * b }
@@ -61,7 +61,7 @@ pub fn price_example() -> u64 fails { breactive.ReactiveError } {
 
 ### Fluent Observable List Pipeline
 
-```blood
+```rust
 namespace demo
 
 priv fn is_passing(score: u64) -> bool { score >= 50 }

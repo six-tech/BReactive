@@ -24,7 +24,7 @@ flowchart TB
 
 ## Change sets
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct ChangeSet<C> {
     pub changes: Vec<C>
@@ -66,7 +66,7 @@ A `ChangeSet<C>` is one atomic batch: one source `edit` produces one batch carry
 
 Every operator follows one **index contract**: an index refers to the *emitting operator's own output*, or `.None` when positions are unknown. An `Update` with `previous_index != current_index` means remove at `previous_index` and insert at `current_index`.
 
-```blood
+```rust
 pub fn batch_demo() -> () fails { CollectionError } {
     let list: SourceList<str> = SourceList.new<str>(["a", "b"])
     let conn: ListConnection<str> = list.connect()?
@@ -91,7 +91,7 @@ pub fn batch_demo() -> () fails { CollectionError } {
 
 Layer B pipelines compose around the `ChangePipe<C>` trait in `src/pipe.blood`:
 
-```blood
+```rust
 pub trait ChangePipe<C> {
     fn has_pending(s: Self) -> bool
     fn poll_changes(mut s: Self) -> Vec<ChangeSet<C>> fails { CollectionError }

@@ -26,7 +26,7 @@ A transform projects each upstream item into a derived value (a row ViewModel, a
 - `apply_with_context(batch) { item, prev_proj, idx => proj }` receives the previous **projection** (`Option<U>`) and its `u64` index so UI-only row state can be carried across replacements.
 - Layer B `ListTransformPipe` uses `OwnedMapper<T, U>` (plus `with_refresh` and `from_u64_fn`).
 
-```blood
+```rust
 pub fn list_transform_demo() -> () fails { CollectionError } {
     let nums: SourceList<u64> = SourceList.new<u64>([1, 2, 3])
     let conn: ListConnection<u64> = nums.connect()?
@@ -58,7 +58,7 @@ pub fn list_transform_demo() -> () fails { CollectionError } {
 
 `CacheTransformInline.apply(batch, create, update_inline)` creates one projection per key and mutates it in place on each `Update`, emitting a `Refresh` instead of replacing the object:
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct CounterRow {
     pub value: u64

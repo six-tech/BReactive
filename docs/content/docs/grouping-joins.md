@@ -28,7 +28,7 @@ Stateless snapshot helpers `group_cache_snapshot`, `group_immutable_cache_snapsh
 - `group_count()`, `item_count()`, `group_keys()`, `group_id_of`, `group_view`, `group_member_keys`, `group_items`.
 - `LiveCacheGroupStream` provides a linear subscribable stream per live group (`share`, `close`, `connect`, `count`, `apply_batch`).
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct Ticket {
     pub id: u64
@@ -78,7 +78,7 @@ A group emptied and refilled inside **one** source batch keeps its identity.
 
 Functor traits: `JoinMapper<L, R, U>` (`FnJoinMapper`) and `JoinManyMapper<L, R, U>` (`FnJoinManyMapper`). For zero steady-state allocations, pre-size with `CacheJoin.with_capacity(kind, cap)` + `reserve_scratch(cap)` and call `apply_left_into(batch, mut out) { l, r => ... }` / `apply_right_into(batch, mut out) { l, r => ... }`.
 
-```blood
+```rust
 pub fn inner_join_demo() -> () fails { CollectionError } {
     let users: SourceCache<u64, str> = SourceCache.new<u64, str>()
     let scores: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
@@ -134,7 +134,7 @@ All combiner pipes expose `into_pipes()` so linear upstream connections can be c
 
 `TreeNode<K, T>` exposes `key()`, `item()`, `parent_key()`, `is_root()`, `depth()`, `child_count()`, `descendant_count()`, `children_keys()`, `subtree_view()`, `same_identity()`, `find_child_view()`, and `find_descendant_view()`.
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct Folder {
     pub id: u64
@@ -179,7 +179,7 @@ See [Item lifecycle](./item-lifecycle.md) and [Recipes](./recipes.md) for form-v
 
 `ListDistinct<V>` and `CacheDistinct<K, V>` (plus `DistinctCounts<V>` and Layer B `ListDistinctPipe` / `CacheDistinctPipe`) maintain reference counts per extracted value and emit list deltas only when a value's count transitions `0 -> 1` or `1 -> 0` — ideal for category pickers, tag clouds, and filter facets.
 
-```blood
+```rust
 pub fn distinct_demo() -> () fails { CollectionError } {
     let tags: SourceCache<u64, str> = SourceCache.new<u64, str>()
     let distinct: CacheDistinct<u64, str> = CacheDistinct.new<u64, str>()

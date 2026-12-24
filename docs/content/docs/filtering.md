@@ -21,7 +21,7 @@ A filter decides **which** items reach a view. Stateful filters keep compact inc
 
 Both Layer A filters support zero-allocation steady-state execution via `apply_into` + `emitted_view()`, plus convenience `apply(...) -> Option<ChangeSet<...>>`:
 
-```blood
+```rust
 pub fn static_filter_demo() -> () fails { CollectionError } {
     let numbers: SourceList<u64> = SourceList.new<u64>([1, 2, 3, 4, 5, 6])
     let conn: ListConnection<u64> = numbers.connect()?
@@ -68,7 +68,7 @@ Semantics:
 2. Source changes are filtered incrementally against the latest state.
 3. Calling `set_state` re-tests tracked items and emits **only transitions** — items that stayed included are neither removed nor re-added.
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct Book {
     pub isbn: u64
@@ -118,7 +118,7 @@ Put update filters early before expensive transforms, or prevent identical updat
 
 `breactive` deliberately omits open `dyn Any` downcasting (`AnyItem` and `of_type::<U>()`). Instead, model heterogeneous items with a closed `enum` and filter/extract with `ListFilterMap` / `CacheFilterMap` (or Layer B `ListFilterMapPipe` / `CacheFilterMapPipe` with `OwnedMapper<T, Option<U>>`):
 
-```blood
+```rust
 @derive(Eq, Show)
 pub enum Shape {
     Circle(u64)

@@ -9,7 +9,7 @@ Every scalar observable in `breactive` — signals, computed values, event buses
 
 ## `ValuePipe<T>`
 
-```blood
+```rust
 pub trait ValuePipe<T> {
     fn has_pending(s: Self) -> bool
     fn poll_values(mut s: Self) -> Vec<T> fails { ReactiveError }
@@ -53,7 +53,7 @@ Built-in types implementing `ValuePipe<T>`:
 
 Stateless function-pointer wrappers (`FnEquality`, `FnOwnedMapper`, `FnValueCombiner`, `FnAccumulator`) are `@derive(Copy)` affine structs matching `FnPredicate` and `FnMapper` in `src/functor.blood`.
 
-```blood
+```rust
 priv fn is_non_empty(text: str) -> bool { text.len() > 0 }
 
 pub fn value_pipe_example() -> () fails { ReactiveError } {
@@ -115,7 +115,7 @@ The fan-out primitive powering `Signal`, `EventBus`, `SourceList`, and `SourceCa
 
 `DeliveryMailbox<T>` exposes `id() -> SubscriberId`, `has_pending()`, `pending_count()`, `pop() -> Option<T>`, `drain_into(mut out) -> u64`, `drain_with(handler) -> u64`, `unsubscribe() -> bool`, and `close()`.
 
-```blood
+```rust
 let queue: DeliveryQueue<u64> = DeliveryQueue.new<u64>()
 let rx: DeliveryMailbox<u64> = queue.subscribe()
 

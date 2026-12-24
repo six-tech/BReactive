@@ -67,7 +67,7 @@ Because `AsyncTransformTask` values travel over `Channel<F>`, they must satisfy 
 
 Instead of `Arc<dyn Scheduler>`, timed operators declare `needs { Scheduler }` against `shareable service Scheduler` (`src/scheduler.blood`):
 
-```blood
+```rust
 pub shareable service Scheduler {
     fn now_ns() -> u64
     fn schedule_after(delay_ns: u64, task_id: u64) -> ScheduledHandle

@@ -24,7 +24,7 @@ Expose observable wrappers as the public surface of a service or ViewModel while
 
 For ergonomic pipelines, open a fluent `ListStream` or `CacheStream` via `source.stream()?` (`src/fluent.blood`), chain operators (`.filter_fn`, `.transform`, `.sort_fn`, `.sort_keyed_fn`, `.page`, `.virtualize`, `.limit_size_to`, `.distinct`), materialize with `.as_observable_list()` / `.as_observable_cache()`, and close the entire pipeline in one call via `ClosePipe`:
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn asc_i64(a: i64, b: i64) -> Ordering { a.cmp(b) }

@@ -11,7 +11,7 @@ Each recipe uses real BReactive APIs (`namespace breactive`, Blood `0.0.19`) wit
 
 Keep `SourceCache` as the canonical model, hold user inputs (`search`, `page`) in `Signal`s, and wire Layer A state machines (`CacheDynamicFilter`, `CacheKeyedSort`, `CachePage`) — reusing scratch buffers with zero steady-state allocations on updates (Trap 2).
 
-```blood
+```rust
 namespace breactive_docs_example
 
 @derive(Copy, Eq)
@@ -73,7 +73,7 @@ When a filter narrows the result set, reset `PageRequest.new(0, size)` because p
 
 Debounce raw keystrokes with `DebouncePipe` wired to `shareable service Scheduler`. In tests provide `ManualScheduler(clock.share_state())`; in production provide `TasksScheduler`.
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_debounced_search() fails { ReactiveError } {
@@ -112,7 +112,7 @@ Keep the selected key in a `Signal<Option<u64>>` and query `SourceCache.watch_op
 
 Incremental aggregates (`ListSumState`, `CacheSumState`, `CacheAvgState`, `CacheCountState`) run in O(1) per change using `Numeric` / `NumericAcc` (`src/numeric.blood`):
 
-```blood
+```rust
 namespace breactive_docs_example
 
 @derive(Copy, Eq)
@@ -153,7 +153,7 @@ Push aggregate outputs into `ComputedFromStream` to feed `Command.with_can_execu
 
 When a remote endpoint returns a full snapshot on every poll, call `SourceCache.edit_diff` (or `edit_diff_with` with a reused `CacheDiffWorkspace<K>` for zero steady-state allocations). Unchanged rows emit nothing and keep identity, selection, and scroll position.
 
-```blood
+```rust
 namespace breactive_docs_example
 
 @derive(Copy, Eq)
@@ -187,7 +187,7 @@ priv fn example_poll_diff() fails { CollectionError } {
 
 `AsyncCommand` (`src/command.blood`) supports `ExecutionPolicy.RejectConcurrent`, `ExecutionPolicy.CancelPrevious`, and `ExecutionPolicy.Concurrent`, backed by `std.tasks.CancelToken` (no executor future-drop magic needed):
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_async_command() needs { std.tasks.Tasks } fails { CommandError } {
@@ -214,7 +214,7 @@ Track per-field validity with `Computed1` or `Signal<bool>`, mirror field entrie
 
 Keep the last `3` events from an `EventBus<str>` using `ListValueAdapterState` with `ChangeSetAdapterOptions.limit(3)`:
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_bounded_feed() {

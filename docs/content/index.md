@@ -84,7 +84,7 @@ next:
 
 Use `AtomicSignal<T>` for lock-free thread-safe scalars (`u8`..`u64`, `i8`..`i64`, `bool`, `f32`, `f64`), `CellSignal<T>` for single-thread UI state (zero atomics, non-linear), or `Signal<T>` for arbitrary heap types. Chain `.derive*` and `.combine2*` directly on read handles, and pair linear handles with `defer` for leak-free cleanup.
 
-```blood
+```rust
 priv fn multiply(a: u64, b: u64) -> u64 { a * b }
 
 pub fn price_example() -> u64 fails { breactive.ReactiveError } {
@@ -111,7 +111,7 @@ More in [Signals and computed values](./docs/signals.md).
 
 A command's enablement is a `ReadSignal<bool>`, and its state is a closed `CommandState` enum (`Idle`, `Running`, `Succeeded`, `Failed(str)`, `Cancelled`).
 
-```blood
+```rust
 priv fn send_ok() -> Result<(), breactive.CommandError> { .Ok(()) }
 
 pub fn command_example() -> () fails { breactive.CommandError } {
@@ -138,7 +138,7 @@ More in [Commands and events](./docs/commands-events.md).
 
 Open a fluent `ListStream` or `CacheStream` with `.stream()?`, chain incremental operators, materialize into a view with `.as_observable_list()` / `.as_observable_cache()`, and tear down the entire pipeline in a single `.close()` call.
 
-```blood
+```rust
 priv fn is_passing(score: u64) -> bool { score >= 50 }
 priv fn descending(a: u64, b: u64) -> Ordering { b.cmp(a) }
 
@@ -172,7 +172,7 @@ More in [The collection model](./docs/collections-model.md) and [Sorting, paging
 
 Time-based operators depend on `shareable service Scheduler`. Provide `ManualScheduler` in tests to drive timers deterministically with zero sleeps.
 
-```blood
+```rust
 let clock: breactive.ManualClock = breactive.ManualClock.new()
 let state = clock.share_state()
 
@@ -197,7 +197,7 @@ More in [Testing reactive code](./docs/testing.md).
 
 Layer A state machines expose `apply_into` over reusable scratch `Vec` buffers (`@budget(max_heap_allocs: 0)`), and `shareable service Diagnostics default Diagnostics.Noop` lets you opt into `Diagnostics.Live` counters with zero compile-time feature flags.
 
-```blood
+```rust
 // Production uses Diagnostics.Noop by default (zero overhead).
 // Scope live telemetry counters only where needed:
 provide { breactive.Diagnostics.Live } {

@@ -44,7 +44,7 @@ Because Blood forbids storing capturing closures in structs, `Subscription` enco
 | `stop()` | Unsubscribes and marks inactive while retaining the struct. |
 | `dispose()` | Unsubscribes and consumes the linear `Effect<T>`. |
 
-```blood
+```rust
 pub fn auto_save_demo() {
     let document: Signal<str> = Signal.new<str>("draft")
     let changes: SignalChangeStream<str> = document.changes()
@@ -84,7 +84,7 @@ A `DisposeBag` is a thread-safe linear container that disposes all collected sub
 | `dispose()` | Disposes every stored subscription and marks the bag permanently disposed. Idempotent. |
 | `is_disposed()`, `len()`, `is_empty()` | State queries. |
 
-```blood
+```rust
 pub fn dispose_bag_demo() {
     let bag: DisposeBag = DisposeBag.new()
     let count: Shared<std.sync.CachePadded<Atomic<u64>>> =
@@ -121,7 +121,7 @@ Views come and go: tabs switch, dialogs open, rows scroll in and out. `ViewModel
 
 Unlike Rust `dXn.Reactive`, `breactive` intentionally omits storing captured `when_activated` closures inside `ViewModelActivator` (and omits the `ActivatableViewModel` trait). Instead, ViewModels pass inline setup closures to `activate_with` or `when_activated_scoped`, keeping the library free of boxed closures and `Arc<dyn Fn>`.
 
-```blood
+```rust
 pub fn activator_demo() -> () fails { ReactiveError } {
     let activator: ViewModelActivator = ViewModelActivator.new()
     let disposed_count: Shared<std.sync.CachePadded<Atomic<u64>>> =

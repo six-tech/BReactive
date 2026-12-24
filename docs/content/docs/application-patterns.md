@@ -46,7 +46,7 @@ Scalar graphs (`Signal`, `Computed1..3`, `EventBus`) fail with `ReactiveError`, 
 
 Because `SignalValueStream<T>` implements `ValuePipe<T>`, pass `signal.values()` directly into dynamic collection pipes such as `CacheFilterWithStatePipe` or `ListFilterWithStatePipe`, or read `signal.get()` and update Layer A state machines (`ListPage.set_request`, `CachePage.set_request`, `ListDynamicFilter.set_state`).
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_page_signal() fails { CollectionError } {
@@ -75,7 +75,7 @@ Because Blood closures are second-class and cannot be stored in struct fields, `
 
 To gate a command on a collection aggregate ("checkout is enabled when the cart is non-empty"), feed the output of `CacheIsEmptyPipe` into `ComputedFromStream<bool>` and hand `has_items.read_signal()` to `Command.with_can_execute`:
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn example_cart_command() fails { CollectionError } {
@@ -119,7 +119,7 @@ BReactive is UI-neutral and has zero host-toolkit dependencies (`caps: []`). A U
 2. **Marshal onto the UI thread.** Writers enqueue into lock-free/staging `DeliveryQueue<T>` mailboxes (`SourceList.connect()`, `SourceCache.connect()`, `Signal.values()`). The UI frame loop drains pending batches once per frame with a fast O(1) atomic `has_pending()` check (Trap 3) before touching any queue lock.
 3. **Apply changes incrementally.** Match each `ListChange` or `CacheChange` variant and apply updates in order (`apply_list_changes` and `apply_cache_clone_changes` illustrate exact application order).
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn drain_ui_frame(

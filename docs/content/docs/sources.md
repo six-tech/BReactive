@@ -22,7 +22,7 @@ Single-operation methods emit one batch each: `push`, `add_range`, `insert`, `in
 
 For multi-step atomic changes, use `edit` (or `edit_at_version`), which exposes `mut u: ListUpdater<T>` and publishes **one** `ChangeSet<ListChange<T>>`:
 
-```blood
+```rust
 pub fn list_edit_demo() -> () fails { CollectionError } {
     let items: SourceList<str> = SourceList.new<str>(["a", "b"])
     let batch: ChangeSet<ListChange<str>> = items.edit { mut u =>
@@ -64,7 +64,7 @@ Create with `SourceCache.new<K, T>()`. Unlike Rust `dXn.Reactive`, `SourceCache.
 
 Additional single operations: `remove_key`, `remove_keys`, `refresh_key`, `refresh_all`, `move_key`, `clear`, `load`, `edit_diff`, `edit_diff_by`, `edit_diff_with`, and atomic `edit` / `edit_at_version` yielding `mut u: CacheUpdater<K, T>`.
 
-```blood
+```rust
 @derive(Eq, Show)
 pub struct User {
     pub id: u64
@@ -109,7 +109,7 @@ When an external API returns a fresh snapshot rather than deltas, `edit_diff` (a
 | `watch_value(key)` | — | Yes | `CacheWatchValuePipe<K, T>` (latest value per batch) |
 | `watch_optional(key)` | — | Yes | `CacheWatchOptionalPipe<K, T>` (`Option<T>`, duplicates suppressed) |
 
-```blood
+```rust
 pub fn watch_optional_demo() -> () fails { CollectionError } {
     let settings: SourceCache<str, u64> = SourceCache.new<str, u64>()
     let _b1 = settings.add_or_update_key("volume", 7)?
@@ -133,7 +133,7 @@ Note that `breactive` deliberately omits `changes_rx()` (`rxrust`).
 
 `suspend_notifications()` returns a linear `ListNotificationSuspension<T>` or `CacheNotificationSuspension<K, T>` guard. While any guard is held, edits mutate state and advance versions immediately while holding back published batches. Calling `.resume()` on the final guard publishes **one** combined batch (`.close()` also releases the guard).
 
-```blood
+```rust
 pub fn suspend_demo() -> () fails { CollectionError } {
     let cache: SourceCache<u64, u64> = SourceCache.new<u64, u64>()
     let changes: CacheChangesPipe<u64, u64> = cache.changes()

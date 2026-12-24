@@ -28,7 +28,7 @@ Prefix cross-file assertion helpers in `tests/test_helpers.blood` with `assert_`
 
 `ChangeSet`, `ListChange`, and `CacheChange` derive `Eq` and `Show`, so `assert` prints concrete diffs on mismatch:
 
-```blood
+```rust
 namespace breactive_docs_example
 
 priv fn is_even_u64(n: u64) -> bool { n % 2 == 0 }
@@ -63,7 +63,7 @@ test "equality-aware signal and cache filter emit exact changes" {
 
 Timed operators (`BatchTimed`, `BufferInitial`, `BatchIf` with timeout, `CacheExpirePipe`, `ListExpirePipe`, `DebouncePipe`, `ThrottlePipe`, `SamplePipe`) consume `shareable service Scheduler`. Inject `ManualScheduler(clock.share_state())` so time never advances until `clock.advance_ns(delta_ns)` is called — zero `sleep` calls and zero flakiness:
 
-```blood
+```rust
 namespace breactive_docs_example
 
 test "buffer_initial coalesces startup burst on virtual clock" {
