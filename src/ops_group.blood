@@ -284,36 +284,25 @@ pub fn LiveCacheGroup.upsert_at<K: std.Clone + std.Eq + std.Hash, T: std.Clone, 
     version: u64,
     mut pending: Vec<CacheChange<K, T>>,
 ) {
-    let existing_idx: Option<u64> = g.order.index_of(key)
     let clamped: u64 = if target_index < g.order.len() { target_index } else { g.order.len() }
-    match existing_idx {
-        .Some(prev_idx) => {
-            let prev_item: Option<T> = g.items.get_cloned(key)
-            g.items.insert(key.clone(), item.clone())
+    match g.items.replace(key.clone(), item.clone()) {
+        .Some(prev) => {
+            let prev_idx: u64 = g.order.index_of(key) ?? clamped
             let final_idx: u64 = if prev_idx != clamped {
                 g.order.move_to(prev_idx, clamped)
             } else {
                 prev_idx
             }
-            if prev_item is .Some(prev) {
-                pending.push(.Update {
-                    key: move key,
-                    current: move item,
-                    previous: move prev,
-                    current_index: .Some(final_idx),
-                    previous_index: .Some(prev_idx),
-                })
-            } else {
-                pending.push(.Add {
-                    key: move key,
-                    current: move item,
-                    current_index: .Some(final_idx),
-                })
-            }
+            pending.push(.Update {
+                key: move key,
+                current: move item,
+                previous: move prev,
+                current_index: .Some(final_idx),
+                previous_index: .Some(prev_idx),
+            })
         }
         .None => {
             let final_idx: u64 = g.order.insert(clamped, key.clone())
-            g.items.insert(key.clone(), item.clone())
             pending.push(.Add {
                 key: move key,
                 current: move item,
@@ -600,6 +589,12 @@ priv struct CacheGroupEntry<T, GK> {
     group_key: GK
 }
 
+@derive(Copy)
+priv struct CacheGroupSlotRef<GK> {
+    group_key: GK
+    slot_idx: u64
+}
+
 priv struct CacheGroupSlot<K, T, GK> {
     occupied: bool
     group: LiveCacheGroup<K, T, GK>
@@ -611,7 +606,7 @@ priv struct CacheGroupSlot<K, T, GK> {
 /// Affine incremental live cache-grouping operator with reusable scratch Vec buffers (Trap 2).
 /// Steady-state updates within an existing group perform zero heap allocations via apply_into.
 pub struct CacheGroup<K, T, GK> {
-    priv entries: Map<K, CacheGroupEntry<T, GK>>
+    priv entries: Map<K, CacheGroupSlotRef<GK>>
     priv source_order: KeyOrder<K>
     priv group_map: Map<GK, u64>
     priv group_order: KeyOrder<GK>
@@ -628,7 +623,7 @@ pub struct CacheGroup<K, T, GK> {
 
 pub fn CacheGroup.new<K, T, GK>() -> CacheGroup<K, T, GK> {
     CacheGroup {
-        entries: Map.new<K, CacheGroupEntry<T, GK>>(),
+        entries: Map.new<K, CacheGroupSlotRef<GK>>(),
         source_order: KeyOrder.new<K>(),
         group_map: Map.new<GK, u64>(),
         group_order: KeyOrder.new<GK>(),
@@ -646,7 +641,7 @@ pub fn CacheGroup.new<K, T, GK>() -> CacheGroup<K, T, GK> {
 
 pub fn CacheGroup.with_capacity<K, T, GK>(cap: u64) -> CacheGroup<K, T, GK> {
     CacheGroup {
-        entries: Map.with_capacity<K, CacheGroupEntry<T, GK>>(cap),
+        entries: Map.with_capacity<K, CacheGroupSlotRef<GK>>(cap),
         source_order: KeyOrder.with_capacity<K>(cap),
         group_map: Map.with_capacity<GK, u64>(cap),
         group_order: KeyOrder.with_capacity<GK>(cap),
@@ -839,6 +834,9 @@ priv fn ops_group_finalize_empty<
     mut g: CacheGroup<K, T, GK>,
     mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
 ) {
+    if g.empty_candidates.is_empty() {
+        return
+    }
     for i in 0..g.empty_candidates.len() {
         let slot_idx: u64 = g.empty_candidates[i]
         if slot_idx >= g.slots.len() || !g.slots[slot_idx].occupied {
@@ -876,19 +874,30 @@ priv fn ops_group_place_source_key<K: std.Clone + std.Eq + std.Hash, T, GK>(
     mut g: CacheGroup<K, T, GK>,
     key: K,
     target_index: Option<u64>,
-) {
+) -> bool {
+    if target_index is .Some(idx) {
+        let ks: [K] = g.source_order.as_slice()
+        if idx < ks.len() && ks[idx] == key {
+            return true
+        }
+    }
     match (g.source_order.index_of(key), target_index) {
-        (.Some(_), .None) => {}
+        (.Some(_), .None) => true
         (.Some(prev), .Some(idx)) => {
             if prev != idx {
                 let _m: u64 = g.source_order.move_to(prev, idx)
+                false
+            } else {
+                true
             }
         }
         (.None, .Some(idx)) => {
             let _i: u64 = g.source_order.insert(idx, key.clone())
+            false
         }
         (.None, .None) => {
             let _p: u64 = g.source_order.push(key.clone())
+            false
         }
     }
 }
@@ -903,11 +912,12 @@ priv fn ops_group_add_entry_to_slot<
     item: T,
     group_key: GK,
     mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
-) {
+) -> u64 {
     let slot_idx: u64 = ops_group_get_or_create_slot(mut g, group_key, mut out_outer)
     let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, key)
     g.slots[slot_idx].group.upsert_at(key.clone(), item.clone(), pos, g.version, mut g.slots[slot_idx].pending)
     ops_group_mark_dirty(mut g, slot_idx)
+    slot_idx
 }
 
 priv fn ops_group_apply_upsert<
@@ -916,45 +926,68 @@ priv fn ops_group_apply_upsert<
     GK: std.Clone + std.Eq + std.Hash + std.Storable,
 >(
     mut g: CacheGroup<K, T, GK>,
-    key: K,
-    current: T,
+    move key: K,
+    move current: T,
     current_index: Option<u64>,
-    next_gk: GK,
+    move next_gk: GK,
     mut out_outer: Vec<CacheChange<GK, LiveCacheGroup<K, T, GK>>>,
 ) {
-    let kc: K = clone_detached(key)
-    let cur: T = clone_detached(current)
-    let gk_c: GK = clone_detached(next_gk)
-    ops_group_place_source_key(mut g, kc, current_index)
-    let same_group: bool = match g.entries.get_view(kc) {
-        .Some(entry) => entry.group_key == gk_c
-        .None => false
-    }
-    if !same_group {
-        let prev_gk: Option<GK> = match g.entries.get_cloned(kc) {
-            .Some(entry) => .Some(entry.group_key)
-            .None => .None
+    let order_unchanged: bool = ops_group_place_source_key(mut g, key, current_index)
+    let same_slot: Option<u64> = match g.entries.get_view(key) {
+        .Some(entry) => {
+            if entry.group_key == next_gk {
+                .Some(entry.slot_idx)
+            } else {
+                .None
+            }
         }
-        if prev_gk is .Some(old_gk) {
-            ops_group_remove_key_from_slot(mut g, kc, old_gk)
-        }
+        .None => .None
     }
-    g.entries.insert(kc.clone(), CacheGroupEntry { item: cur.clone(), group_key: gk_c.clone() })
-    if same_group {
-        if g.group_map.get_view(gk_c) is .Some(slot_idx_v) {
-            let slot_idx: u64 = slot_idx_v.to_owned()
-            let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, kc)
-            g.slots[slot_idx].group.upsert_at(
-                kc.clone(),
-                cur.clone(),
-                pos,
-                g.version,
-                mut g.slots[slot_idx].pending,
-            )
+    if same_slot is .Some(slot_idx) {
+        if order_unchanged {
+            if g.slots[slot_idx].group.items.replace(key.clone(), current.clone()) is .Some(prev) {
+                let prev_idx: Option<u64> = g.slots[slot_idx].group.order.index_of(key)
+                g.slots[slot_idx].pending.push(.Update {
+                    key: move key,
+                    current: move current,
+                    previous: move prev,
+                    current_index: prev_idx,
+                    previous_index: prev_idx,
+                })
+                if g.version > g.slots[slot_idx].group.version {
+                    g.slots[slot_idx].group.version = g.version
+                }
+                ops_group_mark_dirty(mut g, slot_idx)
+                return
+            }
+            let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, key)
+            let final_idx: u64 = g.slots[slot_idx].group.order.insert(pos, key.clone())
+            g.slots[slot_idx].pending.push(.Add {
+                key: move key,
+                current: move current,
+                current_index: .Some(final_idx),
+            })
+            if g.version > g.slots[slot_idx].group.version {
+                g.slots[slot_idx].group.version = g.version
+            }
             ops_group_mark_dirty(mut g, slot_idx)
+            return
         }
+        let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, key)
+        g.slots[slot_idx].group.upsert_at(
+            move key,
+            move current,
+            pos,
+            g.version,
+            mut g.slots[slot_idx].pending,
+        )
+        ops_group_mark_dirty(mut g, slot_idx)
     } else {
-        ops_group_add_entry_to_slot(mut g, kc, cur, gk_c, mut out_outer)
+        if g.entries.remove(key) is .Some(prev_entry) {
+            ops_group_remove_key_from_slot(mut g, key, prev_entry.group_key)
+        }
+        let slot_idx: u64 = ops_group_add_entry_to_slot(mut g, key, current, next_gk, mut out_outer)
+        g.entries.insert(move key, CacheGroupSlotRef { group_key: move next_gk, slot_idx })
     }
 }
 
@@ -972,33 +1005,25 @@ priv fn ops_group_apply_refresh<
     let kc: K = clone_detached(key)
     let cur: T = clone_detached(current)
     let gk_c: GK = clone_detached(next_gk)
-    let same_group: bool = match g.entries.get_view(kc) {
-        .Some(entry) => entry.group_key == gk_c
-        .None => false
+    let same_slot: Option<u64> = match g.entries.get_view(kc) {
+        .Some(entry) => if entry.group_key == gk_c { .Some(entry.slot_idx) } else { .None }
+        .None => .None
     }
-    if same_group {
-        g.entries.insert(kc.clone(), CacheGroupEntry { item: cur.clone(), group_key: gk_c.clone() })
-        if g.group_map.get_view(gk_c) is .Some(slot_idx_v) {
-            let slot_idx: u64 = slot_idx_v.to_owned()
-            g.slots[slot_idx].group.refresh_item(
-                kc.clone(),
-                cur.clone(),
-                g.version,
-                mut g.slots[slot_idx].pending,
-            )
-            ops_group_mark_dirty(mut g, slot_idx)
-        }
+    if same_slot is .Some(slot_idx) {
+        g.slots[slot_idx].group.refresh_item(
+            move kc,
+            move cur,
+            g.version,
+            mut g.slots[slot_idx].pending,
+        )
+        ops_group_mark_dirty(mut g, slot_idx)
     } else {
-        let prev_gk: Option<GK> = match g.entries.get_cloned(kc) {
-            .Some(entry) => .Some(entry.group_key)
-            .None => .None
+        if g.entries.remove(kc) is .Some(prev_entry) {
+            ops_group_remove_key_from_slot(mut g, kc, prev_entry.group_key)
         }
-        if prev_gk is .Some(old_gk) {
-            ops_group_remove_key_from_slot(mut g, kc, old_gk)
-        }
-        ops_group_place_source_key(mut g, kc, .None)
-        g.entries.insert(kc.clone(), CacheGroupEntry { item: cur.clone(), group_key: gk_c.clone() })
-        ops_group_add_entry_to_slot(mut g, kc, cur, gk_c, mut out_outer)
+        let _ou: bool = ops_group_place_source_key(mut g, kc, .None)
+        let slot_idx: u64 = ops_group_add_entry_to_slot(mut g, kc, cur, gk_c, mut out_outer)
+        g.entries.insert(move kc, CacheGroupSlotRef { group_key: move gk_c, slot_idx })
     }
 }
 
@@ -1017,35 +1042,27 @@ priv fn ops_group_apply_move<
     let kc: K = clone_detached(key)
     let cur: T = clone_detached(current)
     let gk_c: GK = clone_detached(next_gk)
-    ops_group_place_source_key(mut g, kc, .Some(current_index))
-    let same_group: bool = match g.entries.get_view(kc) {
-        .Some(entry) => entry.group_key == gk_c
-        .None => false
+    let _ou: bool = ops_group_place_source_key(mut g, kc, .Some(current_index))
+    let same_slot: Option<u64> = match g.entries.get_view(kc) {
+        .Some(entry) => if entry.group_key == gk_c { .Some(entry.slot_idx) } else { .None }
+        .None => .None
     }
-    if same_group {
-        g.entries.insert(kc.clone(), CacheGroupEntry { item: cur.clone(), group_key: gk_c.clone() })
-        if g.group_map.get_view(gk_c) is .Some(slot_idx_v) {
-            let slot_idx: u64 = slot_idx_v.to_owned()
-            let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, kc)
-            g.slots[slot_idx].group.move_item(
-                kc.clone(),
-                cur.clone(),
-                pos,
-                g.version,
-                mut g.slots[slot_idx].pending,
-            )
-            ops_group_mark_dirty(mut g, slot_idx)
-        }
+    if same_slot is .Some(slot_idx) {
+        let pos: u64 = ops_group_member_position(g.slots[slot_idx].group.order, g.source_order, kc)
+        g.slots[slot_idx].group.move_item(
+            move kc,
+            move cur,
+            pos,
+            g.version,
+            mut g.slots[slot_idx].pending,
+        )
+        ops_group_mark_dirty(mut g, slot_idx)
     } else {
-        let prev_gk: Option<GK> = match g.entries.get_cloned(kc) {
-            .Some(entry) => .Some(entry.group_key)
-            .None => .None
+        if g.entries.remove(kc) is .Some(prev_entry) {
+            ops_group_remove_key_from_slot(mut g, kc, prev_entry.group_key)
         }
-        if prev_gk is .Some(old_gk) {
-            ops_group_remove_key_from_slot(mut g, kc, old_gk)
-        }
-        g.entries.insert(kc.clone(), CacheGroupEntry { item: cur.clone(), group_key: gk_c.clone() })
-        ops_group_add_entry_to_slot(mut g, kc, cur, gk_c, mut out_outer)
+        let slot_idx: u64 = ops_group_add_entry_to_slot(mut g, kc, cur, gk_c, mut out_outer)
+        g.entries.insert(move kc, CacheGroupSlotRef { group_key: move gk_c, slot_idx })
     }
 }
 
@@ -1101,11 +1118,11 @@ priv fn ops_group_apply_selector<
         match change {
             .Add { key, current, current_index } => {
                 let next_gk: GK = clone_detached(KeySelector.key(selector, current))
-                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+                ops_group_apply_upsert(mut g, move key, move current, current_index, move next_gk, mut out_outer)
             }
             .Update { key, current, current_index, .. } => {
                 let next_gk: GK = clone_detached(KeySelector.key(selector, current))
-                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+                ops_group_apply_upsert(mut g, move key, move current, current_index, move next_gk, mut out_outer)
             }
             .Refresh { key, current, .. } => {
                 let next_gk: GK = clone_detached(KeySelector.key(selector, current))
@@ -1148,11 +1165,11 @@ pub fn CacheGroup.apply_with_key_into<
         match change {
             .Add { key, current, current_index } => {
                 let next_gk: GK = clone_detached(key_fn(current, key))
-                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+                ops_group_apply_upsert(mut g, move key, move current, current_index, move next_gk, mut out_outer)
             }
             .Update { key, current, current_index, .. } => {
                 let next_gk: GK = clone_detached(key_fn(current, key))
-                ops_group_apply_upsert(mut g, key, current, current_index, next_gk, mut out_outer)
+                ops_group_apply_upsert(mut g, move key, move current, current_index, move next_gk, mut out_outer)
             }
             .Refresh { key, current, .. } => {
                 let next_gk: GK = clone_detached(key_fn(current, key))
@@ -1238,30 +1255,21 @@ pub fn CacheGroup.regroup_all_with_key<
     let migrated: bool = false
     for i in 0..g.regroup_keys.len() {
         let key: K = g.regroup_keys[i].clone()
-        let cur_item: Option<T> = match g.entries.get_cloned(key) {
-            .Some(entry) => .Some(entry.item)
-            .None => .None
-        }
-        let prev_gk: Option<GK> = match g.entries.get_cloned(key) {
-            .Some(entry) => .Some(entry.group_key)
-            .None => .None
-        }
-        if cur_item is .Some(item) {
-            let next_gk: GK = clone_detached(key_fn(item, key))
-            let same: bool = match prev_gk {
-                .Some(pgk) => pgk == next_gk
-                .None => false
-            }
-            if !same {
-                if !migrated {
-                    g.version += 1
-                    migrated = true
+        let prev_entry_opt: Option<CacheGroupSlotRef<GK>> = g.entries.get_cloned(key)
+        if prev_entry_opt is .Some(prev_entry) {
+            let cur_item: Option<T> = g.slots[prev_entry.slot_idx].group.items.get_cloned(key)
+            if cur_item is .Some(item) {
+                let next_gk: GK = clone_detached(key_fn(item, key))
+                let same: bool = prev_entry.group_key == next_gk
+                if !same {
+                    if !migrated {
+                        g.version += 1
+                        migrated = true
+                    }
+                    ops_group_remove_key_from_slot(mut g, key, prev_entry.group_key)
+                    let slot_idx: u64 = ops_group_add_entry_to_slot(mut g, key, item, next_gk, mut out)
+                    g.entries.insert(key.clone(), CacheGroupSlotRef { group_key: move next_gk, slot_idx })
                 }
-                if prev_gk is .Some(old_gk) {
-                    ops_group_remove_key_from_slot(mut g, key, old_gk)
-                }
-                g.entries.insert(key.clone(), CacheGroupEntry { item: item.clone(), group_key: next_gk.clone() })
-                ops_group_add_entry_to_slot(mut g, key, item, next_gk, mut out)
             }
         }
     }

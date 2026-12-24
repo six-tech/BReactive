@@ -483,9 +483,6 @@ priv fn push_after_fast_full<T: std.Clone + std.Portable>(q: DeliveryQueue<T>, m
 /// with zero Mutex lock and zero clones. When N > 1 subscribers are active, clones for
 /// subscribers 0..N-1 and moves into subscriber N-1.
 pub fn DeliveryQueue.push<T: std.Clone + std.Portable>(q: DeliveryQueue<T>, move item: T) {
-    if q.active_subs.with({ p => p.value.load(.Acquire) }) == 0 {
-        return
-    }
     if (q.meta.with({ p => p.value.load(.Relaxed) }) & DELIVERY_FAST_BIT) != 0 {
         let prev: u64 = q.meta.with { p => p.value.fetch_add(DELIVERY_IN_FLIGHT_UNIT + 1, .AcqRel) }
         if (prev & DELIVERY_FAST_BIT) != 0 {
@@ -515,9 +512,6 @@ pub fn DeliveryQueue.push<T: std.Clone + std.Portable>(q: DeliveryQueue<T>, move
 /// Single-subscriber push for non-Clone values: moves item directly without any Clone bound.
 /// Returns false if no subscriber is active, or fails Contended if more than 1 subscriber is active.
 pub fn DeliveryQueue.push_single<T: std.Portable>(q: DeliveryQueue<T>, move item: T) -> bool fails { CollectionError } {
-    if q.active_subs.with({ p => p.value.load(.Acquire) }) == 0 {
-        return false
-    }
     if (q.meta.with({ p => p.value.load(.Relaxed) }) & DELIVERY_FAST_BIT) != 0 {
         let prev: u64 = q.meta.with { p => p.value.fetch_add(DELIVERY_IN_FLIGHT_UNIT + 1, .AcqRel) }
         if (prev & DELIVERY_FAST_BIT) != 0 {
@@ -568,7 +562,12 @@ pub fn DeliveryMailbox.is_alive<T: std.Portable>(m: DeliveryMailbox<T>) -> bool 
 
 /// Returns a non-generic Subscription handle that unsubscribes this mailbox idempotently when disposed.
 pub fn DeliveryMailbox.unsubscribe_handle<T: std.Portable>(m: DeliveryMailbox<T>) -> Subscription {
-    Subscription.from_unsub_flag(m.alive.share(), .Some(m.active_subs.share()))
+    let meta_opt: Option<Shared<std.sync.CachePadded<Atomic<u64>>>> = if m.is_fast_slot {
+        .Some(m.pushed.share())
+    } else {
+        .None
+    }
+    subscription_from_unsub_flag_with_meta(m.alive.share(), .Some(m.active_subs.share()), move meta_opt)
 }
 
 /// O(1) lock-free check whether this subscriber has queued items (Trap 3).
@@ -597,30 +596,36 @@ priv fn mailbox_inc_popped<T: std.Portable>(m: DeliveryMailbox<T>, delta: u64) {
     }
 }
 
+@cold
+priv fn mailbox_pop_overflow<T: std.Portable>(m: DeliveryMailbox<T>) -> Option<T> {
+    if m.overflow_count.with({ p => p.value.load(.Acquire) }) == 0 {
+        return .None
+    }
+    match m.overflow.try_recv() {
+        .Ok(val) => {
+            let _oc: u64 = m.overflow_count.with { p => p.value.fetch_sub(1, .Release) }
+            mailbox_inc_popped(m, 1)
+            .Some(move val)
+        }
+        .Err(_) => .None
+    }
+}
+
 /// Pops the oldest queued item for this subscriber in FIFO order, returning None if empty or unsubscribed.
 /// Lock-free relative to producers; single-consumer popped counter uses plain Release store (zero RMW).
 pub fn DeliveryMailbox.pop<T: std.Portable>(m: DeliveryMailbox<T>) -> Option<T> {
-    if !m.is_alive() {
+    if !m.alive.with({ p => p.value.load(.Relaxed) }) {
         return .None
     }
     match m.ring.try_recv() {
         .Ok(val) => {
-            mailbox_inc_popped(m, 1)
+            m.popped.with { p =>
+                let cur: u64 = p.value.load(.Relaxed)
+                p.value.store(cur.wrapping_add(1), .Release)
+            }
             .Some(move val)
         }
-        .Err(_) => {
-            if m.overflow_count.with({ p => p.value.load(.Acquire) }) == 0 {
-                return .None
-            }
-            match m.overflow.try_recv() {
-                .Ok(val) => {
-                    let _oc: u64 = m.overflow_count.with { p => p.value.fetch_sub(1, .Release) }
-                    mailbox_inc_popped(m, 1)
-                    .Some(move val)
-                }
-                .Err(_) => .None
-            }
-        }
+        .Err(_) => mailbox_pop_overflow(m)
     }
 }
 

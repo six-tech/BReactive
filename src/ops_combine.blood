@@ -191,29 +191,26 @@ priv fn ops_combine_reconcile_cache_key<K: std.Clone + std.Eq + std.Hash, T: std
     refresh: bool,
     mut out: Vec<CacheChange<K, T>>,
 ) {
-    let had_prev: bool = result_items.contains(key)
     let matches: bool = ops_combine_cache_matches_key(operator, sources, key)
     if matches {
-        if refresh && preferred is .None && had_prev {
+        if refresh && preferred is .None {
             if result_items.get_cloned(key) is .Some(cur) {
                 let idx: Option<u64> = result_order.index_of(key)
                 out.push(.Refresh { key: key.clone(), current: move cur, current_index: idx })
+                return
             }
+        }
+        let cur_opt: Option<T> = match move preferred {
+            .Some(v) => .Some(move v)
+            .None => ops_combine_cache_first_value(sources, key)
+        }
+        let .Some(cur) = cur_opt else {
             return
         }
-        let .Some(cur) = ops_combine_cache_pick_value(operator, sources, key, move preferred) else {
-            return
-        }
-        if had_prev {
-            let idx: Option<u64> = result_order.index_of(key)
-            let differs: bool = match result_items.get_view(key) {
-                .Some(prev_v) => prev_v != cur
-                .None => true
-            }
-            if differs {
-                let prev_opt: Option<T> = result_items.get_cloned(key)
-                result_items.insert(key.clone(), cur.clone())
-                if prev_opt is .Some(prev) {
+        match result_items.replace(key.clone(), cur.clone()) {
+            .Some(prev) => {
+                if prev != cur {
+                    let idx: Option<u64> = result_order.index_of(key)
                     out.push(.Update {
                         key: key.clone(),
                         current: move cur,
@@ -221,20 +218,19 @@ priv fn ops_combine_reconcile_cache_key<K: std.Clone + std.Eq + std.Hash, T: std
                         current_index: idx,
                         previous_index: idx,
                     })
+                } else if refresh {
+                    let idx: Option<u64> = result_order.index_of(key)
+                    out.push(.Refresh { key: key.clone(), current: move cur, current_index: idx })
                 }
-            } else if refresh {
-                out.push(.Refresh { key: key.clone(), current: move cur, current_index: idx })
             }
-        } else {
-            let idx: u64 = result_order.push(key.clone())
-            result_items.insert(key.clone(), cur.clone())
-            out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+            .None => {
+                let idx: u64 = result_order.push(key.clone())
+                out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+            }
         }
-    } else if had_prev {
+    } else if result_items.remove(key) is .Some(prev) {
         let prev_idx: Option<u64> = result_order.remove(key)
-        if result_items.remove(key) is .Some(prev) {
-            out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
-        }
+        out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
     }
 }
 
@@ -429,6 +425,60 @@ pub fn CacheCombiner.apply_source_into<K: std.Clone + std.Eq + std.Hash, T: std.
     if batch.version > c.version {
         c.version = batch.version
     }
+    if batch.changes.len() == 1 {
+        let handled: bool = match batch.changes[0] {
+            .Add { key, current, .. } | .Update { key, current, .. } | .Move { key, current, .. } => {
+                let k: K = key.clone()
+                let pref: T = current.clone()
+                apply_cache_changes(mut c.sources[source_idx].items, mut c.sources[source_idx].order, batch.changes.view_of())
+                ops_combine_reconcile_cache_key(
+                    c.operator,
+                    c.sources.view_of(),
+                    mut c.result_items,
+                    mut c.result_order,
+                    k,
+                    .Some(move pref),
+                    false,
+                    mut out,
+                )
+                true
+            }
+            .Refresh { key, .. } => {
+                let k: K = key.clone()
+                apply_cache_changes(mut c.sources[source_idx].items, mut c.sources[source_idx].order, batch.changes.view_of())
+                ops_combine_reconcile_cache_key(
+                    c.operator,
+                    c.sources.view_of(),
+                    mut c.result_items,
+                    mut c.result_order,
+                    k,
+                    .None,
+                    true,
+                    mut out,
+                )
+                true
+            }
+            .Remove { key, .. } => {
+                let k: K = key.clone()
+                apply_cache_changes(mut c.sources[source_idx].items, mut c.sources[source_idx].order, batch.changes.view_of())
+                ops_combine_reconcile_cache_key(
+                    c.operator,
+                    c.sources.view_of(),
+                    mut c.result_items,
+                    mut c.result_order,
+                    k,
+                    .None,
+                    false,
+                    mut out,
+                )
+                true
+            }
+            .Clear { .. } => false
+        }
+        if handled {
+            return out.len() - start_len
+        }
+    }
     ops_combine_collect_cache_keys_into(
         mut c.sources,
         source_idx,
@@ -463,7 +513,7 @@ pub fn CacheCombiner.apply_source<K: std.Clone + std.Eq + std.Hash, T: std.Clone
     batch: ChangeSet<CacheChange<K, T>>,
 ) -> ChangeSet<CacheChange<K, T>> {
     let ver: u64 = batch.version
-    let out: Vec<CacheChange<K, T>> = []
+    let out: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len())
     let _n: u64 = c.apply_source_into(source_idx, batch, mut out)
     ChangeSet.new(move out, ver)
 }

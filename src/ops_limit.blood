@@ -114,10 +114,23 @@ priv fn WriteOrder.take_oldest<I: std.Clone + std.Eq + std.Hash>(
     limit: u64,
     mut out: Vec<I>,
 ) {
-    let entries: Vec<WriteSeqEntry<I>> = []
-    wo.take_oldest_with_seq(limit, mut entries)
-    for entry in move entries {
-        out.push(move entry.id)
+    loop {
+        if wo.sequences.len() <= limit {
+            break
+        }
+        match wo.queue.pop_front() {
+            .Some(entry) => {
+                let is_live: bool = match wo.sequences.get_view(entry.id) {
+                    .Some(cur) => cur == entry.seq
+                    .None => false
+                }
+                if is_live {
+                    let _rm: Option<u64> = wo.sequences.remove(entry.id)
+                    out.push(move entry.id)
+                }
+            }
+            .None => break
+        }
     }
 }
 
@@ -155,24 +168,30 @@ priv fn insert_limit_vec<T>(mut vec: Vec<T>, index: u64, move item: T) {
 // Layer A: Stream CacheLimit<K, T> (uses KeyOrder<K>, zero linear scans)
 // ============================================================================
 
+@derive(Copy)
+priv struct CacheLimitEntry<T> {
+    seq: u64
+    value: T
+}
+
 /// Incremental cache stream limiter keeping the `size` most recently added or updated keys.
-/// Uses KeyOrder<K> for O(1) output-index tracking and VecDeque for O(1) FIFO eviction.
+/// Unifies value storage and FIFO sequence tracking in a single Map<K, CacheLimitEntry<T>>.
 pub struct CacheLimit<K, T> {
     priv max_size: u64
-    priv items: Map<K, T>
-    priv order: WriteOrder<K>
+    priv entries: Map<K, CacheLimitEntry<T>>
+    priv queue: std.VecDeque<WriteSeqEntry<K>>
+    priv next_seq: u64
     priv positions: KeyOrder<K>
-    priv evicted_keys_buf: Vec<K>
 }
 
 pub fn CacheLimit.new<K, T>(max_size: u64) -> CacheLimit<K, T> {
     assert max_size > 0
     CacheLimit {
         max_size,
-        items: Map.new<K, T>(),
-        order: WriteOrder.new<K>(),
+        entries: Map.new<K, CacheLimitEntry<T>>(),
+        queue: std.VecDeque.new<WriteSeqEntry<K>>(),
+        next_seq: 0,
         positions: KeyOrder.new<K>(),
-        evicted_keys_buf: [],
     }
 }
 
@@ -188,54 +207,87 @@ pub fn CacheLimit.keys<K, T>(s: CacheLimit<K, T>) -> [K] from { s } {
     s.positions.as_slice()
 }
 
+priv fn cache_limit_compact_queue<K: std.Clone + std.Eq + std.Hash, T>(mut s: CacheLimit<K, T>) {
+    let live: u64 = s.entries.len()
+    if s.queue.len() <= live * 2 + 64 {
+        return
+    }
+    let kept: std.VecDeque<WriteSeqEntry<K>> = std.VecDeque.with_capacity<WriteSeqEntry<K>>(live + 16)
+    loop {
+        match s.queue.pop_front() {
+            .Some(entry) => {
+                if s.entries.get_view(entry.id) is .Some(cur) {
+                    if cur.seq == entry.seq {
+                        kept.push_back(move entry)
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    s.queue = move kept
+}
+
 priv fn cache_limit_evict<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
     mut s: CacheLimit<K, T>,
     mut output: Vec<CacheChange<K, T>>,
     mut expired: Vec<CacheEntry<K, T>>,
+    record_expired: bool,
 ) from {} {
-    s.evicted_keys_buf.clear()
-    s.order.take_oldest(s.max_size, mut s.evicted_keys_buf)
-    for k in s.evicted_keys_buf {
-        if s.positions.remove(k) is .Some(pos) {
-            if s.items.remove(k) is .Some(prev) {
-                expired.push(CacheEntry.new(k.clone(), prev.clone()))
-                output.push(.Remove {
-                    key: k.clone(),
-                    previous: move prev,
-                    previous_index: .Some(pos),
-                })
+    loop {
+        if s.entries.len() <= s.max_size {
+            break
+        }
+        match s.queue.pop_front() {
+            .Some(entry) => {
+                let is_live: bool = match s.entries.get_view(entry.id) {
+                    .Some(cur) => cur.seq == entry.seq
+                    .None => false
+                }
+                if is_live {
+                    if s.entries.remove(entry.id) is .Some(removed) {
+                        if s.positions.remove(entry.id) is .Some(pos) {
+                            if record_expired {
+                                expired.push(CacheEntry.new(entry.id.clone(), removed.value.clone()))
+                            }
+                            output.push(.Remove {
+                                key: move entry.id,
+                                previous: move removed.value,
+                                previous_index: .Some(pos),
+                            })
+                        }
+                    }
+                }
             }
+            .None => break
         }
     }
-    s.evicted_keys_buf.clear()
 }
 
-/// Applies a batch incrementally, collecting both forwarded changes and evicted entries.
-pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+priv fn cache_limit_apply_core<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut s: CacheLimit<K, T>,
     batch: ChangeSet<CacheChange<K, T>>,
-) -> (Option<ChangeSet<CacheChange<K, T>>>, Vec<CacheEntry<K, T>>) {
-    let output: Vec<CacheChange<K, T>> = []
-    let expired: Vec<CacheEntry<K, T>> = []
+    mut expired: Vec<CacheEntry<K, T>>,
+    record_expired: bool,
+) -> Option<ChangeSet<CacheChange<K, T>>> {
+    let output: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len() + 1)
     for change in batch.changes {
         match change {
             .Add { key, current, current_index } => {
-                s.order.record(key.clone())
-                match s.positions.index_of(key) {
-                    .Some(prev_idx) => {
+                s.next_seq = std.u64.saturating_add(s.next_seq, 1)
+                let seq: u64 = s.next_seq
+                s.queue.push_back(WriteSeqEntry { seq, id: key.clone() })
+                match s.entries.replace(key.clone(), CacheLimitEntry { seq, value: current.clone() }) {
+                    .Some(old_e) => {
+                        let prev_idx: u64 = s.positions.index_of(key) ?? s.positions.len()
                         let dst: u64 = match current_index {
-                            .Some(ci) => s.positions.move_to(prev_idx, ci)
-                            .None => prev_idx
+                            .Some(ci) if ci != prev_idx => s.positions.move_to(prev_idx, ci)
+                            _ => prev_idx
                         }
-                        let prev_val: T = match s.items.remove(key) {
-                            .Some(old_v) => move old_v
-                            .None => current.clone()
-                        }
-                        s.items.insert(key.clone(), current.clone())
                         output.push(.Update {
                             key: key.clone(),
                             current: current.clone(),
-                            previous: move prev_val,
+                            previous: move old_e.value,
                             current_index: .Some(dst),
                             previous_index: .Some(prev_idx),
                         })
@@ -243,33 +295,31 @@ pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Stor
                     .None => {
                         let target: u64 = current_index ?? s.positions.len()
                         let dst: u64 = s.positions.insert(target, key.clone())
-                        s.items.insert(key.clone(), current.clone())
                         output.push(.Add {
                             key: key.clone(),
                             current: current.clone(),
                             current_index: .Some(dst),
                         })
-                        cache_limit_evict(mut s, mut output, mut expired)
+                        cache_limit_evict(mut s, mut output, mut expired, record_expired)
                     }
                 }
+                cache_limit_compact_queue(mut s)
             }
             .Update { key, current, current_index, .. } => {
-                s.order.record(key.clone())
-                match s.positions.index_of(key) {
-                    .Some(prev_idx) => {
+                s.next_seq = std.u64.saturating_add(s.next_seq, 1)
+                let seq: u64 = s.next_seq
+                s.queue.push_back(WriteSeqEntry { seq, id: key.clone() })
+                match s.entries.replace(key.clone(), CacheLimitEntry { seq, value: current.clone() }) {
+                    .Some(old_e) => {
+                        let prev_idx: u64 = s.positions.index_of(key) ?? s.positions.len()
                         let dst: u64 = match current_index {
-                            .Some(ci) => s.positions.move_to(prev_idx, ci)
-                            .None => prev_idx
+                            .Some(ci) if ci != prev_idx => s.positions.move_to(prev_idx, ci)
+                            _ => prev_idx
                         }
-                        let prev_val: T = match s.items.remove(key) {
-                            .Some(old_v) => move old_v
-                            .None => current.clone()
-                        }
-                        s.items.insert(key.clone(), current.clone())
                         output.push(.Update {
                             key: key.clone(),
                             current: current.clone(),
-                            previous: move prev_val,
+                            previous: move old_e.value,
                             current_index: .Some(dst),
                             previous_index: .Some(prev_idx),
                         })
@@ -277,19 +327,20 @@ pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Stor
                     .None => {
                         let target: u64 = current_index ?? s.positions.len()
                         let dst: u64 = s.positions.insert(target, key.clone())
-                        s.items.insert(key.clone(), current.clone())
                         output.push(.Add {
                             key: key.clone(),
                             current: current.clone(),
                             current_index: .Some(dst),
                         })
-                        cache_limit_evict(mut s, mut output, mut expired)
+                        cache_limit_evict(mut s, mut output, mut expired, record_expired)
                     }
                 }
+                cache_limit_compact_queue(mut s)
             }
             .Refresh { key, current, .. } => {
-                if s.items.contains(key) {
-                    s.items.insert(key.clone(), current.clone())
+                if s.entries.get_view(key) is .Some(cur_e) {
+                    let keep_seq: u64 = cur_e.seq
+                    s.entries.insert(key.clone(), CacheLimitEntry { seq: keep_seq, value: current.clone() })
                     output.push(.Refresh {
                         key: key.clone(),
                         current: current.clone(),
@@ -300,7 +351,10 @@ pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Stor
             .Move { key, current, current_index, .. } => {
                 if s.positions.index_of(key) is .Some(prev_idx) {
                     let dst: u64 = s.positions.move_to(prev_idx, current_index)
-                    s.items.insert(key.clone(), current.clone())
+                    if s.entries.get_view(key) is .Some(cur_e) {
+                        let keep_seq: u64 = cur_e.seq
+                        s.entries.insert(key.clone(), CacheLimitEntry { seq: keep_seq, value: current.clone() })
+                    }
                     if dst != prev_idx {
                         output.push(.Move {
                             key: key.clone(),
@@ -313,11 +367,10 @@ pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Stor
             }
             .Remove { key, .. } => {
                 if s.positions.remove(key) is .Some(pos) {
-                    s.order.remove(key)
-                    if s.items.remove(key) is .Some(prev) {
+                    if s.entries.remove(key) is .Some(removed) {
                         output.push(.Remove {
                             key: key.clone(),
-                            previous: move prev,
+                            previous: move removed.value,
                             previous_index: .Some(pos),
                         })
                     }
@@ -325,29 +378,28 @@ pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Stor
             }
             .Clear { previous } => {
                 if previous.is_empty() {
-                    let cleared: Vec<CacheEntry<K, T>> = []
+                    let cleared: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(s.positions.len())
                     let n: u64 = s.positions.len()
                     for i in 0..n {
                         if s.positions.get_view(i) is .Some(kv) {
                             let owned_k: K = clone_detached(kv)
-                            if s.items.remove(owned_k) is .Some(val) {
-                                cleared.push(CacheEntry.new(move owned_k, move val))
+                            if s.entries.remove(owned_k) is .Some(removed) {
+                                cleared.push(CacheEntry.new(move owned_k, move removed.value))
                             }
                         }
                     }
                     s.positions.clear()
-                    s.items.clear()
-                    s.order.clear()
+                    s.entries.clear()
+                    s.queue.clear()
                     if !cleared.is_empty() {
                         output.push(.Clear { previous: move cleared })
                     }
                 } else {
-                    let cleared: Vec<CacheEntry<K, T>> = []
+                    let cleared: Vec<CacheEntry<K, T>> = Vec.with_capacity<CacheEntry<K, T>>(previous.len())
                     for entry in previous {
                         if s.positions.remove(entry.key) is .Some(_pos) {
-                            s.order.remove(entry.key)
-                            if s.items.remove(entry.key) is .Some(val) {
-                                cleared.push(CacheEntry.new(entry.key.clone(), move val))
+                            if s.entries.remove(entry.key) is .Some(removed) {
+                                cleared.push(CacheEntry.new(entry.key.clone(), move removed.value))
                             }
                         }
                     }
@@ -358,20 +410,29 @@ pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Stor
             }
         }
     }
-    let out_batch: Option<ChangeSet<CacheChange<K, T>>> = if output.is_empty() {
+    if output.is_empty() {
         .None
     } else {
         .Some(ChangeSet.new(move output, batch.version))
     }
-    (move out_batch, move expired)
+}
+
+/// Applies a batch incrementally, collecting both forwarded changes and evicted entries.
+pub fn CacheLimit.apply_with_expired<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
+    mut s: CacheLimit<K, T>,
+    batch: ChangeSet<CacheChange<K, T>>,
+) -> (Option<ChangeSet<CacheChange<K, T>>>, Vec<CacheEntry<K, T>>) {
+    let expired: Vec<CacheEntry<K, T>> = []
+    let out_opt: Option<ChangeSet<CacheChange<K, T>>> = cache_limit_apply_core(mut s, batch, mut expired, true)
+    (move out_opt, move expired)
 }
 
 pub fn CacheLimit.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut s: CacheLimit<K, T>,
     batch: ChangeSet<CacheChange<K, T>>,
 ) -> Option<ChangeSet<CacheChange<K, T>>> {
-    let (out_opt, _expired) = s.apply_with_expired(batch)
-    move out_opt
+    let expired: Vec<CacheEntry<K, T>> = []
+    cache_limit_apply_core(mut s, batch, mut expired, false)
 }
 
 // ============================================================================

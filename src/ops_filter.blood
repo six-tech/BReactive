@@ -627,16 +627,19 @@ priv fn op_filter_cache_apply_change<K: std.Clone + std.Eq + std.Hash + std.Stor
         }
         .Update { key, current, current_index, .. } => {
             let prev_filt_idx: Option<u64> = st.filtered_order.index_of(key)
-            let prev_filt_opt: Option<T> = st.filtered.get_cloned(key)
-            let had_prev: bool = prev_filt_opt.is_some()
             st.items.insert(key.clone(), current.clone())
             let order_unchanged: bool = match current_index {
                 .Some(idx) => {
-                    match st.order.index_of(key) {
-                        .Some(cur_idx) if cur_idx == idx => true
-                        _ => {
-                            op_filter_insert_cache_key(mut st.order, key.clone(), .Some(idx))
-                            false
+                    let ks: [K] = st.order.as_slice()
+                    if idx < ks.len() && ks[idx] == key {
+                        true
+                    } else {
+                        match st.order.index_of(key) {
+                            .Some(cur_idx) if cur_idx == idx => true
+                            _ => {
+                                op_filter_insert_cache_key(mut st.order, key.clone(), .Some(idx))
+                                false
+                            }
                         }
                     }
                 }
@@ -650,47 +653,48 @@ priv fn op_filter_cache_apply_change<K: std.Clone + std.Eq + std.Hash + std.Stor
                 }
             }
             let inc: bool = pred(current)
-            if had_prev && inc {
-                let next_idx: Option<u64> = if order_unchanged && prev_filt_idx.is_some() {
-                    prev_filt_idx
-                } else {
-                    let ni_opt: Option<u64> = op_filter_visible_index_for_key(st.order, st.filtered.len(), st.filtered_order, key)
-                    if ni_opt is .Some(ni) {
-                        if prev_filt_idx != .Some(ni) {
-                            op_filter_move_cache_key(mut st.filtered_order, key, ni)
+            if inc {
+                let prev_filt_len: u64 = st.filtered.len()
+                match st.filtered.replace(key.clone(), current.clone()) {
+                    .Some(pf) => {
+                        let next_idx: Option<u64> = if order_unchanged && prev_filt_idx.is_some() {
+                            prev_filt_idx
+                        } else {
+                            let ni_opt: Option<u64> = op_filter_visible_index_for_key(st.order, prev_filt_len, st.filtered_order, key)
+                            if ni_opt is .Some(ni) {
+                                if prev_filt_idx != .Some(ni) {
+                                    op_filter_move_cache_key(mut st.filtered_order, key, ni)
+                                }
+                            }
+                            ni_opt
                         }
+                        st.scratch.push(.Update {
+                            key: key.clone(),
+                            current: current.clone(),
+                            previous: move pf,
+                            current_index: next_idx,
+                            previous_index: prev_filt_idx,
+                        })
                     }
-                    ni_opt
+                    .None => {
+                        let next_idx: Option<u64> = op_filter_visible_index_for_key(st.order, prev_filt_len, st.filtered_order, key)
+                        op_filter_insert_cache_key(mut st.filtered_order, key.clone(), next_idx)
+                        st.scratch.push(.Add {
+                            key: key.clone(),
+                            current: current.clone(),
+                            current_index: next_idx,
+                        })
+                    }
                 }
-                st.filtered.insert(key.clone(), current.clone())
-                if prev_filt_opt is .Some(pf) {
-                    st.scratch.push(.Update {
-                        key: key.clone(),
-                        current: current.clone(),
-                        previous: move pf,
-                        current_index: next_idx,
-                        previous_index: prev_filt_idx,
-                    })
-                }
-            } else if had_prev && !inc {
-                let _rm_v: Option<T> = st.filtered.remove(key)
-                let _rm_o: Option<u64> = st.filtered_order.remove(key)
-                if prev_filt_opt is .Some(pf) {
+            } else {
+                if st.filtered.remove(key) is .Some(pf) {
+                    let _rm_o: Option<u64> = st.filtered_order.remove(key)
                     st.scratch.push(.Remove {
                         key: key.clone(),
                         previous: move pf,
                         previous_index: prev_filt_idx,
                     })
                 }
-            } else if !had_prev && inc {
-                let next_idx: Option<u64> = op_filter_visible_index_for_key(st.order, st.filtered.len(), st.filtered_order, key)
-                st.filtered.insert(key.clone(), current.clone())
-                op_filter_insert_cache_key(mut st.filtered_order, key.clone(), next_idx)
-                st.scratch.push(.Add {
-                    key: key.clone(),
-                    current: current.clone(),
-                    current_index: next_idx,
-                })
             }
         }
         .Remove { key, .. } => {
@@ -859,7 +863,7 @@ pub fn CacheFilter.apply_slice_into<K: std.Clone + std.Eq + std.Hash + std.Stora
     }
     st.scratch.clear()
     for ch in changes {
-        op_filter_cache_apply_change(mut st, ch.clone(), pred)
+        op_filter_cache_apply_change(mut st, ch, pred)
     }
     if version > st.version {
         st.version = version
@@ -2408,7 +2412,7 @@ pub fn CacheFilterPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.
     }
     let pred: F = s.predicate.clone()
     let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
-    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(incoming.len())
     for batch in move incoming {
         if s.state.apply(move batch, { item => pred.matches(item) }) is .Some(cs) {
             out.push(move cs)
@@ -2423,18 +2427,7 @@ impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Ha
     }
 
     fn poll_changes(mut s: CacheFilterPipe<P, K, T, F>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
-        if !ChangePipe.has_pending(s.upstream) {
-            return []
-        }
-        let pred: F = s.predicate.clone()
-        let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
-        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
-        for batch in move incoming {
-            if s.state.apply(move batch, { item => pred.matches(item) }) is .Some(cs) {
-                out.push(move cs)
-            }
-        }
-        out
+        s.poll()?
     }
 }
 

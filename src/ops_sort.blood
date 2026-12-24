@@ -123,8 +123,12 @@ priv fn cache_insert_pos<K: std.Eq + std.Hash, T>(
     item: T,
     cmp: (T, T) -> Ordering,
 ) -> u64 {
+    let n: u64 = sorted.len()
+    if n > 0 && cmp(sorted[n - 1].value, item) == .Less {
+        return n
+    }
     let key_pos_opt: Option<u64> = .None
-    loop (lo: u64 = 0, hi: u64 = sorted.len()) {
+    loop (lo: u64 = 0, hi: u64 = n) {
         if lo >= hi {
             break lo
         }
@@ -863,7 +867,8 @@ pub fn CacheKeyedSort.apply_keyed_slice_into<K: std.Clone + std.Eq + std.Hash + 
                     s.items.insert(key.clone(), current.clone())
                     match current_index {
                         .Some(ci) => {
-                            if s.order.index_of(key) != .Some(ci) {
+                            let ks: [K] = s.order.as_slice()
+                            if !(ci < ks.len() && ks[ci] == key) && s.order.index_of(key) != .Some(ci) {
                                 insert_order_key(mut s.order, key.clone(), .Some(ci))
                             }
                         }
@@ -875,9 +880,25 @@ pub fn CacheKeyedSort.apply_keyed_slice_into<K: std.Clone + std.Eq + std.Hash + 
                     }
                     match prev_idx_opt {
                         .Some(prev_idx) => {
-                            if s.sorted.try_remove(prev_idx) is .Some(old_entry) {
+                            let n_s: u64 = s.sorted.len()
+                            let fits_left: bool = prev_idx == 0 || cmp(s.sorted[prev_idx - 1].value, current) == .Less
+                            let fits_right: bool = prev_idx + 1 >= n_s || cmp(current, s.sorted[prev_idx + 1].value) == .Less
+                            if fits_left && fits_right && prev_idx < n_s {
+                                let old_val: T = std.mem.replace(mut s.sorted[prev_idx].value, current.clone())
+                                out.push(.Update {
+                                    key: key.clone(),
+                                    current: current.clone(),
+                                    previous: move old_val,
+                                    current_index: .Some(prev_idx),
+                                    previous_index: .Some(prev_idx),
+                                })
+                            } else if s.sorted.try_remove(prev_idx) is .Some(old_entry) {
                                 let next_idx: u64 = cache_insert_pos(s.sorted.view_of(), s.order, key, current, cmp)
-                                insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                                if next_idx >= s.sorted.len() {
+                                    s.sorted.push(CacheEntry.new(key.clone(), current.clone()))
+                                } else {
+                                    insert_vec_at(mut s.sorted, next_idx, CacheEntry.new(key.clone(), current.clone()))
+                                }
                                 if next_idx != prev_idx {
                                     let _m: u64 = s.sorted_keys.move_to(prev_idx, next_idx)
                                 }
@@ -1052,7 +1073,7 @@ pub fn CacheKeyedSort.apply_keyed<K: std.Clone + std.Eq + std.Hash + std.Storabl
     batch: ChangeSet<CacheChange<K, T>>,
     cmp: (T, T) -> Ordering,
 ) -> Option<ChangeSet<CacheChange<K, T>>> {
-    let out: Vec<CacheChange<K, T>> = []
+    let out: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len())
     if s.apply_keyed_into(batch, cmp, mut out) {
         .Some(ChangeSet.new(move out, s.version))
     } else {
@@ -1606,7 +1627,7 @@ pub fn CacheKeyedSortPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: s
         return []
     }
     let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
-    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(batches.len())
     let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
     for batch in move batches {
         if st.apply_keyed(batch, { a, b => Comparer.cmp_items(s.comparer, a, b) }) is .Some(cs) {
@@ -1704,7 +1725,7 @@ pub fn CacheKeyedSortByKeyPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard,
         return []
     }
     let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
-    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(batches.len())
     let st: CacheKeyedSort<K, T> = std.mem.replace(mut s.state, CacheKeyedSort.new<K, T>())
     let desc: bool = s.descending
     for batch in move batches {

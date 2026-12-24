@@ -42,12 +42,18 @@ priv fn op_distinct_add<V: std.Clone + std.Eq + std.Hash>(
     move value: V,
     mut changes: Vec<ListChange<V>>,
 ) {
-    let next_count: u64 = (d.counts.get_cloned(value) ?? 0) + 1
-    d.counts.insert(value.clone(), next_count)
+    let cur: u64 = match d.counts.get_view(value) {
+        .Some(v) => v.to_owned()
+        .None => 0
+    }
+    let next_count: u64 = cur + 1
     if next_count == 1 {
+        d.counts.insert(value.clone(), 1)
         let idx: u64 = d.order.len()
         d.order.push(value.clone())
         changes.push(.Add { index: idx, item: move value })
+    } else {
+        d.counts.insert(move value, next_count)
     }
 }
 
@@ -56,8 +62,9 @@ priv fn op_distinct_remove<V: std.Clone + std.Eq + std.Hash>(
     value: V,
     mut changes: Vec<ListChange<V>>,
 ) {
-    let .Some(cur) = d.counts.get_cloned(value) else {
-        return
+    let cur: u64 = match d.counts.get_view(value) {
+        .Some(v) => v.to_owned()
+        .None => return
     }
     let next_count: u64 = std.u64.saturating_sub(cur, 1)
     if next_count > 0 {

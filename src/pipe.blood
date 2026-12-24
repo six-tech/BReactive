@@ -24,14 +24,40 @@ impl<T: std.Portable + std.Storable> ChangePipe<ListChange<T>> for ListConnectio
             return []
         }
         let has_snap: bool = s.snapshot is .Some(_)
-        if !has_snap && !s.mailbox.has_pending() {
+        let has_mb: bool = s.mailbox.has_pending()
+        if !has_snap && !has_mb {
             return []
         }
-        let out: Vec<ChangeSet<ListChange<T>>> = []
+        if !has_snap {
+            if s.mailbox.pop() is .Some(first_vcs) {
+                if !s.mailbox.has_pending() {
+                    if VersionedChangeSet.take_after(move first_vcs, s.snapshot_version) is .Some(cs) {
+                        let out: Vec<ChangeSet<ListChange<T>>> = Vec.with_capacity<ChangeSet<ListChange<T>>>(1)
+                        out.push(move cs)
+                        return out
+                    }
+                    return []
+                }
+                let out: Vec<ChangeSet<ListChange<T>>> = Vec.with_capacity<ChangeSet<ListChange<T>>>(4)
+                if VersionedChangeSet.take_after(move first_vcs, s.snapshot_version) is .Some(cs) {
+                    out.push(move cs)
+                }
+                let raw: Vec<VersionedChangeSet<ListChange<T>>> = []
+                let _n: u64 = s.mailbox.drain_into(mut raw)
+                for vcs in move raw {
+                    if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
+                        out.push(move cs)
+                    }
+                }
+                return out
+            }
+            return []
+        }
+        let out: Vec<ChangeSet<ListChange<T>>> = Vec.with_capacity<ChangeSet<ListChange<T>>>(2)
         if std.mem.take(mut s.snapshot) is .Some(snap) {
             out.push(move snap)
         }
-        if s.mailbox.has_pending() {
+        if has_mb {
             let raw: Vec<VersionedChangeSet<ListChange<T>>> = []
             let _n: u64 = s.mailbox.drain_into(mut raw)
             for vcs in move raw {
@@ -94,14 +120,40 @@ impl<K: std.Portable + std.Storable, T: std.Portable + std.Storable> ChangePipe<
             return []
         }
         let has_snap: bool = s.snapshot is .Some(_)
-        if !has_snap && !s.mailbox.has_pending() {
+        let has_mb: bool = s.mailbox.has_pending()
+        if !has_snap && !has_mb {
             return []
         }
-        let out: Vec<ChangeSet<CacheChange<K, T>>> = []
+        if !has_snap {
+            if s.mailbox.pop() is .Some(first_vcs) {
+                if !s.mailbox.has_pending() {
+                    if VersionedChangeSet.take_after(move first_vcs, s.snapshot_version) is .Some(cs) {
+                        let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(1)
+                        out.push(move cs)
+                        return out
+                    }
+                    return []
+                }
+                let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(4)
+                if VersionedChangeSet.take_after(move first_vcs, s.snapshot_version) is .Some(cs) {
+                    out.push(move cs)
+                }
+                let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
+                let _n: u64 = s.mailbox.drain_into(mut raw)
+                for vcs in move raw {
+                    if VersionedChangeSet.take_after(move vcs, s.snapshot_version) is .Some(cs) {
+                        out.push(move cs)
+                    }
+                }
+                return out
+            }
+            return []
+        }
+        let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(2)
         if std.mem.take(mut s.snapshot) is .Some(snap) {
             out.push(move snap)
         }
-        if s.mailbox.has_pending() {
+        if has_mb {
             let raw: Vec<VersionedChangeSet<CacheChange<K, T>>> = []
             let _n: u64 = s.mailbox.drain_into(mut raw)
             for vcs in move raw {

@@ -798,8 +798,30 @@ pub fn CachePage.apply_slice_into<K: std.Clone + std.Eq + std.Hash + std.Storabl
     version: u64,
     mut out: Vec<CacheChange<K, T>>,
 ) -> Option<PageResponse> {
+    let was_loaded: bool = s.loaded
+    let fast_out_of_window: bool = if was_loaded && changes.len() == 1 {
+        if s.request is .Some(req) {
+            match changes[0] {
+                .Update { key, current_index: .Some(ci), previous_index: .Some(pi), .. } => {
+                    let st_i: u64 = req.start_index()
+                    let en_i: u64 = req.end_index()
+                    let both_after: bool = pi >= en_i && ci >= en_i
+                    let both_before: bool = pi < st_i && ci < st_i
+                    (both_after || both_before) && s.all.contains(key) && s.last_response is .Some(_)
+                }
+                _ => false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
     apply_cache_changes(mut s.all, mut s.order, changes)
     s.loaded = true
+    if fast_out_of_window {
+        return .None
+    }
     cache_page_recompute_into_changes(mut s, .Some(version), changes, mut out)
 }
 
@@ -1382,7 +1404,7 @@ pub fn CachePageKeyedPipe.poll_responses<P: ChangePipe<CacheChange<K, T>> + ?Dis
         return []
     }
     let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
-    let out: Vec<KeyedPageChangeSet<K, T>> = []
+    let out: Vec<KeyedPageChangeSet<K, T>> = Vec.with_capacity<KeyedPageChangeSet<K, T>>(batches.len())
     let st: CachePage<K, T> = std.mem.replace(mut s.state, CachePage.new<K, T>())
     for batch in move batches {
         if st.apply_keyed(batch) is .Some(kpcs) {
@@ -1395,14 +1417,22 @@ pub fn CachePageKeyedPipe.poll_responses<P: ChangePipe<CacheChange<K, T>> + ?Dis
 
 pub fn CachePageKeyedPipe.poll<P: ChangePipe<CacheChange<K, T>> + ?Discard, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut s: CachePageKeyedPipe<P, K, T>,
-) -> Vec<ChangeSet<CacheChange<K, T>>> from {} fails { CollectionError } {
-    let list: Vec<KeyedPageChangeSet<K, T>> = s.poll_responses()?
-    let out: Vec<ChangeSet<CacheChange<K, T>>> = []
-    for kpcs in move list {
-        if !kpcs.changes.is_empty() {
-            out.push(move kpcs.changes)
+) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
+    if !ChangePipe.has_pending(s.upstream) {
+        return []
+    }
+    let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
+    let out: Vec<ChangeSet<CacheChange<K, T>>> = Vec.with_capacity<ChangeSet<CacheChange<K, T>>>(batches.len())
+    let st: CachePage<K, T> = std.mem.replace(mut s.state, CachePage.new<K, T>())
+    for batch in move batches {
+        let cs_buf: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(batch.changes.len() + 2)
+        if st.apply_into(batch, mut cs_buf) is .Some(_) {
+            if !cs_buf.is_empty() {
+                out.push(ChangeSet.new(move cs_buf, st.version))
+            }
         }
     }
+    s.state = move st
     out
 }
 

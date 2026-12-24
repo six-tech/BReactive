@@ -489,13 +489,17 @@ pub fn CacheSumState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T, N: 
                 s.total.add(v)
             }
             .Update { key, current, .. } | .Refresh { key, current, .. } | .Move { key, current, .. } => {
-                if s.values.remove(key) is .Some(prev) {
-                    if s.total.remove(prev) {
-                        recompute = true
+                let v: N = clone_detached(selector(current))
+                match s.values.replace(key.clone(), v) {
+                    .Some(prev) => {
+                        if s.total.remove(prev) {
+                            recompute = true
+                        }
+                        s.total.add(v)
                     }
-                    let v: N = clone_detached(selector(current))
-                    s.values.insert(key.clone(), v)
-                    s.total.add(v)
+                    .None => {
+                        let _undo: Option<N> = s.values.remove(key)
+                    }
                 }
             }
             .Remove { key, .. } => {
@@ -725,13 +729,19 @@ pub fn CacheStdDevState.apply_changes_with<K: std.Clone + std.Eq + std.Hash, T>(
                 s.totals.add(v)
             }
             .Update { key, current, .. } | .Refresh { key, current, .. } | .Move { key, current, .. } => {
-                if s.values.remove(key) is .Some(prev) {
-                    if s.totals.remove(prev) {
-                        recompute = true
+                let v: f64 = selector(current)
+                match s.values.replace(key.clone(), v) {
+                    .Some(prev) => {
+                        if prev != v {
+                            if s.totals.remove(prev) {
+                                recompute = true
+                            }
+                            s.totals.add(v)
+                        }
                     }
-                    let v: f64 = selector(current)
-                    s.values.insert(key.clone(), v)
-                    s.totals.add(v)
+                    .None => {
+                        let _undo: Option<f64> = s.values.remove(key)
+                    }
                 }
             }
             .Remove { key, .. } => {

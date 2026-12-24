@@ -432,57 +432,51 @@ priv fn ops_join_apply_desired_entry<
     ranks_ready: bool,
     mut out: Vec<CacheChange<K, U>>,
 ) -> (bool, bool) {
-    let had_prev: bool = j.result_items.contains(key)
     let next_ranks_ready: bool = ranks_ready
-    match (had_prev, desired) {
-        (false, .None) => (false, next_ranks_ready)
-        (true, .None) => {
-            let prev_idx: Option<u64> = j.result_order.remove(key)
+    match move desired {
+        .None => {
             if j.result_items.remove(key) is .Some(prev) {
+                let prev_idx: Option<u64> = j.result_order.remove(key)
                 out.push(.Remove { key: key.clone(), previous: move prev, previous_index: prev_idx })
                 (true, next_ranks_ready)
             } else {
                 (false, next_ranks_ready)
             }
         }
-        (false, .Some(cur)) => {
-            if !next_ranks_ready {
-                ops_join_fill_desired(j, mut j.scratch_desired)
-                ops_join_build_ranks(j.scratch_desired.view_of(), mut j.scratch_ranks)
-                next_ranks_ready = true
-            }
-            let idx: u64 = ops_join_provisional_index(j.result_order, j.scratch_ranks, key)
-            let _pos: u64 = j.result_order.insert(idx, key.clone())
-            j.result_items.insert(key.clone(), cur.clone())
-            out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
-            (true, next_ranks_ready)
-        }
-        (true, .Some(cur)) => {
-            let prev_idx: Option<u64> = j.result_order.index_of(key)
-            let differs: bool = match j.result_items.get_view(key) {
-                .Some(prev_v) => prev_v != cur
-                .None => true
-            }
-            if differs {
-                let prev_opt: Option<U> = j.result_items.get_cloned(key)
-                j.result_items.insert(key.clone(), cur.clone())
-                if prev_opt is .Some(prev) {
-                    out.push(.Update {
-                        key: key.clone(),
-                        current: move cur,
-                        previous: move prev,
-                        current_index: prev_idx,
-                        previous_index: prev_idx,
-                    })
+        .Some(cur) => {
+            match j.result_items.replace(key.clone(), cur.clone()) {
+                .Some(prev) => {
+                    if prev != cur {
+                        let prev_idx: Option<u64> = j.result_order.index_of(key)
+                        out.push(.Update {
+                            key: key.clone(),
+                            current: move cur,
+                            previous: move prev,
+                            current_index: prev_idx,
+                            previous_index: prev_idx,
+                        })
+                    } else if is_refresh {
+                        let prev_idx: Option<u64> = j.result_order.index_of(key)
+                        out.push(.Refresh {
+                            key: key.clone(),
+                            current: move cur,
+                            current_index: prev_idx,
+                        })
+                    }
+                    (false, next_ranks_ready)
                 }
-            } else if is_refresh {
-                out.push(.Refresh {
-                    key: key.clone(),
-                    current: move cur,
-                    current_index: prev_idx,
-                })
+                .None => {
+                    if !next_ranks_ready {
+                        ops_join_fill_desired(j, mut j.scratch_desired)
+                        ops_join_build_ranks(j.scratch_desired.view_of(), mut j.scratch_ranks)
+                        next_ranks_ready = true
+                    }
+                    let idx: u64 = ops_join_provisional_index(j.result_order, j.scratch_ranks, key)
+                    let _pos: u64 = j.result_order.insert(idx, key.clone())
+                    out.push(.Add { key: key.clone(), current: move cur, current_index: .Some(idx) })
+                    (true, next_ranks_ready)
+                }
             }
-            (false, next_ranks_ready)
         }
     }
 }
@@ -650,6 +644,39 @@ pub fn CacheJoin.apply_left_into<
     if batch.version > j.version {
         j.version = batch.version
     }
+    if batch.changes.len() == 1 {
+        if batch.changes[0] is .Update { key, current, current_index, .. } {
+            let order_kept: bool = match current_index {
+                .Some(ci) => j.left_order.index_of(key) == .Some(ci)
+                .None => j.left_order.contains_key(key)
+            }
+            if order_kept {
+                j.left_items.insert(key.clone(), current.clone())
+                let left_v: Option<view L> = j.left_items.get_view(key)
+                let right_v: Option<view R> = j.right_items.get_view(key)
+                let desired: Option<U> = if ops_join_allows(j.kind, left_v.is_some(), right_v.is_some()) {
+                    selector(key, left_v, right_v)
+                } else {
+                    .None
+                }
+                let (keys_changed, ranks_ready): (bool, bool) = ops_join_apply_desired_entry(mut j, key.clone(), false, move desired, false, mut out)
+                if keys_changed {
+                    if !ranks_ready {
+                        ops_join_fill_desired(j, mut j.scratch_desired)
+                    }
+                    ops_join_reorder_result(
+                        j.result_items,
+                        mut j.result_order,
+                        j.scratch_desired.view_of(),
+                        mut j.scratch_target,
+                        mut j.scratch_diff_ws,
+                        mut out,
+                    )
+                }
+                return out.len() - start_len
+            }
+        }
+    }
     let keeps_order: bool = ops_join_keeps_order(j.left_order, batch.changes.view_of())
     ops_join_apply_left_batch(mut j, batch.changes.view_of())
     ops_join_update_affected(mut j, keeps_order, mut out, selector)
@@ -674,6 +701,39 @@ pub fn CacheJoin.apply_right_into<
     let start_len: u64 = out.len()
     if batch.version > j.version {
         j.version = batch.version
+    }
+    if batch.changes.len() == 1 {
+        if batch.changes[0] is .Update { key, current, current_index, .. } {
+            let order_kept: bool = match current_index {
+                .Some(ci) => j.right_order.index_of(key) == .Some(ci)
+                .None => j.right_order.contains_key(key)
+            }
+            if order_kept {
+                j.right_items.insert(key.clone(), current.clone())
+                let left_v: Option<view L> = j.left_items.get_view(key)
+                let right_v: Option<view R> = j.right_items.get_view(key)
+                let desired: Option<U> = if ops_join_allows(j.kind, left_v.is_some(), right_v.is_some()) {
+                    selector(key, left_v, right_v)
+                } else {
+                    .None
+                }
+                let (keys_changed, ranks_ready): (bool, bool) = ops_join_apply_desired_entry(mut j, key.clone(), false, move desired, false, mut out)
+                if keys_changed {
+                    if !ranks_ready {
+                        ops_join_fill_desired(j, mut j.scratch_desired)
+                    }
+                    ops_join_reorder_result(
+                        j.result_items,
+                        mut j.result_order,
+                        j.scratch_desired.view_of(),
+                        mut j.scratch_target,
+                        mut j.scratch_diff_ws,
+                        mut out,
+                    )
+                }
+                return out.len() - start_len
+            }
+        }
     }
     let keeps_order: bool = ops_join_keeps_order(j.right_order, batch.changes.view_of())
     ops_join_apply_right_batch(mut j, batch.changes.view_of())

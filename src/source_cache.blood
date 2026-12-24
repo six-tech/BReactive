@@ -871,12 +871,26 @@ pub fn SourceCache.add_or_update_key<K: std.Clone + std.Eq + std.Hash + std.Port
 ) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
     let batch: ChangeSet<CacheChange<K, T>> = c.lock.with_lock { mut st =>
         let count_before: u64 = st.items.len()
-        let u: CacheUpdater<K, T> = CacheUpdater { items: std.mem.replace(mut st.items, Map.new<K, T>()), order: std.mem.replace(mut st.order, KeyOrder.new<K>()), changes: [] }
-        u.add_or_update_key(key.clone(), item.clone())
-        let new_count: u64 = u.items.len()
-        st.items = move u.items
-        st.order = move u.order
-        commit_cache_changes(c, mut st, count_before, new_count, move u.changes)
+        let changes: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(1)
+        if st.items.replace(key.clone(), item.clone()) is .Some(prev) {
+            let prev_idx: Option<u64> = st.order.index_of(key)
+            changes.push(.Update {
+                key: key.clone(),
+                current: item.clone(),
+                previous: clone_detached(prev),
+                current_index: prev_idx,
+                previous_index: prev_idx,
+            })
+        } else {
+            let cur_idx: u64 = st.order.insert(st.order.len(), key.clone())
+            changes.push(.Add {
+                key: key.clone(),
+                current: item.clone(),
+                current_index: .Some(cur_idx),
+            })
+        }
+        let new_count: u64 = st.items.len()
+        commit_cache_changes(c, mut st, count_before, new_count, move changes)
     }?
     if c.lock.take_release_request() { apply_cache_deferred_resumes(c) }
     clone_detached(batch)
@@ -924,14 +938,29 @@ pub fn SourceCache.add_or_update<K: std.Clone + std.Eq + std.Hash + std.Portable
     move item: T,
     key_fn: T -> K,
 ) -> ChangeSet<CacheChange<K, T>> fails { CollectionError } {
+    let key: K = key_fn(item)
     let batch: ChangeSet<CacheChange<K, T>> = c.lock.with_lock { mut st =>
         let count_before: u64 = st.items.len()
-        let u: CacheUpdater<K, T> = CacheUpdater { items: std.mem.replace(mut st.items, Map.new<K, T>()), order: std.mem.replace(mut st.order, KeyOrder.new<K>()), changes: [] }
-        u.add_or_update(item.clone(), key_fn)
-        let new_count: u64 = u.items.len()
-        st.items = move u.items
-        st.order = move u.order
-        commit_cache_changes(c, mut st, count_before, new_count, move u.changes)
+        let changes: Vec<CacheChange<K, T>> = Vec.with_capacity<CacheChange<K, T>>(1)
+        if st.items.replace(key.clone(), item.clone()) is .Some(prev) {
+            let prev_idx: Option<u64> = st.order.index_of(key)
+            changes.push(.Update {
+                key: key.clone(),
+                current: item.clone(),
+                previous: clone_detached(prev),
+                current_index: prev_idx,
+                previous_index: prev_idx,
+            })
+        } else {
+            let cur_idx: u64 = st.order.insert(st.order.len(), key.clone())
+            changes.push(.Add {
+                key: key.clone(),
+                current: item.clone(),
+                current_index: .Some(cur_idx),
+            })
+        }
+        let new_count: u64 = st.items.len()
+        commit_cache_changes(c, mut st, count_before, new_count, move changes)
     }?
     if c.lock.take_release_request() { apply_cache_deferred_resumes(c) }
     clone_detached(batch)

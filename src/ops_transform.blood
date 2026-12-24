@@ -2829,12 +2829,34 @@ impl<K, T, DK: std.Clone + std.Storable, KS: KeySelector<T, DK>> SourceKeyMapper
     }
 }
 
+priv struct ChangeKeyDestSlot<K, T> {
+    seq: u64
+    value: T
+    primary: K
+    extra: Vec<K>
+}
+
+priv fn ck_slot_last_holder<K: std.Clone + std.Storable, T>(slot: ChangeKeyDestSlot<K, T>) -> K from {} {
+    if slot.extra.is_empty() {
+        clone_detached(slot.primary)
+    } else {
+        clone_detached(slot.extra[slot.extra.len() - 1])
+    }
+}
+
+priv fn ck_slot_is_provider<K: std.Eq, T>(slot: ChangeKeyDestSlot<K, T>, key: K) -> bool {
+    if slot.extra.is_empty() {
+        slot.primary == key
+    } else {
+        slot.extra[slot.extra.len() - 1] == key
+    }
+}
+
 /// Layer A state machine for change_key / change_key_with_source_key.
 /// Latest written source key wins destination key collisions; removing it falls back to latest remaining holder.
 pub struct ChangeKeyState<K, DK, T> {
     priv sources: Map<K, (DK, T)>
-    priv holders: Map<DK, Vec<K>>
-    priv output: Map<DK, (u64, T)>
+    priv dests: Map<DK, ChangeKeyDestSlot<K, T>>
     priv next_seq: u64
     priv version: u64
 }
@@ -2842,39 +2864,9 @@ pub struct ChangeKeyState<K, DK, T> {
 pub fn ChangeKeyState.new<K, DK, T>() -> ChangeKeyState<K, DK, T> {
     ChangeKeyState {
         sources: Map.new<K, (DK, T)>(),
-        holders: Map.new<DK, Vec<K>>(),
-        output: Map.new<DK, (u64, T)>(),
+        dests: Map.new<DK, ChangeKeyDestSlot<K, T>>(),
         next_seq: 0,
         version: 0,
-    }
-}
-
-priv fn op_tx_ck_show_provider<
-    K: std.Clone + std.Eq + std.Hash + std.Storable,
-    DK: std.Clone + std.Eq + std.Hash + std.Storable,
-    T: std.Clone + std.Storable,
->(
-    mut st: ChangeKeyState<K, DK, T>,
-    dest: DK,
-    holder: K,
-    mut emitted: Vec<CacheChange<DK, T>>,
-) {
-    let item_opt: Option<T> = match st.sources.get_cloned(holder) {
-        .Some((_dk, item)) => .Some(move item)
-        .None => .None
-    }
-    let .Some(item) = item_opt else {
-        return
-    }
-    if st.output.remove(dest) is .Some((seq, prev)) {
-        st.output.insert(dest.clone(), (seq, item.clone()))
-        emitted.push(.Update {
-            key: dest.clone(),
-            current: move item,
-            previous: move prev,
-            current_index: .None,
-            previous_index: .None,
-        })
     }
 }
 
@@ -2887,32 +2879,80 @@ priv fn op_tx_ck_release<
     key: K,
     dest: DK,
     mut emitted: Vec<CacheChange<DK, T>>,
-) {
-    let .Some(hs) = st.holders.remove(dest) else {
+) from {} {
+    let .Some(slot) = st.dests.remove(dest) else {
         return
     }
-    let provided: bool = !hs.is_empty() && hs[hs.len() - 1] == key
-    let kept: Vec<K> = []
-    for h in move hs {
+    if slot.extra.is_empty() && slot.primary == key {
+        emitted.push(.Remove {
+            key: dest.clone(),
+            previous: move slot.value,
+            previous_index: .None,
+        })
+        return
+    }
+    let was_provider: bool = ck_slot_is_provider(slot, key)
+    let kept: Vec<K> = Vec.with_capacity<K>(slot.extra.len() + 1)
+    if slot.primary != key {
+        kept.push(move slot.primary)
+    }
+    for h in move slot.extra {
         if h != key {
             kept.push(move h)
         }
     }
     if kept.is_empty() {
-        if st.output.remove(dest) is .Some((_seq, prev)) {
-            emitted.push(.Remove {
+        emitted.push(.Remove {
+            key: dest.clone(),
+            previous: move slot.value,
+            previous_index: .None,
+        })
+        return
+    }
+    let new_primary: K = kept[0].clone()
+    let new_extra: Vec<K> = if kept.len() > 1 {
+        let ex: Vec<K> = Vec.with_capacity<K>(kept.len() - 1)
+        for i in 1..kept.len() {
+            ex.push(kept[i].clone())
+        }
+        move ex
+    } else {
+        []
+    }
+    let last_holder: K = if new_extra.is_empty() {
+        new_primary.clone()
+    } else {
+        new_extra[new_extra.len() - 1].clone()
+    }
+    if was_provider {
+        let next_item_opt: Option<T> = match st.sources.get_cloned(last_holder) {
+            .Some((_dk, item)) => .Some(move item)
+            .None => .None
+        }
+        if next_item_opt is .Some(item) {
+            let prev: T = move slot.value
+            st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                seq: slot.seq,
+                value: item.clone(),
+                primary: move new_primary,
+                extra: move new_extra,
+            })
+            emitted.push(.Update {
                 key: dest.clone(),
+                current: move item,
                 previous: move prev,
+                current_index: .None,
                 previous_index: .None,
             })
-        }
-    } else {
-        let last_holder: K = kept[kept.len() - 1].clone()
-        st.holders.insert(dest.clone(), move kept)
-        if provided {
-            op_tx_ck_show_provider(mut st, dest, last_holder, mut emitted)
+            return
         }
     }
+    st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+        seq: slot.seq,
+        value: move slot.value,
+        primary: move new_primary,
+        extra: move new_extra,
+    })
 }
 
 priv fn op_tx_ck_write<
@@ -2925,39 +2965,65 @@ priv fn op_tx_ck_write<
     current: T,
     dest: DK,
     mut emitted: Vec<CacheChange<DK, T>>,
-) {
+) from {} {
     let prev_src: Option<(DK, T)> = st.sources.replace(key.clone(), (dest.clone(), current.clone()))
     if prev_src is .Some((prev_dest, _old_item)) {
         if prev_dest != dest {
             op_tx_ck_release(mut st, key.clone(), prev_dest, mut emitted)
         }
     }
-    let hs: Vec<K> = match st.holders.remove(dest) {
-        .Some(existing) => {
-            let kept: Vec<K> = []
-            for h in move existing {
-                if h != key {
-                    kept.push(move h)
-                }
-            }
-            move kept
-        }
-        .None => []
-    }
-    hs.push(key.clone())
-    st.holders.insert(dest.clone(), move hs)
-    match st.output.remove(dest) {
+    match st.dests.remove(dest) {
         .None => {
             st.next_seq = std.u64.saturating_add(st.next_seq, 1)
-            st.output.insert(dest.clone(), (st.next_seq, current.clone()))
+            st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                seq: st.next_seq,
+                value: current.clone(),
+                primary: key.clone(),
+                extra: [],
+            })
             emitted.push(.Add {
                 key: dest.clone(),
                 current: current.clone(),
                 current_index: .None,
             })
         }
-        .Some((seq, prev)) => {
-            st.output.insert(dest.clone(), (seq, current.clone()))
+        .Some(slot) => {
+            let prev: T = move slot.value
+            if slot.extra.is_empty() && slot.primary == key {
+                st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                    seq: slot.seq,
+                    value: current.clone(),
+                    primary: move slot.primary,
+                    extra: [],
+                })
+            } else {
+                let kept: Vec<K> = Vec.with_capacity<K>(slot.extra.len() + 2)
+                if slot.primary != key {
+                    kept.push(move slot.primary)
+                }
+                for h in move slot.extra {
+                    if h != key {
+                        kept.push(move h)
+                    }
+                }
+                kept.push(key.clone())
+                let new_primary: K = kept[0].clone()
+                let new_extra: Vec<K> = if kept.len() > 1 {
+                    let ex: Vec<K> = Vec.with_capacity<K>(kept.len() - 1)
+                    for i in 1..kept.len() {
+                        ex.push(kept[i].clone())
+                    }
+                    move ex
+                } else {
+                    []
+                }
+                st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                    seq: slot.seq,
+                    value: current.clone(),
+                    primary: move new_primary,
+                    extra: move new_extra,
+                })
+            }
             emitted.push(.Update {
                 key: dest.clone(),
                 current: current.clone(),
@@ -2977,61 +3043,95 @@ priv fn op_tx_ck_clear<
     mut st: ChangeKeyState<K, DK, T>,
     keys: [K],
     mut emitted: Vec<CacheChange<DK, T>>,
-) {
-    let affected: Vec<(DK, Option<K>)> = []
+) from {} {
+    let affected: Vec<(u64, DK, K)> = []
     let seen: Set<DK> = Set.new<DK>()
     for key in keys {
         let .Some((dest, _val)) = st.sources.remove(key) else {
             continue
         }
-        let .Some(hs) = st.holders.remove(dest) else {
+        let .Some(slot) = st.dests.remove(dest) else {
             continue
         }
         if seen.insert(dest.clone()) {
-            let prov: Option<K> = if hs.is_empty() { .None } else { .Some(hs[hs.len() - 1].clone()) }
-            affected.push((dest.clone(), move prov))
+            let prov: K = ck_slot_last_holder(slot)
+            affected.push((slot.seq, dest.clone(), move prov))
         }
         let kept: Vec<K> = []
-        for h in move hs {
+        if slot.primary != key {
+            kept.push(move slot.primary)
+        }
+        for h in move slot.extra {
             if h != key {
                 kept.push(move h)
             }
         }
-        if !kept.is_empty() {
-            st.holders.insert(dest.clone(), move kept)
+        if kept.is_empty() {
+            // Re-insert temporarily with empty marker? Wait: keep slot in a removed map via emitted order below!
+            // Store emptied slots by keeping primary = key and extra = []? Better: re-insert only non-empty,
+            // and store emptied (seq, dest, value) separately!
+            // Wait: see below — kept is empty so we save it in cleared_slots!
+            st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                seq: slot.seq,
+                value: move slot.value,
+                primary: key.clone(),
+                extra: [],
+            })
+        } else {
+            let new_primary: K = kept[0].clone()
+            let new_extra: Vec<K> = if kept.len() > 1 {
+                let ex: Vec<K> = Vec.with_capacity<K>(kept.len() - 1)
+                for i in 1..kept.len() {
+                    ex.push(kept[i].clone())
+                }
+                move ex
+            } else {
+                []
+            }
+            st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                seq: slot.seq,
+                value: move slot.value,
+                primary: move new_primary,
+                extra: move new_extra,
+            })
         }
     }
-    // Sort affected destinations by addition sequence number.
-    let n: u64 = affected.len()
-    let seqs: Vec<(u64, DK, Option<K>)> = Vec.with_capacity<(u64, DK, Option<K>)>(n)
-    for (dest, prov) in move affected {
-        let sq: u64 = match st.output.get_view(dest) {
-            .Some(pair) => pair.0
-            .None => std.u64.MAX
-        }
-        seqs.push((sq, move dest, move prov))
-    }
-    seqs.sort_by { a, b => a.0.cmp(b.0) }
+    affected.sort_by { a, b => a.0.cmp(b.0) }
     let cleared: Vec<CacheEntry<DK, T>> = []
-    for (_sq, dest, prov) in move seqs {
-        let last_opt: Option<K> = match st.holders.get_view(dest) {
-            .Some(hs) if !hs.is_empty() => .Some(clone_detached(hs[hs.len() - 1]))
-            _ => .None
+    for (_sq, dest, old_prov) in move affected {
+        let live_holder_opt: Option<K> = match st.dests.get_view(dest) {
+            .Some(slot) => {
+                let cand: K = ck_slot_last_holder(slot)
+                if st.sources.contains(cand) { .Some(move cand) } else { .None }
+            }
+            .None => .None
         }
-        match move last_opt {
+        match move live_holder_opt {
             .None => {
-                let _rm_h: Option<Vec<K>> = st.holders.remove(dest)
-                if st.output.remove(dest) is .Some((_s, prev)) {
-                    cleared.push(CacheEntry.new(move dest, move prev))
+                if st.dests.remove(dest) is .Some(slot) {
+                    cleared.push(CacheEntry.new(move dest, move slot.value))
                 }
             }
             .Some(holder) => {
-                let same: bool = match prov {
-                    .Some(p) => p == holder
-                    .None => false
-                }
-                if !same {
-                    op_tx_ck_show_provider(mut st, dest, holder, mut emitted)
+                if old_prov != holder {
+                    if st.sources.get_cloned(holder) is .Some((_dk, item)) {
+                        if st.dests.remove(dest) is .Some(slot) {
+                            let prev: T = move slot.value
+                            st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                                seq: slot.seq,
+                                value: item.clone(),
+                                primary: move slot.primary,
+                                extra: move slot.extra,
+                            })
+                            emitted.push(.Update {
+                                key: dest.clone(),
+                                current: move item,
+                                previous: move prev,
+                                current_index: .None,
+                                previous_index: .None,
+                            })
+                        }
+                    }
                 }
             }
         }
@@ -3049,8 +3149,8 @@ pub fn ChangeKeyState.apply<
     mut st: ChangeKeyState<K, DK, T>,
     batch: ChangeSet<CacheChange<K, T>>,
     key_selector: (K, T) -> DK,
-) -> Option<ChangeSet<CacheChange<DK, T>>> from {} {
-    let emitted: Vec<CacheChange<DK, T>> = []
+) -> Option<ChangeSet<CacheChange<DK, T>>> {
+    let emitted: Vec<CacheChange<DK, T>> = Vec.with_capacity<CacheChange<DK, T>>(batch.changes.len() * 2)
     for ch in batch.changes {
         match ch {
             .Add { key, current, .. } | .Update { key, current, .. } => {
@@ -3067,13 +3167,18 @@ pub fn ChangeKeyState.apply<
                     op_tx_ck_write(mut st, key.clone(), current.clone(), dest, mut emitted)
                 } else {
                     st.sources.insert(key.clone(), (dest.clone(), current.clone()))
-                    let provides: bool = match st.holders.get_view(dest) {
-                        .Some(hs) if !hs.is_empty() => hs[hs.len() - 1] == key
-                        _ => false
+                    let provides: bool = match st.dests.get_view(dest) {
+                        .Some(slot) => ck_slot_is_provider(slot, key)
+                        .None => false
                     }
                     if provides {
-                        if st.output.remove(dest) is .Some((seq, _old)) {
-                            st.output.insert(dest.clone(), (seq, current.clone()))
+                        if st.dests.remove(dest) is .Some(slot) {
+                            st.dests.insert(dest.clone(), ChangeKeyDestSlot {
+                                seq: slot.seq,
+                                value: current.clone(),
+                                primary: move slot.primary,
+                                extra: move slot.extra,
+                            })
                             emitted.push(.Refresh {
                                 key: move dest,
                                 current: current.clone(),
@@ -3103,7 +3208,7 @@ pub fn ChangeKeyState.apply<
         }
     }
     st.version = op_tx_next_version(st.version, .Some(batch.version), !emitted.is_empty())
-    if emitted.is_empty() { .None } else { .Some(ChangeSet.new(clone_detached(emitted), st.version)) }
+    if emitted.is_empty() { .None } else { .Some(ChangeSet.new(move emitted, st.version)) }
 }
 
 /// Layer B ChangePipe for change_key / change_key_with_source_key.
@@ -3244,8 +3349,8 @@ priv fn op_tx_rmk_move_to<K: std.Eq + std.Hash, T: std.Clone>(
 pub fn CacheRemoveKeyState.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut st: CacheRemoveKeyState<K, T>,
     batch: ChangeSet<CacheChange<K, T>>,
-) -> Option<ChangeSet<ListChange<T>>> from {} {
-    let out: Vec<ListChange<T>> = []
+) -> Option<ChangeSet<ListChange<T>>> {
+    let out: Vec<ListChange<T>> = Vec.with_capacity<ListChange<T>>(batch.changes.len() * 2)
     for ch in batch.changes {
         match ch {
             .Add { key, current, current_index } | .Update { key, current, current_index, .. } => {
@@ -3362,7 +3467,7 @@ pub fn CacheRemoveKeyState.apply<K: std.Clone + std.Eq + std.Hash + std.Storable
             }
         }
     }
-    if out.is_empty() { .None } else { .Some(ChangeSet.new(clone_detached(out), batch.version)) }
+    if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, batch.version)) }
 }
 
 /// Layer B ChangePipe for remove_key (CacheChange<K, T> -> ListChange<T>).
@@ -3399,12 +3504,14 @@ pub fn CacheRemoveKeyPipe.poll<
         return []
     }
     let incoming: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.upstream)?
-    let out: Vec<ChangeSet<ListChange<T>>> = []
+    let out: Vec<ChangeSet<ListChange<T>>> = Vec.with_capacity<ChangeSet<ListChange<T>>>(incoming.len())
+    let st: CacheRemoveKeyState<K, T> = std.mem.replace(mut s.state, CacheRemoveKeyState.new<K, T>())
     for batch in move incoming {
-        if s.state.apply(batch) is .Some(cs) {
+        if st.apply(batch) is .Some(cs) {
             out.push(move cs)
         }
     }
+    s.state = move st
     out
 }
 

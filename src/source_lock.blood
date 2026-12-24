@@ -100,10 +100,9 @@ pub fn SourceLock.release_waiter_count<S: std.Portable>(lock: SourceLock<S>) -> 
 }
 
 /// Consumes any pending release request flag and release waiter count.
+@inline
 pub fn SourceLock.take_release_request<S: std.Portable>(lock: SourceLock<S>) -> bool {
-    let has_flag: bool = lock.release_requested.with({ p => p.value.load(.Acquire) }) != 0u8
-    let has_waiters: bool = lock.release_waiters.with({ p => p.value.load(.Acquire) }) > 0
-    if !has_flag && !has_waiters {
+    if lock.release_requested.with({ p => p.value.load(.Acquire) }) == 0u8 {
         return false
     }
     let took_flag: bool = lock.release_requested.with { p => p.value.swap(0u8, .AcqRel) != 0u8 }

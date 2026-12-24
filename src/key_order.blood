@@ -230,20 +230,16 @@ pub fn KeyOrder.move_to<K: std.Eq + std.Hash>(mut order: KeyOrder<K>, from: u64,
     }
     settle_order(mut order)
     if from < dst {
-        for i in from..dst {
-            order.keys.swap(i, i + 1)
+        if order.keys.try_remove(from) is .Some(k) {
+            let _ok_k: bool = try { order.keys.insert(dst, move k)?; true } catch { NotFound { .. } => false }
         }
         if (try { order.tickets.remove_copy(from)? }).ok() is .Some(t) {
             let _ok: bool = try { order.tickets.insert_copy(dst, t)?; true } catch { NotFound { .. } => false }
         }
         reindex_range(mut order, from, dst + 1)
     } else {
-        loop (i: u64 = from) {
-            if i <= dst {
-                break
-            }
-            order.keys.swap(i, i - 1)
-            continue(i - 1)
+        if order.keys.try_remove(from) is .Some(k) {
+            let _ok_k: bool = try { order.keys.insert(dst, move k)?; true } catch { NotFound { .. } => false }
         }
         if (try { order.tickets.remove_copy(from)? }).ok() is .Some(t) {
             let _ok: bool = try { order.tickets.insert_copy(dst, t)?; true } catch { NotFound { .. } => false }
@@ -258,7 +254,14 @@ pub fn KeyOrder.insert<K: std.Clone + std.Eq + std.Hash>(mut order: KeyOrder<K>,
     if order.index_of(key) is .Some(existing) {
         return order.move_to(existing, index)
     }
-    settle_order(mut order)
+    let single_rem_opt: Option<u64> = if order.head == 0 && !order.removed_active && order.small_removed.len() == 1 {
+        let r: u64 = order.small_removed[0]
+        order.small_removed.clear()
+        .Some(r)
+    } else {
+        settle_order(mut order)
+        .None
+    }
     let n: u64 = order.keys.len()
     let pos: u64 = if index < n { index } else { n }
     let ticket: u64 = match order.free.try_pop() {
@@ -273,7 +276,25 @@ pub fn KeyOrder.insert<K: std.Clone + std.Eq + std.Hash>(mut order: KeyOrder<K>,
     let _ok_k: bool = try { order.keys.insert(pos, move key)?; true } catch { NotFound { .. } => false }
     let _ok_t: bool = try { order.tickets.insert_copy(pos, ticket)?; true } catch { NotFound { .. } => false }
     let after_len: u64 = order.keys.len()
-    reindex_range(mut order, pos, after_len)
+    match single_rem_opt {
+        .Some(r) => {
+            if pos == r {
+                order.positions[ticket] = pos
+            } else {
+                let lo: u64 = if pos < r { pos } else { r }
+                let hi_raw: u64 = (if pos > r { pos } else { r }) + 1
+                let hi: u64 = if hi_raw < after_len { hi_raw } else { after_len }
+                reindex_range(mut order, lo, hi)
+            }
+        }
+        .None => {
+            if pos + 1 == after_len {
+                order.positions[ticket] = pos
+            } else {
+                reindex_range(mut order, pos, after_len)
+            }
+        }
+    }
     pos
 }
 
@@ -282,7 +303,14 @@ pub fn KeyOrder.insert_copy<K: std.Copy + std.Eq + std.Hash>(mut order: KeyOrder
     if order.index_of(key) is .Some(existing) {
         return order.move_to(existing, index)
     }
-    settle_order(mut order)
+    let single_rem_opt: Option<u64> = if order.head == 0 && !order.removed_active && order.small_removed.len() == 1 {
+        let r: u64 = order.small_removed[0]
+        order.small_removed.clear()
+        .Some(r)
+    } else {
+        settle_order(mut order)
+        .None
+    }
     let n: u64 = order.keys.len()
     let pos: u64 = if index < n { index } else { n }
     let ticket: u64 = match order.free.try_pop() {
@@ -297,7 +325,25 @@ pub fn KeyOrder.insert_copy<K: std.Copy + std.Eq + std.Hash>(mut order: KeyOrder
     let _ok_k: bool = try { order.keys.insert_copy(pos, key)?; true } catch { NotFound { .. } => false }
     let _ok_t: bool = try { order.tickets.insert_copy(pos, ticket)?; true } catch { NotFound { .. } => false }
     let after_len: u64 = order.keys.len()
-    reindex_range(mut order, pos, after_len)
+    match single_rem_opt {
+        .Some(r) => {
+            if pos == r {
+                order.positions[ticket] = pos
+            } else {
+                let lo: u64 = if pos < r { pos } else { r }
+                let hi_raw: u64 = (if pos > r { pos } else { r }) + 1
+                let hi: u64 = if hi_raw < after_len { hi_raw } else { after_len }
+                reindex_range(mut order, lo, hi)
+            }
+        }
+        .None => {
+            if pos + 1 == after_len {
+                order.positions[ticket] = pos
+            } else {
+                reindex_range(mut order, pos, after_len)
+            }
+        }
+    }
     pos
 }
 

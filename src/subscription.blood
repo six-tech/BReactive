@@ -23,6 +23,7 @@ priv linear enum SubscriptionInner {
     UnsubFlag {
         alive: Shared<std.sync.CachePadded<Atomic<bool>>>
         active_subs: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>
+        fast_meta: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>
     }
     Bag {
         bag: DisposeBag
@@ -77,7 +78,17 @@ pub fn Subscription.from_unsub_flag(
     move active_subs: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>,
 ) -> Subscription {
     Subscription {
-        inner: .UnsubFlag { alive: move alive, active_subs: move active_subs },
+        inner: .UnsubFlag { alive: move alive, active_subs: move active_subs, fast_meta: .None },
+    }
+}
+
+priv fn subscription_from_unsub_flag_with_meta(
+    move alive: Shared<std.sync.CachePadded<Atomic<bool>>>,
+    move active_subs: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>,
+    move fast_meta: Option<Shared<std.sync.CachePadded<Atomic<u64>>>>,
+) -> Subscription {
+    Subscription {
+        inner: .UnsubFlag { alive: move alive, active_subs: move active_subs, fast_meta: move fast_meta },
     }
 }
 
@@ -114,8 +125,17 @@ pub fn Subscription.dispose(move s: Subscription) {
         .Many { items } => {
             dispose_subscription_vec(move items)
         }
-        .UnsubFlag { alive, active_subs } => {
+        .UnsubFlag { alive, active_subs, fast_meta } => {
             let was_alive: bool = alive.with { p => p.value.swap(false, .AcqRel) }
+            match move fast_meta {
+                .Some(meta) => {
+                    if was_alive {
+                        let _clr: u64 = meta.with { p => p.value.fetch_and(0x7FFF_FFFF_FFFF_FFFFu64, .AcqRel) }
+                    }
+                    Shared.release(move meta)
+                }
+                .None => {}
+            }
             match move active_subs {
                 .Some(subs) => {
                     if was_alive {
