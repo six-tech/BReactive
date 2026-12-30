@@ -43,7 +43,7 @@ priv fn op_distinct_add<V: std.Clone + std.Eq + std.Hash>(
     mut changes: Vec<ListChange<V>>,
 ) {
     let cur: u64 = match d.counts.get_view(value) {
-        .Some(v) => v.to_owned()
+        .Some(v) => v
         .None => 0
     }
     let next_count: u64 = cur + 1
@@ -63,7 +63,7 @@ priv fn op_distinct_remove<V: std.Clone + std.Eq + std.Hash>(
     mut changes: Vec<ListChange<V>>,
 ) {
     let cur: u64 = match d.counts.get_view(value) {
-        .Some(v) => v.to_owned()
+        .Some(v) => v
         .None => return
     }
     let next_count: u64 = std.u64.saturating_sub(cur, 1)
@@ -623,7 +623,7 @@ pub fn CacheDistinctPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>>
     ChangePipe.has_pending(s.upstream)
 }
 
-pub fn CacheDistinctPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>>(
+pub fn CacheDistinctPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>>(
     mut s: CacheDistinctPipe<P, K, T, V, S>,
 ) -> Vec<ChangeSet<ListChange<V>>> fails { CollectionError } {
     if !ChangePipe.has_pending(s.upstream) {
@@ -640,7 +640,7 @@ pub fn CacheDistinctPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: st
     out
 }
 
-impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>> ChangePipe<ListChange<V>> for CacheDistinctPipe<P, K, T, V, S> {
+impl<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T, V: std.Clone + std.Eq + std.Hash + std.Storable, S: std.Clone + OwnedMapper<T, V>> ChangePipe<ListChange<V>> for CacheDistinctPipe<P, K, T, V, S> {
     fn has_pending(s: CacheDistinctPipe<P, K, T, V, S>) -> bool {
         ChangePipe.has_pending(s.upstream)
     }

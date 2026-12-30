@@ -375,7 +375,7 @@ pub fn ForEachItemChangePipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Disc
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn ForEachItemChangePipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>>(
+pub fn ForEachItemChangePipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>>(
     mut p: ForEachItemChangePipe<T, P, A>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -554,7 +554,7 @@ priv fn side_effect_with_mutex<S: std.Portable>(
     Shared.with_mutex(target, body)
 }
 
-priv fn side_effect_apply_list<T: std.Clone + std.Portable>(
+priv fn side_effect_apply_list<T: std.Clone + std.Portable + std.Storable>(
     target: Shared<Mutex<Vec<T>>>,
     batch: ChangeSet<ListChange<T>>,
 ) {
@@ -563,7 +563,7 @@ priv fn side_effect_apply_list<T: std.Clone + std.Portable>(
     }
 }
 
-pub fn ListCloneIntoVecPipe.poll<T: std.Clone + std.Portable, P: ChangePipe<ListChange<T>> + ?Discard>(
+pub fn ListCloneIntoVecPipe.poll<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard>(
     mut p: ListCloneIntoVecPipe<T, P>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -584,7 +584,7 @@ pub fn ListCloneIntoVecPipe.into_upstream<T: std.Portable, P: ?Discard>(move p: 
     move pipe
 }
 
-impl<T: std.Clone + std.Portable, P: ChangePipe<ListChange<T>> + ?Discard> ChangePipe<ListChange<T>> for ListCloneIntoVecPipe<T, P> {
+impl<T: std.Clone + std.Portable + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard> ChangePipe<ListChange<T>> for ListCloneIntoVecPipe<T, P> {
     fn has_pending(s: ListCloneIntoVecPipe<T, P>) -> bool {
         ListCloneIntoVecPipe.has_pending(s)
     }
@@ -621,7 +621,7 @@ pub fn CacheCloneIntoVecPipe.has_pending<K, T: std.Portable, P: ChangePipe<Cache
     ChangePipe.has_pending(p.pipe)
 }
 
-priv fn side_effect_apply_cache<K, T: std.Clone + std.Eq + std.Portable>(
+priv fn side_effect_apply_cache<K, T: std.Clone + std.Eq + std.Portable + std.Storable>(
     target: Shared<Mutex<Vec<T>>>,
     batch: ChangeSet<CacheChange<K, T>>,
 ) {
@@ -630,7 +630,7 @@ priv fn side_effect_apply_cache<K, T: std.Clone + std.Eq + std.Portable>(
     }
 }
 
-pub fn CacheCloneIntoVecPipe.poll<K, T: std.Clone + std.Eq + std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+pub fn CacheCloneIntoVecPipe.poll<K, T: std.Clone + std.Eq + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     mut p: CacheCloneIntoVecPipe<K, T, P>,
 ) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -651,7 +651,7 @@ pub fn CacheCloneIntoVecPipe.into_upstream<K, T: std.Portable, P: ?Discard>(move
     move pipe
 }
 
-impl<K, T: std.Clone + std.Eq + std.Portable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheCloneIntoVecPipe<K, T, P> {
+impl<K, T: std.Clone + std.Eq + std.Portable + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheCloneIntoVecPipe<K, T, P> {
     fn has_pending(s: CacheCloneIntoVecPipe<K, T, P>) -> bool {
         CacheCloneIntoVecPipe.has_pending(s)
     }
@@ -820,7 +820,7 @@ impl<C, P: ChangePipe<C> + ?Discard, A: ChangeAction<C>> ChangePipe<C> for ForEa
     }
 }
 
-impl<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>> ChangePipe<ListChange<T>> for ForEachItemChangePipe<T, P, A> {
+impl<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, A: ItemChangeAction<T>> ChangePipe<ListChange<T>> for ForEachItemChangePipe<T, P, A> {
     fn has_pending(s: ForEachItemChangePipe<T, P, A>) -> bool { ForEachItemChangePipe.has_pending(s) }
     fn poll_changes(mut s: ForEachItemChangePipe<T, P, A>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
         ForEachItemChangePipe.poll(mut s)?

@@ -156,15 +156,15 @@ test "numeric trait and running total cover integers and neumaier floats" {
 test "list aggregations track snapshots counts sum average std dev and extremes" {
     let list: SourceList<i32> = SourceList.new([1i32, 2i32, 3i32])
     let r0: Result<(), CollectionError> = try {
-        let c_pipe: ListCountPipe<ListConnection<i32>> = ListCountPipe.new(list.connect()?)
+        let c_pipe: ListCountPipe<i32, ListConnection<i32>> = ListCountPipe.new(list.connect()?)
         let r1: Result<(), CollectionError> = try {
-            let e_pipe: ListIsEmptyPipe<ListConnection<i32>> = ListIsEmptyPipe.new(list.connect()?, true)
+            let e_pipe: ListIsEmptyPipe<i32, ListConnection<i32>> = ListIsEmptyPipe.new(list.connect()?, true)
             let r2: Result<(), CollectionError> = try {
                 let s_pipe: ListSumFnPipe<i32, i32, ListConnection<i32>> = list_sum_by_fn(list.connect()?, id_i32, 0i32)
                 let r3: Result<(), CollectionError> = try {
-                    let a_pipe: ListAvgPipe<ListConnection<i32>, FnMapper<i32, f64>> = list_avg_by_fn(list.connect()?, id_i32_to_f64, -1.0)
+                    let a_pipe: ListAvgPipe<i32, ListConnection<i32>, FnMapper<i32, f64>> = list_avg_by_fn(list.connect()?, id_i32_to_f64, -1.0)
                     let r4: Result<(), CollectionError> = try {
-                        let sd_pipe: ListStdDevPipe<ListConnection<i32>, FnMapper<i32, f64>> = list_std_dev_by_fn(list.connect()?, id_i32_to_f64, -1.0)
+                        let sd_pipe: ListStdDevPipe<i32, ListConnection<i32>, FnMapper<i32, f64>> = list_std_dev_by_fn(list.connect()?, id_i32_to_f64, -1.0)
                         let r5: Result<(), CollectionError> = try {
                             let max_pipe: ListExtremeFnPipe<i32, i32, ListConnection<i32>> = list_max_by_fn(list.connect()?, id_i32, -1i32)
                             let r6: Result<(), CollectionError> = try {
@@ -237,7 +237,7 @@ test "list aggregations track snapshots counts sum average std dev and extremes"
 test "emptiness emits once for empty source and suppresses duplicates" {
     let list: SourceList<u32> = SourceList.empty()
     let lres: Result<(), CollectionError> = try {
-        let e_pipe: ListIsEmptyPipe<ListConnection<u32>> = ListIsEmptyPipe.new(list.connect()?, true)
+        let e_pipe: ListIsEmptyPipe<u32, ListConnection<u32>> = ListIsEmptyPipe.new(list.connect()?, true)
         let inner_res: Result<(), CollectionError> = try {
             let first: Vec<bool> = e_pipe.poll()?
             assert_eq_bool_vec(first.view_of(), [true])
@@ -256,9 +256,9 @@ test "emptiness emits once for empty source and suppresses duplicates" {
     let cache: SourceCache<u32, AggRow> = SourceCache.new()
     let cres: Result<(), CollectionError> = try {
         let _ca: ChangeSet<CacheChange<u32, AggRow>> = cache.add_or_update_key(1u32, AggRow { id: 1u32, val: 0i32 })?
-        let ce_pipe: CacheIsEmptyPipe<CacheConnection<u32, AggRow>> = CacheIsEmptyPipe.new(cache.connect()?, true)
+        let ce_pipe: CacheIsEmptyPipe<u32, AggRow, CacheConnection<u32, AggRow>> = CacheIsEmptyPipe.new(cache.connect()?, true)
         let ce_res: Result<(), CollectionError> = try {
-            let cne_pipe: CacheIsEmptyPipe<CacheConnection<u32, AggRow>> = CacheIsEmptyPipe.new(cache.connect()?, false)
+            let cne_pipe: CacheIsEmptyPipe<u32, AggRow, CacheConnection<u32, AggRow>> = CacheIsEmptyPipe.new(cache.connect()?, false)
             let cne_res: Result<(), CollectionError> = try {
                 let ce0: Vec<bool> = ce_pipe.poll()?
                 let cne0: Vec<bool> = cne_pipe.poll()?
@@ -286,13 +286,13 @@ test "cache aggregations track query sum avg std dev and stale extremum removal"
     let r0: Result<(), CollectionError> = try {
         let q_pipe: CacheQueryPipe<u32, AggRow, CacheConnection<u32, AggRow>> = CacheQueryPipe.new(cache.connect()?)
         let r1: Result<(), CollectionError> = try {
-            let c_pipe: CacheCountPipe<CacheConnection<u32, AggRow>> = CacheCountPipe.new(cache.connect()?)
+            let c_pipe: CacheCountPipe<u32, AggRow, CacheConnection<u32, AggRow>> = CacheCountPipe.new(cache.connect()?)
             let r2: Result<(), CollectionError> = try {
                 let s_pipe: CacheSumFnPipe<u32, AggRow, i64, CacheConnection<u32, AggRow>> = cache_sum_by_fn(cache.connect()?, agg_row_val_i64, 0i64)
                 let r3: Result<(), CollectionError> = try {
-                    let a_pipe: CacheAvgPipe<u32, CacheConnection<u32, AggRow>, FnMapper<AggRow, f64>> = cache_avg_by_fn(cache.connect()?, agg_row_val_f64, -1.0)
+                    let a_pipe: CacheAvgPipe<u32, AggRow, CacheConnection<u32, AggRow>, FnMapper<AggRow, f64>> = cache_avg_by_fn(cache.connect()?, agg_row_val_f64, -1.0)
                     let r4: Result<(), CollectionError> = try {
-                        let sd_pipe: CacheStdDevPipe<u32, CacheConnection<u32, AggRow>, FnMapper<AggRow, f64>> = cache_std_dev_by_fn(cache.connect()?, agg_row_val_f64, -1.0)
+                        let sd_pipe: CacheStdDevPipe<u32, AggRow, CacheConnection<u32, AggRow>, FnMapper<AggRow, f64>> = cache_std_dev_by_fn(cache.connect()?, agg_row_val_f64, -1.0)
                         let r5: Result<(), CollectionError> = try {
                             let max_pipe: CacheExtremeFnPipe<u32, AggRow, u32, CacheConnection<u32, AggRow>> = cache_max_by_fn(cache.connect()?, agg_row_val_u32, 0u32)
                             let r6: Result<(), CollectionError> = try {

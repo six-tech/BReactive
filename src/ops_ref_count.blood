@@ -206,7 +206,7 @@ pub fn ListRefCountHub.rollback_start<T: std.Portable>(h: ListRefCountHub<T>, ge
 
 /// Publishes a batch from upstream generation; stale generations are ignored.
 /// Uses DeliveryQueue for Trap 1 single-sub direct-move fanout outside the Mutex.
-pub fn ListRefCountHub.publish<T: std.Clone + std.Portable>(
+pub fn ListRefCountHub.publish<T: std.Clone + std.Portable + std.Storable>(
     h: ListRefCountHub<T>,
     generation: u64,
     move batch: ChangeSet<ListChange<T>>,
@@ -616,7 +616,7 @@ pub fn CacheRefCountHub.rollback_start<K: std.Portable, T: std.Portable>(h: Cach
     } catch { CollectionError.Poisoned => false, CollectionError.MissingKey => false, CollectionError.IndexOutOfRange => false, CollectionError.NestedUpdate => false, CollectionError.Contended => false, CollectionError.Disposed => false }
 }
 
-pub fn CacheRefCountHub.publish<K: std.Clone + std.Eq + std.Hash + std.Portable, T: std.Clone + std.Portable>(
+pub fn CacheRefCountHub.publish<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable>(
     h: CacheRefCountHub<K, T>,
     generation: u64,
     move batch: ChangeSet<CacheChange<K, T>>,

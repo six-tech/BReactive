@@ -127,7 +127,7 @@ priv fn ops_combine_cache_upsert_update<K: std.Clone + std.Eq + std.Hash, T>(
     refresh: bool,
 ) {
     if seen.get_view(key) is .Some(idx_v) {
-        let idx: u64 = idx_v.to_owned()
+        let idx: u64 = idx_v
         if refresh {
             // A refresh after an update in the same batch keeps the updated preferred value.
             refreshes[idx] = true
@@ -709,7 +709,7 @@ priv struct ListCombineSource<T> {
 
 priv fn ops_combine_inc<T: std.Clone + std.Eq + std.Hash>(mut counts: Map<T, u64>, item: T) {
     let next: u64 = match counts.get_view(item) {
-        .Some(v) => v.to_owned() + 1
+        .Some(v) => v + 1
         .None => 1
     }
     counts.insert(item.clone(), next)
@@ -718,7 +718,7 @@ priv fn ops_combine_inc<T: std.Clone + std.Eq + std.Hash>(mut counts: Map<T, u64
 priv fn ops_combine_dec<T: std.Clone + std.Eq + std.Hash>(mut counts: Map<T, u64>, item: T) {
     let next: Option<u64> = match counts.get_view(item) {
         .Some(v) => {
-            let cur: u64 = v.to_owned()
+            let cur: u64 = v
             if cur <= 1 {
                 .Some(0)
             } else {
@@ -1865,7 +1865,7 @@ priv fn ops_combine_apply_cache_source_only<K: std.Clone + std.Eq + std.Hash, T:
     apply_cache_changes(mut c.sources[source_idx].items, mut c.sources[source_idx].order, batch.changes.view_of())
 }
 
-priv fn ops_combine_apply_list_source_only<T: std.Clone + std.Eq + std.Hash>(
+priv fn ops_combine_apply_list_source_only<T: std.Clone + std.Eq + std.Hash + std.Storable>(
     mut c: DynamicListCombiner<T>,
     child_id: u64,
     batch: ChangeSet<ListChange<T>>,
@@ -2356,7 +2356,7 @@ pub fn DynamicCacheCombineStreamPipe.poll<
     T: std.Clone + std.Eq + std.Storable,
     S,
     SP: ChangePipe<ListChange<S>> + ?Discard,
-    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + std.Storable + ?Discard,
     F: CacheStreamConnector<S, K, T, P> + ?Discard,
 >(
     mut s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>,
@@ -2433,7 +2433,7 @@ impl<
     T: std.Clone + std.Eq + std.Storable,
     S,
     SP: ChangePipe<ListChange<S>> + ?Discard,
-    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + ?Discard,
+    P: ChangePipe<CacheChange<K, T>> + CombineSourceClose + std.Storable + ?Discard,
     F: CacheStreamConnector<S, K, T, P> + ?Discard,
 > ChangePipe<CacheChange<K, T>> for DynamicCacheCombineStreamPipe<K, T, S, SP, P, F> {
     fn has_pending(s: DynamicCacheCombineStreamPipe<K, T, S, SP, P, F>) -> bool {
@@ -2613,7 +2613,7 @@ pub fn DynamicListCombineStreamPipe.poll<
     T: std.Clone + std.Eq + std.Hash + std.Storable,
     S,
     SP: ChangePipe<ListChange<S>> + ?Discard,
-    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + std.Storable + ?Discard,
     F: ListStreamConnector<S, T, P> + ?Discard,
 >(
     mut s: DynamicListCombineStreamPipe<T, S, SP, P, F>,
@@ -2688,7 +2688,7 @@ impl<
     T: std.Clone + std.Eq + std.Hash + std.Storable,
     S,
     SP: ChangePipe<ListChange<S>> + ?Discard,
-    P: ChangePipe<ListChange<T>> + CombineSourceClose + ?Discard,
+    P: ChangePipe<ListChange<T>> + CombineSourceClose + std.Storable + ?Discard,
     F: ListStreamConnector<S, T, P> + ?Discard,
 > ChangePipe<ListChange<T>> for DynamicListCombineStreamPipe<T, S, SP, P, F> {
     fn has_pending(s: DynamicListCombineStreamPipe<T, S, SP, P, F>) -> bool {

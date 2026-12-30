@@ -279,7 +279,7 @@ pub fn ListUpdater.load<T: std.Clone + std.Storable>(mut u: ListUpdater<T>, move
     u.add_range(items.clone())
 }
 
-pub fn ListUpdater.edit_diff_with<T: std.Clone>(
+pub fn ListUpdater.edit_diff_with<T: std.Clone + std.Storable>(
     mut u: ListUpdater<T>,
     next: [T],
     mut ws: ListDiffWorkspace,
@@ -294,7 +294,7 @@ pub fn ListUpdater.edit_diff_with<T: std.Clone>(
     Vec.append_move(mut u.changes, move delta)
 }
 
-pub fn ListUpdater.edit_diff_by<T: std.Clone>(
+pub fn ListUpdater.edit_diff_by<T: std.Clone + std.Storable>(
     mut u: ListUpdater<T>,
     next: [T],
     eq_fn: (T, T) -> bool,
@@ -303,7 +303,7 @@ pub fn ListUpdater.edit_diff_by<T: std.Clone>(
     u.edit_diff_with(next, mut ws, eq_fn)
 }
 
-pub fn ListUpdater.edit_diff<T: std.Clone + std.Eq>(mut u: ListUpdater<T>, next: [T]) {
+pub fn ListUpdater.edit_diff<T: std.Clone + std.Eq + std.Storable>(mut u: ListUpdater<T>, next: [T]) {
     u.edit_diff_by(next) { a, b => a == b }
 }
 

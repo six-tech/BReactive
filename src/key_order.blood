@@ -130,7 +130,7 @@ priv fn current_position<K>(order: KeyOrder<K>, stale: u64) -> u64 {
 
 pub fn KeyOrder.ticket_of_key<K: std.Eq + std.Hash>(order: KeyOrder<K>, key: K) -> Option<KeyTicket> {
     if order.ticket_of.get_view(key) is .Some(t) {
-        .Some(KeyTicket { raw: t.to_owned() })
+        .Some(KeyTicket { raw: t })
     } else {
         .None
     }
@@ -138,7 +138,7 @@ pub fn KeyOrder.ticket_of_key<K: std.Eq + std.Hash>(order: KeyOrder<K>, key: K) 
 
 pub fn KeyOrder.index_of<K: std.Eq + std.Hash>(order: KeyOrder<K>, key: K) -> Option<u64> {
     if order.ticket_of.get_view(key) is .Some(ticket) {
-        .Some(current_position(order, order.positions[ticket.to_owned()]))
+        .Some(current_position(order, order.positions[ticket]))
     } else {
         .None
     }

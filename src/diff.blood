@@ -170,7 +170,7 @@ priv fn replace_middle<T: std.Clone>(old_slice: [T], new_slice: [T], start_index
     out.push(.AddRange { index: start_index, items: move new_vec })
 }
 
-priv fn bounded_middle_diff<T: std.Clone>(
+priv fn bounded_middle_diff<T: std.Clone + std.Storable>(
     old_slice: [T],
     new_slice: [T],
     start_index: u64,
@@ -233,7 +233,7 @@ priv fn bounded_middle_diff<T: std.Clone>(
 }
 
 /// Computes minimal-delta list changes into out, reusing ws scratch capacity (Trap 2).
-pub fn diff_list_by_with<T: std.Clone>(
+pub fn diff_list_by_with<T: std.Clone + std.Storable>(
     old_slice: [T],
     new_slice: [T],
     mut ws: ListDiffWorkspace,
@@ -338,7 +338,7 @@ pub fn diff_list_by_with<T: std.Clone>(
 }
 
 /// Computes minimal-delta list changes using a custom equality closure.
-pub fn diff_list_by<T: std.Clone>(
+pub fn diff_list_by<T: std.Clone + std.Storable>(
     old_slice: [T],
     new_slice: [T],
     eq_fn: (T, T) -> bool,
@@ -350,12 +350,12 @@ pub fn diff_list_by<T: std.Clone>(
 }
 
 /// Computes minimal-delta list changes using Eq.
-pub fn diff_list<T: std.Clone + std.Eq>(old_slice: [T], new_slice: [T]) -> Vec<ListChange<T>> {
+pub fn diff_list<T: std.Clone + std.Eq + std.Storable>(old_slice: [T], new_slice: [T]) -> Vec<ListChange<T>> {
     diff_list_by(old_slice, new_slice) { a, b => a == b }
 }
 
 /// Applies list changes front to back to target (matching SourceList mirror semantics).
-pub fn apply_list_changes<T: std.Clone>(mut target: Vec<T>, changes: [ListChange<T>]) {
+pub fn apply_list_changes<T: std.Clone + std.Storable>(mut target: Vec<T>, changes: [ListChange<T>]) {
     for change in changes {
         match change {
             .Add { index, item } => {
@@ -521,7 +521,7 @@ pub fn minimal_moves_within<K: std.Clone + std.Eq + std.Hash>(
     ws.seq_keys.clear()
     for i in 0..w_len {
         if ws.ranks.get_view(working[i]) is .Some(r) {
-            ws.seq_ranks.push(r.to_owned())
+            ws.seq_ranks.push(r)
             ws.seq_keys.push(working[i].clone())
         }
     }

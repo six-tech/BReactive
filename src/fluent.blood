@@ -1035,36 +1035,36 @@ impl<P: ?Discard + ClosePipe, T, A, SA> ClosePipe for OnNonePipe<P, T, A, SA> {
 // ClosePipe implementations: ops_aggregate, ops_switch_merge, ops_combine, ops_join, ops_tree, ops_true_for
 // ============================================================================
 
-impl<P: ?Discard + ClosePipe> ClosePipe for ListCountPipe<P> {
-    fn close_pipe(move s: ListCountPipe<P>) {
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ListCountPipe<T, P> {
+    fn close_pipe(move s: ListCountPipe<T, P>) {
         let upstream: P = ListCountPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<P: ?Discard + ClosePipe> ClosePipe for CacheCountPipe<P> {
-    fn close_pipe(move s: CacheCountPipe<P>) {
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheCountPipe<K, T, P> {
+    fn close_pipe(move s: CacheCountPipe<K, T, P>) {
         let upstream: P = CacheCountPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<P: ?Discard + ClosePipe> ClosePipe for ListIsEmptyPipe<P> {
-    fn close_pipe(move s: ListIsEmptyPipe<P>) {
+impl<T, P: ?Discard + ClosePipe> ClosePipe for ListIsEmptyPipe<T, P> {
+    fn close_pipe(move s: ListIsEmptyPipe<T, P>) {
         let upstream: P = ListIsEmptyPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<P: ?Discard + ClosePipe> ClosePipe for CacheIsEmptyPipe<P> {
-    fn close_pipe(move s: CacheIsEmptyPipe<P>) {
+impl<K, T, P: ?Discard + ClosePipe> ClosePipe for CacheIsEmptyPipe<K, T, P> {
+    fn close_pipe(move s: CacheIsEmptyPipe<K, T, P>) {
         let upstream: P = CacheIsEmptyPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<N, P: ?Discard + ClosePipe, M> ClosePipe for ListSumPipe<N, P, M> {
-    fn close_pipe(move s: ListSumPipe<N, P, M>) {
+impl<T, N, P: ?Discard + ClosePipe, M> ClosePipe for ListSumPipe<T, N, P, M> {
+    fn close_pipe(move s: ListSumPipe<T, N, P, M>) {
         let upstream: P = ListSumPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
@@ -1077,8 +1077,8 @@ impl<T, N, P: ?Discard + ClosePipe> ClosePipe for ListSumFnPipe<T, N, P> {
     }
 }
 
-impl<K, N, P: ?Discard + ClosePipe, M> ClosePipe for CacheSumPipe<K, N, P, M> {
-    fn close_pipe(move s: CacheSumPipe<K, N, P, M>) {
+impl<K, T, N, P: ?Discard + ClosePipe, M> ClosePipe for CacheSumPipe<K, T, N, P, M> {
+    fn close_pipe(move s: CacheSumPipe<K, T, N, P, M>) {
         let upstream: P = CacheSumPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
@@ -1091,36 +1091,36 @@ impl<K, T, N, P: ?Discard + ClosePipe> ClosePipe for CacheSumFnPipe<K, T, N, P> 
     }
 }
 
-impl<P: ?Discard + ClosePipe, M> ClosePipe for ListAvgPipe<P, M> {
-    fn close_pipe(move s: ListAvgPipe<P, M>) {
+impl<T, P: ?Discard + ClosePipe, M> ClosePipe for ListAvgPipe<T, P, M> {
+    fn close_pipe(move s: ListAvgPipe<T, P, M>) {
         let upstream: P = ListAvgPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<K, P: ?Discard + ClosePipe, M> ClosePipe for CacheAvgPipe<K, P, M> {
-    fn close_pipe(move s: CacheAvgPipe<K, P, M>) {
+impl<K, T, P: ?Discard + ClosePipe, M> ClosePipe for CacheAvgPipe<K, T, P, M> {
+    fn close_pipe(move s: CacheAvgPipe<K, T, P, M>) {
         let upstream: P = CacheAvgPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<P: ?Discard + ClosePipe, M> ClosePipe for ListStdDevPipe<P, M> {
-    fn close_pipe(move s: ListStdDevPipe<P, M>) {
+impl<T, P: ?Discard + ClosePipe, M> ClosePipe for ListStdDevPipe<T, P, M> {
+    fn close_pipe(move s: ListStdDevPipe<T, P, M>) {
         let upstream: P = ListStdDevPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<K, P: ?Discard + ClosePipe, M> ClosePipe for CacheStdDevPipe<K, P, M> {
-    fn close_pipe(move s: CacheStdDevPipe<K, P, M>) {
+impl<K, T, P: ?Discard + ClosePipe, M> ClosePipe for CacheStdDevPipe<K, T, P, M> {
+    fn close_pipe(move s: CacheStdDevPipe<K, T, P, M>) {
         let upstream: P = CacheStdDevPipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
 }
 
-impl<S, P: ?Discard + ClosePipe, M> ClosePipe for ListExtremePipe<S, P, M> {
-    fn close_pipe(move s: ListExtremePipe<S, P, M>) {
+impl<T, S, P: ?Discard + ClosePipe, M> ClosePipe for ListExtremePipe<T, S, P, M> {
+    fn close_pipe(move s: ListExtremePipe<T, S, P, M>) {
         let upstream: P = ListExtremePipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
@@ -1133,8 +1133,8 @@ impl<T, S, P: ?Discard + ClosePipe> ClosePipe for ListExtremeFnPipe<T, S, P> {
     }
 }
 
-impl<K, S, P: ?Discard + ClosePipe, M> ClosePipe for CacheExtremePipe<K, S, P, M> {
-    fn close_pipe(move s: CacheExtremePipe<K, S, P, M>) {
+impl<K, T, S, P: ?Discard + ClosePipe, M> ClosePipe for CacheExtremePipe<K, T, S, P, M> {
+    fn close_pipe(move s: CacheExtremePipe<K, T, S, P, M>) {
         let upstream: P = CacheExtremePipe.into_pipe(move s)
         ClosePipe.close_pipe(move upstream)
     }
@@ -1850,21 +1850,21 @@ pub fn ListStream.collect_update_stats<T, P: ?Discard + ChangePipe<ListChange<T>
 
 pub fn ListStream.count<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     move s: ListStream<T, P>,
-) -> ValueStream<u64, ListCountPipe<P>> {
+) -> ValueStream<u64, ListCountPipe<T, P>> {
     let up: P = ListStream.into_inner(move s)
     ValueStream { pipe: ListCountPipe.new<T, P>(move up), _marker: .None }
 }
 
 pub fn ListStream.is_empty<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     move s: ListStream<T, P>,
-) -> ValueStream<bool, ListIsEmptyPipe<P>> {
+) -> ValueStream<bool, ListIsEmptyPipe<T, P>> {
     let up: P = ListStream.into_inner(move s)
     ValueStream { pipe: list_is_empty<T, P>(move up), _marker: .None }
 }
 
 pub fn ListStream.is_not_empty<T, P: ?Discard + ChangePipe<ListChange<T>>>(
     move s: ListStream<T, P>,
-) -> ValueStream<bool, ListIsEmptyPipe<P>> {
+) -> ValueStream<bool, ListIsEmptyPipe<T, P>> {
     let up: P = ListStream.into_inner(move s)
     ValueStream { pipe: list_is_not_empty<T, P>(move up), _marker: .None }
 }
@@ -2361,21 +2361,21 @@ pub fn CacheStream.collect_update_stats<K, T, P: ?Discard + ChangePipe<CacheChan
 
 pub fn CacheStream.count<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
     move s: CacheStream<K, T, P>,
-) -> ValueStream<u64, CacheCountPipe<P>> {
+) -> ValueStream<u64, CacheCountPipe<K, T, P>> {
     let up: P = CacheStream.into_inner(move s)
     ValueStream { pipe: CacheCountPipe.new<K, T, P>(move up), _marker: .None }
 }
 
 pub fn CacheStream.is_empty<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
     move s: CacheStream<K, T, P>,
-) -> ValueStream<bool, CacheIsEmptyPipe<P>> {
+) -> ValueStream<bool, CacheIsEmptyPipe<K, T, P>> {
     let up: P = CacheStream.into_inner(move s)
     ValueStream { pipe: cache_is_empty<K, T, P>(move up), _marker: .None }
 }
 
 pub fn CacheStream.is_not_empty<K, T, P: ?Discard + ChangePipe<CacheChange<K, T>>>(
     move s: CacheStream<K, T, P>,
-) -> ValueStream<bool, CacheIsEmptyPipe<P>> {
+) -> ValueStream<bool, CacheIsEmptyPipe<K, T, P>> {
     let up: P = CacheStream.into_inner(move s)
     ValueStream { pipe: cache_is_not_empty<K, T, P>(move up), _marker: .None }
 }

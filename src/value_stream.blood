@@ -1452,7 +1452,7 @@ pub fn DistinctPipe.into_upstream<P: ?Discard, T>(move s: DistinctPipe<P, T>) ->
     move upstream
 }
 
-impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Eq> ValuePipe<T> for DistinctPipe<P, T> {
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Eq + std.Storable> ValuePipe<T> for DistinctPipe<P, T> {
     fn has_pending(s: DistinctPipe<P, T>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1501,7 +1501,7 @@ pub fn DistinctByPipe.into_upstream<P: ?Discard, T, E>(move s: DistinctByPipe<P,
     move upstream
 }
 
-impl<P: ?Discard + ValuePipe<T>, T: std.Clone, E: ValueEquality<T>> ValuePipe<T> for DistinctByPipe<P, T, E> {
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone + std.Storable, E: ValueEquality<T>> ValuePipe<T> for DistinctByPipe<P, T, E> {
     fn has_pending(s: DistinctByPipe<P, T, E>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }
@@ -1776,7 +1776,7 @@ pub fn CombineLatestPipe.into_upstreams<P1: ?Discard, P2: ?Discard, T, U, R, C>(
     (move left, move right)
 }
 
-impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for CombineLatestPipe<P1, P2, T, U, R, C> {
+impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone + std.Storable, U: std.Clone + std.Storable, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for CombineLatestPipe<P1, P2, T, U, R, C> {
     fn has_pending(s: CombineLatestPipe<P1, P2, T, U, R, C>) -> bool {
         ValuePipe.has_pending(s.left) || ValuePipe.has_pending(s.right)
     }
@@ -1858,7 +1858,7 @@ pub fn WithLatestFromPipe.into_upstreams<P1: ?Discard, P2: ?Discard, T, U, R, C>
     (move primary, move other)
 }
 
-impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for WithLatestFromPipe<P1, P2, T, U, R, C> {
+impl<P1: ?Discard + ValuePipe<T>, P2: ?Discard + ValuePipe<U>, T: std.Clone, U: std.Clone + std.Storable, R, C: ValueCombiner<T, U, R>> ValuePipe<R> for WithLatestFromPipe<P1, P2, T, U, R, C> {
     fn has_pending(s: WithLatestFromPipe<P1, P2, T, U, R, C>) -> bool {
         ValuePipe.has_pending(s.primary) || ValuePipe.has_pending(s.other)
     }
@@ -1925,7 +1925,7 @@ pub fn ScanPipe.into_upstream<P: ?Discard, T, A, F>(move s: ScanPipe<P, T, A, F>
     move upstream
 }
 
-impl<P: ?Discard + ValuePipe<T>, T: std.Clone, A: std.Clone, F: ValueAccumulator<A, T>> ValuePipe<A> for ScanPipe<P, T, A, F> {
+impl<P: ?Discard + ValuePipe<T>, T: std.Clone, A: std.Clone + std.Storable, F: ValueAccumulator<A, T>> ValuePipe<A> for ScanPipe<P, T, A, F> {
     fn has_pending(s: ScanPipe<P, T, A, F>) -> bool {
         ValuePipe.has_pending(s.upstream)
     }

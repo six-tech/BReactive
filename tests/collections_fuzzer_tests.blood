@@ -367,7 +367,7 @@ test "fuzzer_suspension_mid_connect_and_edit_diff_50_seeds" {
                         for e in previous { assert e.key == 3 }
                     }
                     other => {
-                        assert match other.key_view() { .Some(kv) => kv.to_owned() == 3, .None => false }
+                        assert match other.key_view() { .Some(kv) => kv == 3, .None => false }
                     }
                 }
             }

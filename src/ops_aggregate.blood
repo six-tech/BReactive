@@ -977,7 +977,7 @@ pub fn ListQueryState.new<T>() -> ListQueryState<T> {
     ListQueryState { items: [] }
 }
 
-pub fn ListQueryState.apply_batch<T: std.Clone>(mut s: ListQueryState<T>, batch: ChangeSet<ListChange<T>>) -> bool {
+pub fn ListQueryState.apply_batch<T: std.Clone + std.Storable>(mut s: ListQueryState<T>, batch: ChangeSet<ListChange<T>>) -> bool {
     if batch.is_empty() {
         return false
     }
@@ -1061,20 +1061,21 @@ priv fn map_coll_err(err: CollectionError) -> ReactiveError {
     }
 }
 
-pub linear struct ListCountPipe<P> {
+pub linear struct ListCountPipe<T, P> {
     priv pipe: P
     priv state: ListCountState
+    priv _marker: Option<T>
 }
 
-pub fn ListCountPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListCountPipe<P> {
-    ListCountPipe { pipe, state: ListCountState.new() }
+pub fn ListCountPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListCountPipe<T, P> {
+    ListCountPipe { pipe, state: ListCountState.new(), _marker: .None }
 }
 
-pub fn ListCountPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListCountPipe<P>) -> bool {
+pub fn ListCountPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListCountPipe<T, P>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn ListCountPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: ListCountPipe<P>) -> Vec<u64> fails { CollectionError } {
+pub fn ListCountPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: ListCountPipe<T, P>) -> Vec<u64> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
     }
@@ -1088,25 +1089,27 @@ pub fn ListCountPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: Lis
     out
 }
 
-pub fn ListCountPipe.into_pipe<P: ?Discard>(move p: ListCountPipe<P>) -> P {
-    let ListCountPipe { pipe, state: _s } = p
+pub fn ListCountPipe.into_pipe<T, P: ?Discard>(move p: ListCountPipe<T, P>) -> P {
+    let ListCountPipe { pipe, state: _s, _marker: _m } = p
     move pipe
 }
 
-pub linear struct CacheCountPipe<P> {
+pub linear struct CacheCountPipe<K, T, P> {
     priv pipe: P
     priv state: CacheCountState
+    priv _marker_k: Option<K>
+    priv _marker_t: Option<T>
 }
 
-pub fn CacheCountPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheCountPipe<P> {
-    CacheCountPipe { pipe, state: CacheCountState.new() }
+pub fn CacheCountPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheCountPipe<K, T, P> {
+    CacheCountPipe { pipe, state: CacheCountState.new(), _marker_k: .None, _marker_t: .None }
 }
 
-pub fn CacheCountPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheCountPipe<P>) -> bool {
+pub fn CacheCountPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheCountPipe<K, T, P>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn CacheCountPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mut p: CacheCountPipe<P>) -> Vec<u64> fails { CollectionError } {
+pub fn CacheCountPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mut p: CacheCountPipe<K, T, P>) -> Vec<u64> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
     }
@@ -1120,30 +1123,32 @@ pub fn CacheCountPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mu
     out
 }
 
-pub fn CacheCountPipe.into_pipe<P: ?Discard>(move p: CacheCountPipe<P>) -> P {
-    let CacheCountPipe { pipe, state: _s } = p
+pub fn CacheCountPipe.into_pipe<K, T, P: ?Discard>(move p: CacheCountPipe<K, T, P>) -> P {
+    let CacheCountPipe { pipe, state: _s, _marker_k: _mk, _marker_t: _mt } = p
     move pipe
 }
 
-pub linear struct ListIsEmptyPipe<P> {
+pub linear struct ListIsEmptyPipe<T, P> {
     priv pipe: P
     priv count: ListCountState
     priv emptiness: EmptinessState
+    priv _marker: Option<T>
 }
 
-pub fn ListIsEmptyPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P, want_empty: bool) -> ListIsEmptyPipe<P> {
+pub fn ListIsEmptyPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P, want_empty: bool) -> ListIsEmptyPipe<T, P> {
     ListIsEmptyPipe {
         pipe,
         count: ListCountState.new(),
         emptiness: EmptinessState.new(want_empty),
+        _marker: .None,
     }
 }
 
-pub fn ListIsEmptyPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListIsEmptyPipe<P>) -> bool {
+pub fn ListIsEmptyPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard>(p: ListIsEmptyPipe<T, P>) -> bool {
     p.emptiness.last is .None || ChangePipe.has_pending(p.pipe)
 }
 
-pub fn ListIsEmptyPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: ListIsEmptyPipe<P>) -> Vec<bool> fails { CollectionError } {
+pub fn ListIsEmptyPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: ListIsEmptyPipe<T, P>) -> Vec<bool> fails { CollectionError } {
     let out: Vec<bool> = []
     if ChangePipe.has_pending(p.pipe) {
         let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut p.pipe)?
@@ -1161,30 +1166,34 @@ pub fn ListIsEmptyPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard>(mut p: L
     out
 }
 
-pub fn ListIsEmptyPipe.into_pipe<P: ?Discard>(move p: ListIsEmptyPipe<P>) -> P {
-    let ListIsEmptyPipe { pipe, count: _c, emptiness: _e } = p
+pub fn ListIsEmptyPipe.into_pipe<T, P: ?Discard>(move p: ListIsEmptyPipe<T, P>) -> P {
+    let ListIsEmptyPipe { pipe, count: _c, emptiness: _e, _marker: _m } = p
     move pipe
 }
 
-pub linear struct CacheIsEmptyPipe<P> {
+pub linear struct CacheIsEmptyPipe<K, T, P> {
     priv pipe: P
     priv count: CacheCountState
     priv emptiness: EmptinessState
+    priv _marker_k: Option<K>
+    priv _marker_t: Option<T>
 }
 
-pub fn CacheIsEmptyPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P, want_empty: bool) -> CacheIsEmptyPipe<P> {
+pub fn CacheIsEmptyPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P, want_empty: bool) -> CacheIsEmptyPipe<K, T, P> {
     CacheIsEmptyPipe {
         pipe,
         count: CacheCountState.new(),
         emptiness: EmptinessState.new(want_empty),
+        _marker_k: .None,
+        _marker_t: .None,
     }
 }
 
-pub fn CacheIsEmptyPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheIsEmptyPipe<P>) -> bool {
+pub fn CacheIsEmptyPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(p: CacheIsEmptyPipe<K, T, P>) -> bool {
     p.emptiness.last is .None || ChangePipe.has_pending(p.pipe)
 }
 
-pub fn CacheIsEmptyPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mut p: CacheIsEmptyPipe<P>) -> Vec<bool> fails { CollectionError } {
+pub fn CacheIsEmptyPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(mut p: CacheIsEmptyPipe<K, T, P>) -> Vec<bool> fails { CollectionError } {
     let out: Vec<bool> = []
     if ChangePipe.has_pending(p.pipe) {
         let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut p.pipe)?
@@ -1202,15 +1211,16 @@ pub fn CacheIsEmptyPipe.poll<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     out
 }
 
-pub fn CacheIsEmptyPipe.into_pipe<P: ?Discard>(move p: CacheIsEmptyPipe<P>) -> P {
-    let CacheIsEmptyPipe { pipe, count: _c, emptiness: _e } = p
+pub fn CacheIsEmptyPipe.into_pipe<K, T, P: ?Discard>(move p: CacheIsEmptyPipe<K, T, P>) -> P {
+    let CacheIsEmptyPipe { pipe, count: _c, emptiness: _e, _marker_k: _mk, _marker_t: _mt } = p
     move pipe
 }
 
-pub linear struct ListSumPipe<N, P, M> {
+pub linear struct ListSumPipe<T, N, P, M> {
     priv pipe: P
     priv selector: M
     priv state: ListSumState<N>
+    priv _marker: Option<T>
 }
 
 /// Owned-output selector trait for generic Layer B aggregate pipes (mirrors OwnedMapper from value_stream.blood).
@@ -1272,15 +1282,16 @@ pub fn ListSumPipe.new<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<Li
     move pipe: P,
     move selector: M,
     dummy: N,
-) -> ListSumPipe<N, P, M> {
+) -> ListSumPipe<T, N, P, M> {
     ListSumPipe {
         pipe,
         selector,
         state: ListSumState.new(dummy),
+        _marker: .None,
     }
 }
 
-pub fn ListSumPipe.has_pending<T, N, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListSumPipe<N, P, M>) -> bool {
+pub fn ListSumPipe.has_pending<T, N, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListSumPipe<T, N, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
@@ -1311,13 +1322,13 @@ priv fn poll_list_sum_inner<T, N: Numeric + std.Copy + std.Storable, P: ChangePi
 }
 
 pub fn ListSumPipe.poll<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>>(
-    mut p: ListSumPipe<N, P, M>,
+    mut p: ListSumPipe<T, N, P, M>,
 ) -> Vec<N> from {} fails { CollectionError } {
     poll_list_sum_inner(mut p.pipe, mut p.state, p.selector)?
 }
 
-pub fn ListSumPipe.into_pipe<N, P: ?Discard, M>(move p: ListSumPipe<N, P, M>) -> P {
-    let ListSumPipe { pipe, selector: _m, state: _s } = p
+pub fn ListSumPipe.into_pipe<T, N, P: ?Discard, M>(move p: ListSumPipe<T, N, P, M>) -> P {
+    let ListSumPipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1361,29 +1372,31 @@ pub fn ListSumFnPipe.into_pipe<T, N, P: ?Discard>(move p: ListSumFnPipe<T, N, P>
     move pipe
 }
 
-pub linear struct CacheSumPipe<K, N, P, M> {
+pub linear struct CacheSumPipe<K, T, N, P, M> {
     priv pipe: P
     priv selector: M
     priv state: CacheSumState<K, N>
+    priv _marker: Option<T>
 }
 
 pub fn CacheSumPipe.new<K, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>>(
     move pipe: P,
     move selector: M,
     dummy: N,
-) -> CacheSumPipe<K, N, P, M> {
+) -> CacheSumPipe<K, T, N, P, M> {
     CacheSumPipe {
         pipe,
         selector,
         state: CacheSumState.new(dummy),
+        _marker: .None,
     }
 }
 
-pub fn CacheSumPipe.has_pending<K, T, N, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheSumPipe<K, N, P, M>) -> bool {
+pub fn CacheSumPipe.has_pending<K, T, N, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheSumPipe<K, T, N, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
-priv fn apply_cache_sum_sel<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, M: ValueSelector<T, N>>(
+priv fn apply_cache_sum_sel<K: std.Clone + std.Eq + std.Hash + std.Storable, T, N: Numeric + std.Copy + std.Storable, M: ValueSelector<T, N>>(
     mut st: CacheSumState<K, N>,
     changes: [CacheChange<K, T>],
     sel: M,
@@ -1391,8 +1404,8 @@ priv fn apply_cache_sum_sel<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + st
     st.apply_changes_with(changes, { item => ValueSelector.select_value(sel, item) }) is .Some(_)
 }
 
-pub fn CacheSumPipe.poll<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>>(
-    mut p: CacheSumPipe<K, N, P, M>,
+pub fn CacheSumPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>>(
+    mut p: CacheSumPipe<K, T, N, P, M>,
 ) -> Vec<N> from {} fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1407,8 +1420,8 @@ pub fn CacheSumPipe.poll<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.C
     out
 }
 
-pub fn CacheSumPipe.into_pipe<K, N, P: ?Discard, M>(move p: CacheSumPipe<K, N, P, M>) -> P {
-    let CacheSumPipe { pipe, selector: _m, state: _s } = p
+pub fn CacheSumPipe.into_pipe<K, T, N, P: ?Discard, M>(move p: CacheSumPipe<K, T, N, P, M>) -> P {
+    let CacheSumPipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1430,7 +1443,7 @@ pub fn CacheSumFnPipe.has_pending<K, T, N, P: ChangePipe<CacheChange<K, T>> + ?D
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn CacheSumFnPipe.poll<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+pub fn CacheSumFnPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     mut p: CacheSumFnPipe<K, T, N, P>,
 ) -> Vec<N> from {} fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -1452,25 +1465,27 @@ pub fn CacheSumFnPipe.into_pipe<K, T, N, P: ?Discard>(move p: CacheSumFnPipe<K, 
     move pipe
 }
 
-pub linear struct ListAvgPipe<P, M> {
+pub linear struct ListAvgPipe<T, P, M> {
     priv pipe: P
     priv selector: M
     priv state: ListAvgState
+    priv _marker: Option<T>
 }
 
 pub fn ListAvgPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
     move pipe: P,
     move selector: M,
     empty_value: f64,
-) -> ListAvgPipe<P, M> {
+) -> ListAvgPipe<T, P, M> {
     ListAvgPipe {
         pipe,
         selector,
         state: ListAvgState.new(empty_value),
+        _marker: .None,
     }
 }
 
-pub fn ListAvgPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListAvgPipe<P, M>) -> bool {
+pub fn ListAvgPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListAvgPipe<T, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
@@ -1483,7 +1498,7 @@ priv fn apply_list_avg_sel<T, M: Mapper<T, f64>>(
 }
 
 pub fn ListAvgPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
-    mut p: ListAvgPipe<P, M>,
+    mut p: ListAvgPipe<T, P, M>,
 ) -> Vec<f64> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1498,8 +1513,8 @@ pub fn ListAvgPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T,
     out
 }
 
-pub fn ListAvgPipe.into_pipe<P: ?Discard, M>(move p: ListAvgPipe<P, M>) -> P {
-    let ListAvgPipe { pipe, selector: _m, state: _s } = p
+pub fn ListAvgPipe.into_pipe<T, P: ?Discard, M>(move p: ListAvgPipe<T, P, M>) -> P {
+    let ListAvgPipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1507,33 +1522,35 @@ pub fn list_avg_by_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
     move pipe: P,
     func: fn(T) -> f64,
     empty_value: f64,
-) -> ListAvgPipe<P, FnMapper<T, f64>> {
+) -> ListAvgPipe<T, P, FnMapper<T, f64>> {
     ListAvgPipe.new(move pipe, FnMapper.new(func), empty_value)
 }
 
-pub linear struct CacheAvgPipe<K, P, M> {
+pub linear struct CacheAvgPipe<K, T, P, M> {
     priv pipe: P
     priv selector: M
     priv state: CacheAvgState<K>
+    priv _marker: Option<T>
 }
 
 pub fn CacheAvgPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
     move pipe: P,
     move selector: M,
     empty_value: f64,
-) -> CacheAvgPipe<K, P, M> {
+) -> CacheAvgPipe<K, T, P, M> {
     CacheAvgPipe {
         pipe,
         selector,
         state: CacheAvgState.new(empty_value),
+        _marker: .None,
     }
 }
 
-pub fn CacheAvgPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheAvgPipe<K, P, M>) -> bool {
+pub fn CacheAvgPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheAvgPipe<K, T, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
-priv fn apply_cache_avg_sel<K: std.Clone + std.Eq + std.Hash, T, M: Mapper<T, f64>>(
+priv fn apply_cache_avg_sel<K: std.Clone + std.Eq + std.Hash + std.Storable, T, M: Mapper<T, f64>>(
     mut st: CacheAvgState<K>,
     changes: [CacheChange<K, T>],
     sel: M,
@@ -1541,8 +1558,8 @@ priv fn apply_cache_avg_sel<K: std.Clone + std.Eq + std.Hash, T, M: Mapper<T, f6
     st.apply_changes_with(changes, { item => Mapper.map(sel, item) })
 }
 
-pub fn CacheAvgPipe.poll<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
-    mut p: CacheAvgPipe<K, P, M>,
+pub fn CacheAvgPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
+    mut p: CacheAvgPipe<K, T, P, M>,
 ) -> Vec<f64> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1557,8 +1574,8 @@ pub fn CacheAvgPipe.poll<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<Cach
     out
 }
 
-pub fn CacheAvgPipe.into_pipe<K, P: ?Discard, M>(move p: CacheAvgPipe<K, P, M>) -> P {
-    let CacheAvgPipe { pipe, selector: _m, state: _s } = p
+pub fn CacheAvgPipe.into_pipe<K, T, P: ?Discard, M>(move p: CacheAvgPipe<K, T, P, M>) -> P {
+    let CacheAvgPipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1566,29 +1583,31 @@ pub fn cache_avg_by_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     move pipe: P,
     func: fn(T) -> f64,
     empty_value: f64,
-) -> CacheAvgPipe<K, P, FnMapper<T, f64>> {
+) -> CacheAvgPipe<K, T, P, FnMapper<T, f64>> {
     CacheAvgPipe.new(move pipe, FnMapper.new(func), empty_value)
 }
 
-pub linear struct ListStdDevPipe<P, M> {
+pub linear struct ListStdDevPipe<T, P, M> {
     priv pipe: P
     priv selector: M
     priv state: ListStdDevState
+    priv _marker: Option<T>
 }
 
 pub fn ListStdDevPipe.new<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
     move pipe: P,
     move selector: M,
     fallback_value: f64,
-) -> ListStdDevPipe<P, M> {
+) -> ListStdDevPipe<T, P, M> {
     ListStdDevPipe {
         pipe,
         selector,
         state: ListStdDevState.new(fallback_value),
+        _marker: .None,
     }
 }
 
-pub fn ListStdDevPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListStdDevPipe<P, M>) -> bool {
+pub fn ListStdDevPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListStdDevPipe<T, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
@@ -1601,7 +1620,7 @@ priv fn apply_list_stddev_sel<T, M: Mapper<T, f64>>(
 }
 
 pub fn ListStdDevPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>>(
-    mut p: ListStdDevPipe<P, M>,
+    mut p: ListStdDevPipe<T, P, M>,
 ) -> Vec<f64> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1616,8 +1635,8 @@ pub fn ListStdDevPipe.poll<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper
     out
 }
 
-pub fn ListStdDevPipe.into_pipe<P: ?Discard, M>(move p: ListStdDevPipe<P, M>) -> P {
-    let ListStdDevPipe { pipe, selector: _m, state: _s } = p
+pub fn ListStdDevPipe.into_pipe<T, P: ?Discard, M>(move p: ListStdDevPipe<T, P, M>) -> P {
+    let ListStdDevPipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1625,33 +1644,35 @@ pub fn list_std_dev_by_fn<T, P: ChangePipe<ListChange<T>> + ?Discard>(
     move pipe: P,
     func: fn(T) -> f64,
     fallback_value: f64,
-) -> ListStdDevPipe<P, FnMapper<T, f64>> {
+) -> ListStdDevPipe<T, P, FnMapper<T, f64>> {
     ListStdDevPipe.new(move pipe, FnMapper.new(func), fallback_value)
 }
 
-pub linear struct CacheStdDevPipe<K, P, M> {
+pub linear struct CacheStdDevPipe<K, T, P, M> {
     priv pipe: P
     priv selector: M
     priv state: CacheStdDevState<K>
+    priv _marker: Option<T>
 }
 
 pub fn CacheStdDevPipe.new<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
     move pipe: P,
     move selector: M,
     fallback_value: f64,
-) -> CacheStdDevPipe<K, P, M> {
+) -> CacheStdDevPipe<K, T, P, M> {
     CacheStdDevPipe {
         pipe,
         selector,
         state: CacheStdDevState.new(fallback_value),
+        _marker: .None,
     }
 }
 
-pub fn CacheStdDevPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheStdDevPipe<K, P, M>) -> bool {
+pub fn CacheStdDevPipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheStdDevPipe<K, T, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
-priv fn apply_cache_stddev_sel<K: std.Clone + std.Eq + std.Hash, T, M: Mapper<T, f64>>(
+priv fn apply_cache_stddev_sel<K: std.Clone + std.Eq + std.Hash + std.Storable, T, M: Mapper<T, f64>>(
     mut st: CacheStdDevState<K>,
     changes: [CacheChange<K, T>],
     sel: M,
@@ -1659,8 +1680,8 @@ priv fn apply_cache_stddev_sel<K: std.Clone + std.Eq + std.Hash, T, M: Mapper<T,
     st.apply_changes_with(changes, { item => Mapper.map(sel, item) })
 }
 
-pub fn CacheStdDevPipe.poll<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
-    mut p: CacheStdDevPipe<K, P, M>,
+pub fn CacheStdDevPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>>(
+    mut p: CacheStdDevPipe<K, T, P, M>,
 ) -> Vec<f64> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1675,8 +1696,8 @@ pub fn CacheStdDevPipe.poll<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<C
     out
 }
 
-pub fn CacheStdDevPipe.into_pipe<K, P: ?Discard, M>(move p: CacheStdDevPipe<K, P, M>) -> P {
-    let CacheStdDevPipe { pipe, selector: _m, state: _s } = p
+pub fn CacheStdDevPipe.into_pipe<K, T, P: ?Discard, M>(move p: CacheStdDevPipe<K, T, P, M>) -> P {
+    let CacheStdDevPipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1684,33 +1705,34 @@ pub fn cache_std_dev_by_fn<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     move pipe: P,
     func: fn(T) -> f64,
     fallback_value: f64,
-) -> CacheStdDevPipe<K, P, FnMapper<T, f64>> {
+) -> CacheStdDevPipe<K, T, P, FnMapper<T, f64>> {
     CacheStdDevPipe.new(move pipe, FnMapper.new(func), fallback_value)
 }
 
-pub linear struct ListExtremePipe<S, P, M> {
+pub linear struct ListExtremePipe<T, S, P, M> {
     priv pipe: P
     priv selector: M
     priv state: ListExtremeState<S>
+    priv _marker: Option<T>
 }
 
 pub fn ListExtremePipe.min_by<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>>(
     move pipe: P,
     move selector: M,
     move empty_value: S,
-) -> ListExtremePipe<S, P, M> {
-    ListExtremePipe { pipe, selector, state: ListExtremeState.new(move empty_value, false) }
+) -> ListExtremePipe<T, S, P, M> {
+    ListExtremePipe { pipe, selector, state: ListExtremeState.new(move empty_value, false), _marker: .None }
 }
 
 pub fn ListExtremePipe.max_by<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>>(
     move pipe: P,
     move selector: M,
     move empty_value: S,
-) -> ListExtremePipe<S, P, M> {
-    ListExtremePipe { pipe, selector, state: ListExtremeState.new(move empty_value, true) }
+) -> ListExtremePipe<T, S, P, M> {
+    ListExtremePipe { pipe, selector, state: ListExtremeState.new(move empty_value, true), _marker: .None }
 }
 
-pub fn ListExtremePipe.has_pending<T, S, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListExtremePipe<S, P, M>) -> bool {
+pub fn ListExtremePipe.has_pending<T, S, P: ChangePipe<ListChange<T>> + ?Discard, M>(p: ListExtremePipe<T, S, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
@@ -1723,7 +1745,7 @@ priv fn apply_list_extreme_sel<T, S: std.Clone + std.Storable + TotalComparable,
 }
 
 pub fn ListExtremePipe.poll<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>>(
-    mut p: ListExtremePipe<S, P, M>,
+    mut p: ListExtremePipe<T, S, P, M>,
 ) -> Vec<S> from {} fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1740,8 +1762,8 @@ pub fn ListExtremePipe.poll<T, S: std.Clone + std.Storable + TotalComparable, P:
     out
 }
 
-pub fn ListExtremePipe.into_pipe<S, P: ?Discard, M>(move p: ListExtremePipe<S, P, M>) -> P {
-    let ListExtremePipe { pipe, selector: _m, state: _s } = p
+pub fn ListExtremePipe.into_pipe<T, S, P: ?Discard, M>(move p: ListExtremePipe<T, S, P, M>) -> P {
+    let ListExtremePipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1795,33 +1817,34 @@ pub fn ListExtremeFnPipe.into_pipe<T, S, P: ?Discard>(move p: ListExtremeFnPipe<
     move pipe
 }
 
-pub linear struct CacheExtremePipe<K, S, P, M> {
+pub linear struct CacheExtremePipe<K, T, S, P, M> {
     priv pipe: P
     priv selector: M
     priv state: CacheExtremeState<K, S>
+    priv _marker: Option<T>
 }
 
 pub fn CacheExtremePipe.min_by<K, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
     move pipe: P,
     move selector: M,
     move empty_value: S,
-) -> CacheExtremePipe<K, S, P, M> {
-    CacheExtremePipe { pipe, selector, state: CacheExtremeState.new(move empty_value, false) }
+) -> CacheExtremePipe<K, T, S, P, M> {
+    CacheExtremePipe { pipe, selector, state: CacheExtremeState.new(move empty_value, false), _marker: .None }
 }
 
 pub fn CacheExtremePipe.max_by<K, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
     move pipe: P,
     move selector: M,
     move empty_value: S,
-) -> CacheExtremePipe<K, S, P, M> {
-    CacheExtremePipe { pipe, selector, state: CacheExtremeState.new(move empty_value, true) }
+) -> CacheExtremePipe<K, T, S, P, M> {
+    CacheExtremePipe { pipe, selector, state: CacheExtremeState.new(move empty_value, true), _marker: .None }
 }
 
-pub fn CacheExtremePipe.has_pending<K, T, S, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheExtremePipe<K, S, P, M>) -> bool {
+pub fn CacheExtremePipe.has_pending<K, T, S, P: ChangePipe<CacheChange<K, T>> + ?Discard, M>(p: CacheExtremePipe<K, T, S, P, M>) -> bool {
     ChangePipe.has_pending(p.pipe)
 }
 
-priv fn apply_cache_extreme_sel<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, M: ValueSelector<T, S>>(
+priv fn apply_cache_extreme_sel<K: std.Clone + std.Eq + std.Hash + std.Storable, T, S: std.Clone + std.Storable + TotalComparable, M: ValueSelector<T, S>>(
     mut st: CacheExtremeState<K, S>,
     changes: [CacheChange<K, T>],
     sel: M,
@@ -1829,8 +1852,8 @@ priv fn apply_cache_extreme_sel<K: std.Clone + std.Eq + std.Hash, T, S: std.Clon
     st.apply_changes_with(changes, { item => ValueSelector.select_value(sel, item) }) is .Some(_)
 }
 
-pub fn CacheExtremePipe.poll<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
-    mut p: CacheExtremePipe<K, S, P, M>,
+pub fn CacheExtremePipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>>(
+    mut p: CacheExtremePipe<K, T, S, P, M>,
 ) -> Vec<S> from {} fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
         return []
@@ -1847,8 +1870,8 @@ pub fn CacheExtremePipe.poll<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone +
     out
 }
 
-pub fn CacheExtremePipe.into_pipe<K, S, P: ?Discard, M>(move p: CacheExtremePipe<K, S, P, M>) -> P {
-    let CacheExtremePipe { pipe, selector: _m, state: _s } = p
+pub fn CacheExtremePipe.into_pipe<K, T, S, P: ?Discard, M>(move p: CacheExtremePipe<K, T, S, P, M>) -> P {
+    let CacheExtremePipe { pipe, selector: _m, state: _s, _marker: _t } = p
     move pipe
 }
 
@@ -1878,7 +1901,7 @@ pub fn CacheExtremeFnPipe.has_pending<K, T, S, P: ChangePipe<CacheChange<K, T>> 
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn CacheExtremeFnPipe.poll<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
+pub fn CacheExtremeFnPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard>(
     mut p: CacheExtremeFnPipe<K, T, S, P>,
 ) -> Vec<S> from {} fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -1971,37 +1994,37 @@ pub fn CacheQueryPipe.into_pipe<K, T, P: ?Discard>(move p: CacheQueryPipe<K, T, 
 }
 
 // ValuePipe trait implementations for Layer B aggregate pipes
-impl<T, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<u64> for ListCountPipe<P> {
-    fn has_pending(s: ListCountPipe<P>) -> bool { ListCountPipe.has_pending(s) }
-    fn poll_values(mut s: ListCountPipe<P>) -> Vec<u64> fails { ReactiveError } {
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<u64> for ListCountPipe<T, P> {
+    fn has_pending(s: ListCountPipe<T, P>) -> bool { ListCountPipe.has_pending(s) }
+    fn poll_values(mut s: ListCountPipe<T, P>) -> Vec<u64> fails { ReactiveError } {
         ListCountPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<u64> for CacheCountPipe<P> {
-    fn has_pending(s: CacheCountPipe<P>) -> bool { CacheCountPipe.has_pending(s) }
-    fn poll_values(mut s: CacheCountPipe<P>) -> Vec<u64> fails { ReactiveError } {
+impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<u64> for CacheCountPipe<K, T, P> {
+    fn has_pending(s: CacheCountPipe<K, T, P>) -> bool { CacheCountPipe.has_pending(s) }
+    fn poll_values(mut s: CacheCountPipe<K, T, P>) -> Vec<u64> fails { ReactiveError } {
         CacheCountPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<T, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<bool> for ListIsEmptyPipe<P> {
-    fn has_pending(s: ListIsEmptyPipe<P>) -> bool { ListIsEmptyPipe.has_pending(s) }
-    fn poll_values(mut s: ListIsEmptyPipe<P>) -> Vec<bool> fails { ReactiveError } {
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard> ValuePipe<bool> for ListIsEmptyPipe<T, P> {
+    fn has_pending(s: ListIsEmptyPipe<T, P>) -> bool { ListIsEmptyPipe.has_pending(s) }
+    fn poll_values(mut s: ListIsEmptyPipe<T, P>) -> Vec<bool> fails { ReactiveError } {
         ListIsEmptyPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<bool> for CacheIsEmptyPipe<P> {
-    fn has_pending(s: CacheIsEmptyPipe<P>) -> bool { CacheIsEmptyPipe.has_pending(s) }
-    fn poll_values(mut s: CacheIsEmptyPipe<P>) -> Vec<bool> fails { ReactiveError } {
+impl<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<bool> for CacheIsEmptyPipe<K, T, P> {
+    fn has_pending(s: CacheIsEmptyPipe<K, T, P>) -> bool { CacheIsEmptyPipe.has_pending(s) }
+    fn poll_values(mut s: CacheIsEmptyPipe<K, T, P>) -> Vec<bool> fails { ReactiveError } {
         CacheIsEmptyPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>> ValuePipe<N> for ListSumPipe<N, P, M> {
-    fn has_pending(s: ListSumPipe<N, P, M>) -> bool { ListSumPipe.has_pending(s) }
-    fn poll_values(mut s: ListSumPipe<N, P, M>) -> Vec<N> fails { ReactiveError } {
+impl<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, N>> ValuePipe<N> for ListSumPipe<T, N, P, M> {
+    fn has_pending(s: ListSumPipe<T, N, P, M>) -> bool { ListSumPipe.has_pending(s) }
+    fn poll_values(mut s: ListSumPipe<T, N, P, M>) -> Vec<N> fails { ReactiveError } {
         let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
         let out: Vec<N> = []
         for batch in move batches {
@@ -2013,9 +2036,9 @@ impl<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Di
     }
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>> ValuePipe<N> for CacheSumPipe<K, N, P, M> {
-    fn has_pending(s: CacheSumPipe<K, N, P, M>) -> bool { CacheSumPipe.has_pending(s) }
-    fn poll_values(mut s: CacheSumPipe<K, N, P, M>) -> Vec<N> fails { ReactiveError } {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, N>> ValuePipe<N> for CacheSumPipe<K, T, N, P, M> {
+    fn has_pending(s: CacheSumPipe<K, T, N, P, M>) -> bool { CacheSumPipe.has_pending(s) }
+    fn poll_values(mut s: CacheSumPipe<K, T, N, P, M>) -> Vec<N> fails { ReactiveError } {
         let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
         let out: Vec<N> = []
         for batch in move batches {
@@ -2027,37 +2050,37 @@ impl<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, 
     }
 }
 
-impl<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for ListAvgPipe<P, M> {
-    fn has_pending(s: ListAvgPipe<P, M>) -> bool { ListAvgPipe.has_pending(s) }
-    fn poll_values(mut s: ListAvgPipe<P, M>) -> Vec<f64> fails { ReactiveError } {
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for ListAvgPipe<T, P, M> {
+    fn has_pending(s: ListAvgPipe<T, P, M>) -> bool { ListAvgPipe.has_pending(s) }
+    fn poll_values(mut s: ListAvgPipe<T, P, M>) -> Vec<f64> fails { ReactiveError } {
         ListAvgPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for CacheAvgPipe<K, P, M> {
-    fn has_pending(s: CacheAvgPipe<K, P, M>) -> bool { CacheAvgPipe.has_pending(s) }
-    fn poll_values(mut s: CacheAvgPipe<K, P, M>) -> Vec<f64> fails { ReactiveError } {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for CacheAvgPipe<K, T, P, M> {
+    fn has_pending(s: CacheAvgPipe<K, T, P, M>) -> bool { CacheAvgPipe.has_pending(s) }
+    fn poll_values(mut s: CacheAvgPipe<K, T, P, M>) -> Vec<f64> fails { ReactiveError } {
         CacheAvgPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for ListStdDevPipe<P, M> {
-    fn has_pending(s: ListStdDevPipe<P, M>) -> bool { ListStdDevPipe.has_pending(s) }
-    fn poll_values(mut s: ListStdDevPipe<P, M>) -> Vec<f64> fails { ReactiveError } {
+impl<T, P: ChangePipe<ListChange<T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for ListStdDevPipe<T, P, M> {
+    fn has_pending(s: ListStdDevPipe<T, P, M>) -> bool { ListStdDevPipe.has_pending(s) }
+    fn poll_values(mut s: ListStdDevPipe<T, P, M>) -> Vec<f64> fails { ReactiveError } {
         ListStdDevPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for CacheStdDevPipe<K, P, M> {
-    fn has_pending(s: CacheStdDevPipe<K, P, M>) -> bool { CacheStdDevPipe.has_pending(s) }
-    fn poll_values(mut s: CacheStdDevPipe<K, P, M>) -> Vec<f64> fails { ReactiveError } {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: Mapper<T, f64>> ValuePipe<f64> for CacheStdDevPipe<K, T, P, M> {
+    fn has_pending(s: CacheStdDevPipe<K, T, P, M>) -> bool { CacheStdDevPipe.has_pending(s) }
+    fn poll_values(mut s: CacheStdDevPipe<K, T, P, M>) -> Vec<f64> fails { ReactiveError } {
         CacheStdDevPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>> ValuePipe<S> for ListExtremePipe<S, P, M> {
-    fn has_pending(s: ListExtremePipe<S, P, M>) -> bool { ListExtremePipe.has_pending(s) }
-    fn poll_values(mut s: ListExtremePipe<S, P, M>) -> Vec<S> fails { ReactiveError } {
+impl<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<T>> + ?Discard, M: ValueSelector<T, S>> ValuePipe<S> for ListExtremePipe<T, S, P, M> {
+    fn has_pending(s: ListExtremePipe<T, S, P, M>) -> bool { ListExtremePipe.has_pending(s) }
+    fn poll_values(mut s: ListExtremePipe<T, S, P, M>) -> Vec<S> fails { ReactiveError } {
         let batches: Vec<ChangeSet<ListChange<T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
         let out: Vec<S> = []
         for batch in move batches {
@@ -2071,9 +2094,9 @@ impl<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<
     }
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>> ValuePipe<S> for CacheExtremePipe<K, S, P, M> {
-    fn has_pending(s: CacheExtremePipe<K, S, P, M>) -> bool { CacheExtremePipe.has_pending(s) }
-    fn poll_values(mut s: CacheExtremePipe<K, S, P, M>) -> Vec<S> fails { ReactiveError } {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard, M: ValueSelector<T, S>> ValuePipe<S> for CacheExtremePipe<K, T, S, P, M> {
+    fn has_pending(s: CacheExtremePipe<K, T, S, P, M>) -> bool { CacheExtremePipe.has_pending(s) }
+    fn poll_values(mut s: CacheExtremePipe<K, T, S, P, M>) -> Vec<S> fails { ReactiveError } {
         let batches: Vec<ChangeSet<CacheChange<K, T>>> = ChangePipe.poll_changes(mut s.pipe) catch { err => fail map_coll_err(err) }
         let out: Vec<S> = []
         for batch in move batches {
@@ -2108,7 +2131,7 @@ impl<T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<ListChange<T>> + ?Di
     }
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<N> for CacheSumFnPipe<K, T, N, P> {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T, N: Numeric + std.Copy + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<N> for CacheSumFnPipe<K, T, N, P> {
     fn has_pending(s: CacheSumFnPipe<K, T, N, P>) -> bool { CacheSumFnPipe.has_pending(s) }
     fn poll_values(mut s: CacheSumFnPipe<K, T, N, P>) -> Vec<N> fails { ReactiveError } {
         CacheSumFnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
@@ -2122,7 +2145,7 @@ impl<T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<ListChange<
     }
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<S> for CacheExtremeFnPipe<K, T, S, P> {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T, S: std.Clone + std.Storable + TotalComparable, P: ChangePipe<CacheChange<K, T>> + ?Discard> ValuePipe<S> for CacheExtremeFnPipe<K, T, S, P> {
     fn has_pending(s: CacheExtremeFnPipe<K, T, S, P>) -> bool { CacheExtremeFnPipe.has_pending(s) }
     fn poll_values(mut s: CacheExtremeFnPipe<K, T, S, P>) -> Vec<S> fails { ReactiveError } {
         CacheExtremeFnPipe.poll(mut s) catch { err => fail map_coll_err(err) }
@@ -2131,19 +2154,19 @@ impl<K: std.Clone + std.Eq + std.Hash, T, S: std.Clone + std.Storable + TotalCom
 
 // ---------- Convenience constructors for emptiness pipes ----------
 
-pub fn list_is_empty<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListIsEmptyPipe<P> {
+pub fn list_is_empty<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListIsEmptyPipe<T, P> {
     ListIsEmptyPipe.new(move pipe, true)
 }
 
-pub fn list_is_not_empty<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListIsEmptyPipe<P> {
+pub fn list_is_not_empty<T, P: ChangePipe<ListChange<T>> + ?Discard>(move pipe: P) -> ListIsEmptyPipe<T, P> {
     ListIsEmptyPipe.new(move pipe, false)
 }
 
-pub fn cache_is_empty<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheIsEmptyPipe<P> {
+pub fn cache_is_empty<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheIsEmptyPipe<K, T, P> {
     CacheIsEmptyPipe.new(move pipe, true)
 }
 
-pub fn cache_is_not_empty<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheIsEmptyPipe<P> {
+pub fn cache_is_not_empty<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard>(move pipe: P) -> CacheIsEmptyPipe<K, T, P> {
     CacheIsEmptyPipe.new(move pipe, false)
 }
 

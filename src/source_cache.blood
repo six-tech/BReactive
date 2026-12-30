@@ -208,7 +208,7 @@ pub fn CacheUpdater.add_or_update_entries<K: std.Clone + std.Eq + std.Hash, T: s
     }
 }
 
-pub fn CacheUpdater.add_or_update_range<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+pub fn CacheUpdater.add_or_update_range<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut u: CacheUpdater<K, T>,
     move items: Vec<T>,
     key_fn: T -> K,
@@ -219,7 +219,7 @@ pub fn CacheUpdater.add_or_update_range<K: std.Clone + std.Eq + std.Hash, T: std
     }
 }
 
-pub fn CacheUpdater.add_or_update_range_by<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+pub fn CacheUpdater.add_or_update_range_by<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut u: CacheUpdater<K, T>,
     move items: Vec<T>,
     key_fn: T -> K,
@@ -231,7 +231,7 @@ pub fn CacheUpdater.add_or_update_range_by<K: std.Clone + std.Eq + std.Hash, T: 
     }
 }
 
-pub fn CacheUpdater.add_or_update_range_if_changed<K: std.Clone + std.Eq + std.Hash, T: std.Clone + std.Eq>(
+pub fn CacheUpdater.add_or_update_range_if_changed<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Eq + std.Storable>(
     mut u: CacheUpdater<K, T>,
     move items: Vec<T>,
     key_fn: T -> K,
@@ -255,7 +255,7 @@ pub fn CacheUpdater.remove_key<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
     .Some(move prev)
 }
 
-pub fn CacheUpdater.remove_keys<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+pub fn CacheUpdater.remove_keys<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut u: CacheUpdater<K, T>,
     keys: [K],
 ) {
@@ -273,7 +273,7 @@ pub fn CacheUpdater.remove_item<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
     u.remove_key(k)
 }
 
-pub fn CacheUpdater.remove_items<K: std.Clone + std.Eq + std.Hash, T: std.Clone>(
+pub fn CacheUpdater.remove_items<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut u: CacheUpdater<K, T>,
     items: [T],
     key_fn: T -> K,

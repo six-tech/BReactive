@@ -129,7 +129,7 @@ priv fn ops_join_upsert_affected<K: std.Clone + std.Eq + std.Hash>(
     refresh: bool,
 ) {
     if seen.get_view(key) is .Some(idx_v) {
-        let idx: u64 = idx_v.to_owned()
+        let idx: u64 = idx_v
         refreshes[idx] = refresh
     } else {
         let idx: u64 = keys.len()
@@ -194,20 +194,20 @@ priv fn ops_join_provisional_index<K: std.Eq + std.Hash>(
     let .Some(rank_v) = ranks.get_view(key) else {
         return order.len()
     }
-    let rank: u64 = rank_v.to_owned()
+    let rank: u64 = rank_v
     let existing: [K] = order.as_slice()
     let n: u64 = existing.len()
     if n == 0 {
         return 0
     }
     if ranks.get_view(existing[n - 1]) is .Some(last_v) {
-        if last_v.to_owned() < rank {
+        if last_v < rank {
             return n
         }
     }
     for i in 0..n {
         if ranks.get_view(existing[i]) is .Some(rv) {
-            if rv.to_owned() > rank {
+            if rv > rank {
                 return i
             }
         }
@@ -881,7 +881,7 @@ pub fn CacheJoinMany.group_view<K: std.Eq + std.Hash, L, RK, R, U>(
     j: CacheJoinMany<K, L, RK, R, U>,
     key: K,
 ) -> Option<view LiveCacheGroup<RK, R, K>> from { j } {
-    let slot_idx: u64 = j.group_map.get_view(key)?.to_owned()
+    let slot_idx: u64 = j.group_map.get_view(key)?
     if j.group_slots[slot_idx].occupied {
         .Some(j.group_slots[slot_idx].group)
     } else {
@@ -920,7 +920,7 @@ priv fn ops_jm_get_or_create_group<K: std.Clone + std.Eq + std.Hash, L, RK, R, U
     group_key: K,
 ) -> u64 {
     if j.group_map.get_view(group_key) is .Some(existing_v) {
-        return existing_v.to_owned()
+        return existing_v
     }
     let gid: u64 = j.next_group_id
     j.next_group_id += 1
@@ -962,7 +962,7 @@ priv fn ops_jm_cleanup_group_if_unused<K: std.Clone + std.Eq + std.Hash, L, RK, 
     let .Some(slot_idx_v) = j.group_map.get_view(group_key) else {
         return
     }
-    let slot_idx: u64 = slot_idx_v.to_owned()
+    let slot_idx: u64 = slot_idx_v
     if !j.group_slots[slot_idx].group.is_empty() {
         return
     }
@@ -998,7 +998,7 @@ priv fn ops_jm_should_include<K: std.Eq + std.Hash, L, RK, R, U>(
 ) -> bool {
     let has_left: bool = j.left_items.contains(key)
     let has_right: bool = match j.group_map.get_view(key) {
-        .Some(slot_idx_v) => !j.group_slots[slot_idx_v.to_owned()].group.is_empty()
+        .Some(slot_idx_v) => !j.group_slots[slot_idx_v].group.is_empty()
         .None => false
     }
     ops_join_allows(j.kind, has_left, has_right)
@@ -1039,7 +1039,7 @@ priv fn ops_jm_remove_right_item<
     }
     let _ro: Option<u64> = j.right_order.remove(rk)
     if j.group_map.get_view(entry.group_key) is .Some(slot_idx_v) {
-        let slot_idx: u64 = slot_idx_v.to_owned()
+        let slot_idx: u64 = slot_idx_v
         let removed: bool = j.group_slots[slot_idx].group.remove_item(
             rk,
             j.version,
@@ -1237,11 +1237,11 @@ priv fn ops_jm_finalize_left<
 }
 
 priv fn ops_jm_upsert_right_entry<
-    K: std.Clone + std.Eq + std.Hash,
-    L,
-    RK: std.Clone + std.Eq + std.Hash,
-    R: std.Clone,
-    U,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Storable,
 >(
     mut j: CacheJoinMany<K, L, RK, R, U>,
     key: RK,
@@ -1411,11 +1411,11 @@ priv fn ops_jm_clear_right<
 }
 
 priv fn ops_jm_apply_right_state<
-    K: std.Clone + std.Eq + std.Hash,
-    L,
-    RK: std.Clone + std.Eq + std.Hash,
-    R: std.Clone,
-    U,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Storable,
 >(
     mut j: CacheJoinMany<K, L, RK, R, U>,
     changes: [CacheChange<RK, R>],
@@ -1450,10 +1450,10 @@ priv fn ops_jm_apply_right_state<
 
 priv fn ops_jm_apply_right_state_selector<
     K: std.Clone + std.Eq + std.Hash + std.Storable,
-    L,
-    RK: std.Clone + std.Eq + std.Hash,
-    R: std.Clone,
-    U,
+    L: std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Storable,
     RKS: KeySelector<R, K>,
 >(
     mut j: CacheJoinMany<K, L, RK, R, U>,
@@ -1533,7 +1533,7 @@ priv fn ops_jm_update_key<
     let desired: Option<U> = if include {
         match j.group_map.get_view(key) {
             .Some(slot_idx_v) => {
-                let slot_idx: u64 = slot_idx_v.to_owned()
+                let slot_idx: u64 = slot_idx_v
                 let left_v: Option<view L> = j.left_items.get_view(key)
                 selector(key, left_v, j.group_slots[slot_idx].group)
             }
@@ -1583,11 +1583,11 @@ pub fn CacheJoinMany.apply_left_into<
 }
 
 pub fn CacheJoinMany.apply_right_into<
-    K: std.Clone + std.Eq + std.Hash,
-    L,
-    RK: std.Clone + std.Eq + std.Hash,
-    R: std.Clone,
-    U: std.Clone + std.Eq,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Clone + std.Eq + std.Storable,
 >(
     mut j: CacheJoinMany<K, L, RK, R, U>,
     batch: ChangeSet<CacheChange<RK, R>>,
@@ -1639,11 +1639,11 @@ pub fn CacheJoinMany.apply_left<
 }
 
 pub fn CacheJoinMany.apply_right<
-    K: std.Clone + std.Eq + std.Hash,
-    L,
-    RK: std.Clone + std.Eq + std.Hash,
-    R: std.Clone,
-    U: std.Clone + std.Eq,
+    K: std.Clone + std.Eq + std.Hash + std.Storable,
+    L: std.Storable,
+    RK: std.Clone + std.Eq + std.Hash + std.Storable,
+    R: std.Clone + std.Storable,
+    U: std.Clone + std.Eq + std.Storable,
 >(
     mut j: CacheJoinMany<K, L, RK, R, U>,
     batch: ChangeSet<CacheChange<RK, R>>,
@@ -1761,7 +1761,7 @@ priv fn ops_jm_poll_compute<
         let d: Option<U> = if inc {
             match j.group_map.get_view(k) {
                 .Some(slot_idx_v) => {
-                    let slot_idx: u64 = slot_idx_v.to_owned()
+                    let slot_idx: u64 = slot_idx_v
                     let lv: Option<view L> = j.left_items.get_view(k)
                     match JoinManyMapper.join_many_map(mapper, k, lv, j.group_slots[slot_idx].group) {
                         .Some(u) => .Some(clone_detached(u))

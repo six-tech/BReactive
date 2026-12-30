@@ -244,7 +244,7 @@ pub fn CacheTree.parent_of<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
     let .Some(sv) = tree.key_to_slot.get_view(key) else {
         return .None
     }
-    let s: u64 = sv.to_owned()
+    let s: u64 = sv
     match tree.slots[s].actual_parent_slot {
         .Some(ps) => .Some(tree.slots[ps].key.clone())
         .None => .None
@@ -253,7 +253,7 @@ pub fn CacheTree.parent_of<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
 
 pub fn CacheTree.is_root<K: std.Eq + std.Hash, T>(tree: CacheTree<K, T>, key: K) -> bool {
     match tree.key_to_slot.get_view(key) {
-        .Some(sv) => tree.slots[sv.to_owned()].actual_parent_slot is .None
+        .Some(sv) => tree.slots[sv].actual_parent_slot is .None
         .None => false
     }
 }
@@ -266,7 +266,7 @@ pub fn CacheTree.depth_of<K: std.Clone + std.Eq + std.Hash + std.Storable, T>(
         return 0
     }
     let limit: u64 = tree.key_to_slot.len()
-    loop (cur_slot: u64 = sv.to_owned(), depth: u64 = 0) {
+    loop (cur_slot: u64 = sv, depth: u64 = 0) {
         if depth >= limit {
             break depth
         }
@@ -284,7 +284,7 @@ pub fn CacheTree.children_keys<K: std.Clone + std.Eq + std.Hash + std.Storable, 
     let .Some(sv) = tree.key_to_slot.get_view(parent_key) else {
         return []
     }
-    let cs: [u64] = tree.slots[sv.to_owned()].actual_children_slots.view_of()
+    let cs: [u64] = tree.slots[sv].actual_children_slots.view_of()
     let out: Vec<K> = Vec.with_capacity<K>(cs.len())
     for cslot in cs {
         out.push(tree.slots[cslot].key.clone())
@@ -297,7 +297,7 @@ pub fn CacheTree.root_keys<K: std.Clone + std.Eq + std.Hash, T>(tree: CacheTree<
     let out: Vec<K> = Vec.with_capacity<K>(ks.len())
     for k in move ks {
         if tree.key_to_slot.get_view(k) is .Some(sv) {
-            if tree.slots[sv.to_owned()].actual_parent_slot is .None {
+            if tree.slots[sv].actual_parent_slot is .None {
                 out.push(move k)
             }
         }
@@ -443,7 +443,7 @@ priv fn ops_tree_build_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T: 
     .Some(ops_tree_build_node_by_slot(
         tree.slots.view_of(),
         tree.key_to_slot.len(),
-        sv.to_owned(),
+        sv,
         root_depth,
         mut stack,
     ))
@@ -490,7 +490,7 @@ priv fn ops_tree_remove_desired_parent<K: std.Clone + std.Eq + std.Hash + std.St
         return
     }
     if tree.pivot_map.get_view(parent_key) is .Some(pv) {
-        let pidx: u64 = pv.to_owned()
+        let pidx: u64 = pv
         let _r: bool = ops_tree_vec_remove_key(mut tree.pivot_slots[pidx], key)
     }
 }
@@ -509,12 +509,12 @@ priv fn ops_tree_set_desired_parent<K: std.Clone + std.Eq + std.Hash + std.Stora
     let old_dp_opt: Option<K> = std.mem.replace(mut tree.slots[slot_idx].desired_parent, .Some(parent_key.clone()))
     if old_dp_opt is .Some(old_parent) {
         if tree.pivot_map.get_view(old_parent) is .Some(pv) {
-            let pidx: u64 = pv.to_owned()
+            let pidx: u64 = pv
             let _r: bool = ops_tree_vec_remove_key(mut tree.pivot_slots[pidx], key)
         }
     }
     let pidx: u64 = match tree.pivot_map.get_view(parent_key) {
-        .Some(pv) => pv.to_owned()
+        .Some(pv) => pv
         .None => {
             let idx: u64 = tree.pivot_slots.len()
             tree.pivot_slots.push(Vec.with_capacity<K>(4))
@@ -651,7 +651,7 @@ priv fn ops_tree_retry_cycle_edges<K: std.Clone + std.Eq + std.Hash + std.Storab
     tree.cycle_edges.for_each { k => blocked.push(clone_detached(k)) }
     for ck in move blocked {
         if tree.key_to_slot.get_view(ck) is .Some(sv) {
-            ops_tree_sync_parent_for_child_slot(mut tree, ck, sv.to_owned())
+            ops_tree_sync_parent_for_child_slot(mut tree, ck, sv)
         }
     }
 }
@@ -668,7 +668,7 @@ priv fn ops_tree_sync_parent_for_child_slot<K: std.Clone + std.Eq + std.Hash + s
                 .None
             } else {
                 match tree.key_to_slot.get_view(dp) {
-                    .Some(sv) => .Some(sv.to_owned())
+                    .Some(sv) => .Some(sv)
                     .None => .None
                 }
             }
@@ -722,7 +722,7 @@ priv fn ops_tree_sync_children_for_parent<K: std.Clone + std.Eq + std.Hash + std
     let .Some(pv) = tree.pivot_map.get_view(parent_key) else {
         return
     }
-    let pidx: u64 = pv.to_owned()
+    let pidx: u64 = pv
     if tree.pivot_slots[pidx].is_empty() {
         return
     }
@@ -730,13 +730,13 @@ priv fn ops_tree_sync_children_for_parent<K: std.Clone + std.Eq + std.Hash + std
     for ck in move children {
         if ck != parent_key {
             if tree.key_to_slot.get_view(ck) is .Some(sv) {
-                ops_tree_sync_parent_for_child_slot(mut tree, ck, sv.to_owned())
+                ops_tree_sync_parent_for_child_slot(mut tree, ck, sv)
             }
         }
     }
 }
 
-priv fn ops_tree_place_order<K: std.Clone + std.Eq + std.Hash, T>(
+priv fn ops_tree_place_order<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Storable>(
     mut tree: CacheTree<K, T>,
     key: K,
     current_index: Option<u64>,
@@ -773,7 +773,7 @@ priv fn ops_tree_upsert_entry_in_tree<K: std.Clone + std.Eq + std.Hash + std.Sto
     item: T,
 ) -> (u64, bool) {
     if tree.key_to_slot.get_view(key) is .Some(sv) {
-        let s: u64 = sv.to_owned()
+        let s: u64 = sv
         tree.slots[s].node_id = nid
         tree.slots[s].item = item.clone()
         return (s, true)
@@ -815,7 +815,7 @@ priv fn ops_tree_update_entry_item<K: std.Clone + std.Eq + std.Hash, T: std.Clon
 ) -> Option<u64> {
     match tree.key_to_slot.get_view(key) {
         .Some(sv) => {
-            let s: u64 = sv.to_owned()
+            let s: u64 = sv
             tree.slots[s].item = item.clone()
             .Some(s)
         }
@@ -841,7 +841,7 @@ priv fn ops_tree_apply_clear<K: std.Clone + std.Eq + std.Hash + std.Storable, T>
     }
 }
 
-priv fn ops_tree_add_or_replace<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone>(
+priv fn ops_tree_add_or_replace<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut tree: CacheTree<K, T>,
     key: K,
     item: T,
@@ -889,7 +889,7 @@ priv fn ops_tree_remove_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T>
     let .Some(sv) = tree.key_to_slot.get_view(key) else {
         return
     }
-    let slot_idx: u64 = sv.to_owned()
+    let slot_idx: u64 = sv
     ops_tree_remove_desired_parent(mut tree, key.clone(), slot_idx)
     ops_tree_detach_actual_parent_slot(mut tree, slot_idx)
     let _rm: Option<u64> = tree.key_to_slot.remove(key)
@@ -905,13 +905,13 @@ priv fn ops_tree_remove_node<K: std.Clone + std.Eq + std.Hash + std.Storable, T>
     }
     tree.roots_dirty = true
     let direct_children: Vec<K> = match tree.pivot_map.get_view(key) {
-        .Some(pv) => clone_detached(tree.pivot_slots[pv.to_owned()])
+        .Some(pv) => clone_detached(tree.pivot_slots[pv])
         .None => []
     }
     for ck in move direct_children {
         if ck != key {
             if tree.key_to_slot.get_view(ck) is .Some(csv) {
-                ops_tree_sync_parent_for_child_slot(mut tree, ck, csv.to_owned())
+                ops_tree_sync_parent_for_child_slot(mut tree, ck, csv)
             }
         }
     }
@@ -952,7 +952,7 @@ priv fn ops_tree_roots_match_visible<K: std.Eq + std.Hash, T>(tree: CacheTree<K,
     let vi: u64 = 0
     for k in ks {
         if tree.key_to_slot.get_view(k) is .Some(sv) {
-            if tree.slots[sv.to_owned()].actual_parent_slot is .Some(_) {
+            if tree.slots[sv].actual_parent_slot is .Some(_) {
                 continue
             }
         }
@@ -1094,7 +1094,7 @@ pub fn CacheTree.refilter<K: std.Clone + std.Eq + std.Hash + std.Storable, T: st
                 let node: TreeNode<K, T> = ops_tree_build_node_by_slot(
                     tree.slots.view_of(),
                     tree.key_to_slot.len(),
-                    sv.to_owned(),
+                    sv,
                     0,
                     mut tree.build_stack,
                 )
@@ -1137,7 +1137,7 @@ pub fn CacheTree.refilter<K: std.Clone + std.Eq + std.Hash + std.Storable, T: st
             let .Some(sv) = tree.key_to_slot.get_view(k) else {
                 continue
             }
-            let slot_idx: u64 = sv.to_owned()
+            let slot_idx: u64 = sv
             if tree.slots[slot_idx].actual_parent_slot is .Some(_) {
                 continue
             }
@@ -1253,7 +1253,7 @@ pub fn TreePipe.has_pending<K, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, K
 
 priv fn ops_tree_apply_batch_with_selector<
     K: std.Clone + std.Eq + std.Hash + std.Storable,
-    T: std.Clone + std.Eq,
+    T: std.Clone + std.Eq + std.Storable,
     KS: KeySelector<T, K>,
 >(
     mut tree: CacheTree<K, T>,
@@ -1349,7 +1349,7 @@ priv fn ops_tree_refilter_pred<
     for k in move ks {
         if tree.roots_only {
             let is_child: bool = match tree.key_to_slot.get_view(k) {
-                .Some(sv) => tree.slots[sv.to_owned()].actual_parent_slot is .Some(_)
+                .Some(sv) => tree.slots[sv].actual_parent_slot is .Some(_)
                 .None => false
             }
             if is_child {
@@ -1629,7 +1629,7 @@ pub fn FilteredTreeStreamPipe.poll<
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
     KS: KeySelector<T, K>,
-    Pred: TreePredicate<K, T>,
+    Pred: TreePredicate<K, T> + std.Storable,
 >(
     mut s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>,
 ) -> Vec<ChangeSet<CacheChange<K, TreeNode<K, T>>>> from {} fails { CollectionError } {
@@ -1689,7 +1689,7 @@ impl<
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
     KS: KeySelector<T, K>,
-    Pred: TreePredicate<K, T>,
+    Pred: TreePredicate<K, T> + std.Storable,
 > ChangePipe<CacheChange<K, TreeNode<K, T>>> for FilteredTreeStreamPipe<P, PP, K, T, KS, Pred> {
     fn has_pending(s: FilteredTreeStreamPipe<P, PP, K, T, KS, Pred>) -> bool {
         FilteredTreeStreamPipe.has_pending(s)

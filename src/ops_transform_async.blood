@@ -900,7 +900,7 @@ priv fn op_async_many_safe_pool_worker<K: std.Portable, T: std.Portable, C: std.
     }
 }
 
-priv fn op_async_many_stream_pool_worker<K: std.Portable, T: std.Portable, CP: ?Discard + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable>(
+priv fn op_async_many_stream_pool_worker<K: std.Portable, T: std.Portable, CP: ?Discard + ClosePipe + std.Portable + std.Storable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable>(
     work_ch: std.sync.Channel<AsyncPerJobWork<AsyncKeyedPayload<K, T>>>,
     results_ch: std.sync.Channel<AsyncLinearResultEnvelope<CP>>,
     task_ch: std.sync.Channel<F>,
@@ -954,7 +954,7 @@ priv fn op_async_many_stream_pool_worker<K: std.Portable, T: std.Portable, CP: ?
     AsyncManyStreamTask.close_stream_task(move task)
 }
 
-priv fn op_async_many_safe_stream_pool_worker<K: std.Portable, T: std.Portable, CP: ?Discard + ClosePipe + std.Portable, E: std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable>(
+priv fn op_async_many_safe_stream_pool_worker<K: std.Portable, T: std.Portable, CP: ?Discard + ClosePipe + std.Portable + std.Storable, E: std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable>(
     work_ch: std.sync.Channel<AsyncPerJobWork<AsyncKeyedPayload<K, T>>>,
     results_ch: std.sync.Channel<AsyncLinearSafeResultEnvelope<CP, E>>,
     task_ch: std.sync.Channel<F>,
@@ -1725,7 +1725,7 @@ priv fn op_run_many_safe_jobs<K: std.Clone + std.Portable, T: std.Clone + std.Po
     ordered
 }
 
-priv fn op_run_many_stream_jobs<K: std.Clone + std.Portable, T: std.Clone + std.Portable, CP: ?Discard + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable>(
+priv fn op_run_many_stream_jobs<K: std.Clone + std.Portable, T: std.Clone + std.Portable, CP: ?Discard + ClosePipe + std.Portable + std.Storable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable + std.Storable>(
     move payloads: Vec<AsyncKeyedPayload<K, T>>,
     move cancels: Vec<std.tasks.CancelSource>,
     maximum_concurrency: Option<u64>,
@@ -1815,7 +1815,7 @@ priv fn op_run_many_stream_jobs<K: std.Clone + std.Portable, T: std.Clone + std.
     move raw
 }
 
-priv fn op_run_many_safe_stream_jobs<K: std.Clone + std.Portable, T: std.Clone + std.Portable, CP: ?Discard + ClosePipe + std.Portable, E: std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable>(
+priv fn op_run_many_safe_stream_jobs<K: std.Clone + std.Portable, T: std.Clone + std.Portable, CP: ?Discard + ClosePipe + std.Portable + std.Storable, E: std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable + std.Storable>(
     move payloads: Vec<AsyncKeyedPayload<K, T>>,
     move cancels: Vec<std.tasks.CancelSource>,
     maximum_concurrency: Option<u64>,
@@ -4190,7 +4190,7 @@ pub fn CacheAsyncTransformManyStreamState.poll_children_by<K: std.Clone + std.Eq
     if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
 }
 
-priv fn op_stream_run_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable>(
+priv fn op_stream_run_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable + std.Storable>(
     mut st: CacheAsyncTransformManyStreamState<K, CK, C, CP>,
     move batch: ChangeSet<CacheChange<K, T>>,
     cancel_src: std.tasks.CancelSource,
@@ -4270,7 +4270,7 @@ priv fn op_stream_run_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portab
 
 /// Applies a parent cache batch, spawns bounded async jobs yielding live child pipes,
 /// attaches live generations, closes superseded child pipes, and polls initial child changes.
-pub fn CacheAsyncTransformManyStreamState.apply_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable>(
+pub fn CacheAsyncTransformManyStreamState.apply_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable + std.Storable>(
     mut st: CacheAsyncTransformManyStreamState<K, CK, C, CP>,
     move batch: ChangeSet<CacheChange<K, T>>,
     cancel_src: std.tasks.CancelSource,
@@ -4280,7 +4280,7 @@ pub fn CacheAsyncTransformManyStreamState.apply_parent_batch<K: std.Clone + std.
 }
 
 /// Applies a parent cache batch resolving duplicate child keys across live child streams via Comparer<C>.
-pub fn CacheAsyncTransformManyStreamState.apply_parent_batch_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable, Cmp: Comparer<C>>(
+pub fn CacheAsyncTransformManyStreamState.apply_parent_batch_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable + std.Storable, Cmp: Comparer<C>>(
     mut st: CacheAsyncTransformManyStreamState<K, CK, C, CP>,
     move batch: ChangeSet<CacheChange<K, T>>,
     cancel_src: std.tasks.CancelSource,
@@ -4358,7 +4358,7 @@ pub fn CacheAsyncTransformManySafeStreamState.poll_children_by<K: std.Clone + st
     st.inner.poll_children_by(cmp)?
 }
 
-priv fn op_safe_stream_run_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, E: std.Clone + std.Portable + std.Storable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable>(
+priv fn op_safe_stream_run_parent_batch<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, E: std.Clone + std.Portable + std.Storable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable + std.Storable>(
     mut st: CacheAsyncTransformManySafeStreamState<K, CK, C, CP>,
     move batch: ChangeSet<CacheChange<K, T>>,
     cancel_src: std.tasks.CancelSource,
@@ -4446,7 +4446,7 @@ priv fn op_safe_stream_run_parent_batch<K: std.Clone + std.Eq + std.Hash + std.P
     if out.is_empty() { .None } else { .Some(clone_detached(ChangeSet.new(move out, st.inner.version))) }
 }
 
-pub fn CacheAsyncTransformManySafeStreamState.apply_parent_batch_safe<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, E: std.Clone + std.Portable + std.Storable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable>(
+pub fn CacheAsyncTransformManySafeStreamState.apply_parent_batch_safe<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, E: std.Clone + std.Portable + std.Storable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable + std.Storable>(
     mut st: CacheAsyncTransformManySafeStreamState<K, CK, C, CP>,
     move batch: ChangeSet<CacheChange<K, T>>,
     cancel_src: std.tasks.CancelSource,
@@ -4456,7 +4456,7 @@ pub fn CacheAsyncTransformManySafeStreamState.apply_parent_batch_safe<K: std.Clo
     op_safe_stream_run_parent_batch(mut st, move batch, cancel_src, task, false, { _a, _b => .Equal }, on_error)?
 }
 
-pub fn CacheAsyncTransformManySafeStreamState.apply_parent_batch_safe_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, E: std.Clone + std.Portable + std.Storable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable, Cmp: Comparer<C>>(
+pub fn CacheAsyncTransformManySafeStreamState.apply_parent_batch_safe_by<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, E: std.Clone + std.Portable + std.Storable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable + std.Storable, Cmp: Comparer<C>>(
     mut st: CacheAsyncTransformManySafeStreamState<K, CK, C, CP>,
     move batch: ChangeSet<CacheChange<K, T>>,
     cancel_src: std.tasks.CancelSource,
@@ -6008,7 +6008,7 @@ pub fn CacheAsyncTransformManyStreamPipe.poll_children<P: ?Discard, K: std.Clone
 }
 
 /// Polls upstream parent batches and all live child pipes in order.
-pub fn CacheAsyncTransformManyStreamPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable>(
+pub fn CacheAsyncTransformManyStreamPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable + std.Storable>(
     mut s: CacheAsyncTransformManyStreamPipe<P, K, T, CK, C, CP, F>,
 ) -> Vec<ChangeSet<CacheChange<CK, C>>> needs { std.tasks.Tasks } fails { CollectionError } {
     if ChangePipe.has_pending(s.upstream) {
@@ -6108,7 +6108,7 @@ pub fn CacheAsyncTransformManyStreamByPipe.poll_children<P: ?Discard, K: std.Clo
     out
 }
 
-pub fn CacheAsyncTransformManyStreamByPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable, Cmp: Comparer<C>>(
+pub fn CacheAsyncTransformManyStreamByPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManyStreamTask<K, T, CP> + std.Portable + std.Storable, Cmp: Comparer<C>>(
     mut s: CacheAsyncTransformManyStreamByPipe<P, K, T, CK, C, CP, F, Cmp>,
 ) -> Vec<ChangeSet<CacheChange<CK, C>>> needs { std.tasks.Tasks } fails { CollectionError } {
     if ChangePipe.has_pending(s.upstream) {
@@ -6214,7 +6214,7 @@ pub fn CacheAsyncTransformManySafeStreamPipe.poll_children<P: ?Discard, K: std.C
     out
 }
 
-pub fn CacheAsyncTransformManySafeStreamPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, E: std.Clone + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable>(
+pub fn CacheAsyncTransformManySafeStreamPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, E: std.Clone + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable + std.Storable>(
     mut s: CacheAsyncTransformManySafeStreamPipe<P, K, T, CK, C, E, CP, F>,
 ) -> Vec<ChangeSet<CacheChange<CK, C>>> needs { std.tasks.Tasks } fails { CollectionError } {
     if ChangePipe.has_pending(s.upstream) {
@@ -6325,7 +6325,7 @@ pub fn CacheAsyncTransformManySafeStreamByPipe.poll_children<P: ?Discard, K: std
     out
 }
 
-pub fn CacheAsyncTransformManySafeStreamByPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, E: std.Clone + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable, Cmp: Comparer<C> + std.Clone>(
+pub fn CacheAsyncTransformManySafeStreamByPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Clone + std.Portable + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, C: std.Clone + std.Eq + std.Portable + std.Storable, E: std.Clone + std.Portable + std.Storable, CP: ?Discard + std.Storable + ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Portable, F: ?Discard + AsyncManySafeStreamTask<K, T, CP, E> + std.Portable + std.Storable, Cmp: Comparer<C> + std.Clone>(
     mut s: CacheAsyncTransformManySafeStreamByPipe<P, K, T, CK, C, E, CP, F, Cmp>,
 ) -> Vec<ChangeSet<CacheChange<CK, C>>> needs { std.tasks.Tasks } fails { CollectionError } {
     if ChangePipe.has_pending(s.upstream) {

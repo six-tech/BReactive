@@ -177,7 +177,7 @@ priv fn list_eval_items<T>(s: ListTrueForItemState<T>, pred: T -> bool) -> bool 
     }
 }
 
-pub fn ListTrueForItemState.apply_changes_with<T: std.Clone>(
+pub fn ListTrueForItemState.apply_changes_with<T: std.Clone + std.Storable>(
     mut s: ListTrueForItemState<T>,
     changes: [ListChange<T>],
     pred: T -> bool,
@@ -439,7 +439,7 @@ priv fn apply_cache_true_for_pred<K: std.Clone + std.Eq + std.Hash, T: std.Clone
     st.apply_changes_with(changes, { item => Predicate.matches(pred, item) })
 }
 
-pub fn CacheTrueForItemPipe.poll<K: std.Clone + std.Eq + std.Hash, T: std.Clone, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>>(
+pub fn CacheTrueForItemPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>>(
     mut p: CacheTrueForItemPipe<K, T, P, Pred>,
 ) -> Vec<bool> fails { CollectionError } {
     let out: Vec<bool> = []
@@ -502,7 +502,7 @@ pub fn ListTrueForItemPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Discar
     p.state.last is .None || ChangePipe.has_pending(p.pipe)
 }
 
-priv fn apply_list_true_for_pred<T: std.Clone, Pred: Predicate<T>>(
+priv fn apply_list_true_for_pred<T: std.Clone + std.Storable, Pred: Predicate<T>>(
     mut st: ListTrueForItemState<T>,
     changes: [ListChange<T>],
     pred: Pred,
@@ -510,7 +510,7 @@ priv fn apply_list_true_for_pred<T: std.Clone, Pred: Predicate<T>>(
     st.apply_changes_with(changes, { item => Predicate.matches(pred, item) })
 }
 
-pub fn ListTrueForItemPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>>(
+pub fn ListTrueForItemPipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>>(
     mut p: ListTrueForItemPipe<T, P, Pred>,
 ) -> Vec<bool> fails { CollectionError } {
     let out: Vec<bool> = []
@@ -631,7 +631,7 @@ pub fn CacheTrueForPipe.has_pending<K, T, U, P: ChangePipe<CacheChange<K, T>> + 
     false
 }
 
-pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, U, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + std.Storable + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Cond: ItemValuePredicate<T, U>>(
+pub fn CacheTrueForPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ValuePipe<U> + std.Storable + ?Discard, Sel: KeyedStreamFactory<K, T, Sub> + ?Discard, Cond: ItemValuePredicate<T, U>>(
     mut p: CacheTrueForPipe<K, T, U, P, Sub, Sel, Cond>,
     close_child: (move Sub) -> (),
 ) -> Vec<bool> fails { CollectionError } {
@@ -787,7 +787,7 @@ pub fn CacheTrueForPipe.close<K, T, U, P: ?Discard, Sub: ?Discard, Sel: ?Discard
     close_factory: (move Sel) -> (),
 ) -> P {
     let CacheTrueForPipe { pipe, factory, cond: _c, state: _st, children } = p
-    Vec.drain_with(move children) { move child =>
+    for child in move children {
         let TrueForChild { key: _k, generation: _g, pipe: child_pipe } = child
         close_child(move child_pipe)
     }
@@ -895,14 +895,14 @@ pub fn SourceCache.true_for_any_value_linear<K: std.Clone + std.Eq + std.Hash + 
     CacheTrueForPipe.any(move conn, move factory, ValueOnlyPredicate.new<T, U, Pred>(move pred))
 }
 
-impl<K: std.Clone + std.Eq + std.Hash, T: std.Clone, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for CacheTrueForItemPipe<K, T, P, Pred> {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for CacheTrueForItemPipe<K, T, P, Pred> {
     fn has_pending(s: CacheTrueForItemPipe<K, T, P, Pred>) -> bool { CacheTrueForItemPipe.has_pending(s) }
     fn poll_values(mut s: CacheTrueForItemPipe<K, T, P, Pred>) -> Vec<bool> fails { ReactiveError } {
         CacheTrueForItemPipe.poll(mut s) catch { err => fail map_coll_err(err) }
     }
 }
 
-impl<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for ListTrueForItemPipe<T, P, Pred> {
+impl<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, Pred: Predicate<T>> ValuePipe<bool> for ListTrueForItemPipe<T, P, Pred> {
     fn has_pending(s: ListTrueForItemPipe<T, P, Pred>) -> bool { ListTrueForItemPipe.has_pending(s) }
     fn poll_values(mut s: ListTrueForItemPipe<T, P, Pred>) -> Vec<bool> fails { ReactiveError } {
         ListTrueForItemPipe.poll(mut s) catch { err => fail map_coll_err(err) }

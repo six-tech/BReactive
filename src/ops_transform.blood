@@ -273,7 +273,7 @@ priv fn op_tx_list_safe_vis<U>(entries: [Option<U>], index: u64) -> u64 {
     count
 }
 
-pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E>(
+pub fn ListTransformSafe.apply<T: std.Clone, U: std.Clone + std.Storable, E: std.Storable>(
     mut st: ListTransformSafe<U>,
     batch: ChangeSet<ListChange<T>>,
     tx: T -> Result<U, E>,
@@ -1043,7 +1043,7 @@ priv fn op_tx_push_visible_move<K: std.Clone + std.Eq + std.Hash + std.Storable,
     }
 }
 
-pub fn CacheTransformSafe.apply_with_previous<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+pub fn CacheTransformSafe.apply_with_previous<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Storable>(
     mut st: CacheTransformSafe<K, T, U>,
     move batch: ChangeSet<CacheChange<K, T>>,
     tx: (T, Option<T>, K) -> Result<U, E>,
@@ -1199,7 +1199,7 @@ pub fn CacheTransformSafe.apply_with_previous<K: std.Clone + std.Eq + std.Hash +
     if out.is_empty() { .None } else { .Some(ChangeSet.new(move out, st.version)) }
 }
 
-pub fn CacheTransformSafe.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+pub fn CacheTransformSafe.apply<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Storable>(
     mut st: CacheTransformSafe<K, T, U>,
     move batch: ChangeSet<CacheChange<K, T>>,
     tx: T -> Result<U, E>,
@@ -1208,7 +1208,7 @@ pub fn CacheTransformSafe.apply<K: std.Clone + std.Eq + std.Hash + std.Storable,
     st.apply_with_previous(move batch, { cur, _prev, _key => tx(cur) }, on_error)
 }
 
-pub fn CacheTransformSafe.apply_with_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+pub fn CacheTransformSafe.apply_with_key<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Storable>(
     mut st: CacheTransformSafe<K, T, U>,
     move batch: ChangeSet<CacheChange<K, T>>,
     tx: (T, K) -> Result<U, E>,
@@ -1217,7 +1217,7 @@ pub fn CacheTransformSafe.apply_with_key<K: std.Clone + std.Eq + std.Hash + std.
     st.apply_with_previous(move batch, { cur, _prev, key => tx(cur, key) }, on_error)
 }
 
-pub fn CacheTransformSafe.force_transform<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E>(
+pub fn CacheTransformSafe.force_transform<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Storable, E: std.Storable>(
     mut st: CacheTransformSafe<K, T, U>,
     should_force: (T, K) -> bool,
     tx: (T, Option<T>, K) -> Result<U, E>,
@@ -3816,7 +3816,7 @@ impl<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone> ChangePipe<ListChang
 // ============================================================================
 
 /// Applies a list ChangeSet directly to target Vec<T> in order.
-pub fn apply_list_change_set_to_vec<T: std.Clone>(
+pub fn apply_list_change_set_to_vec<T: std.Clone + std.Storable>(
     mut target: Vec<T>,
     batch: ChangeSet<ListChange<T>>,
 ) {
@@ -3855,7 +3855,7 @@ pub fn ListBindToVec.has_pending<P: ?Discard + ChangePipe<ListChange<T>>, T>(
     ChangePipe.has_pending(s.upstream)
 }
 
-pub fn ListBindToVec.poll<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone>(
+pub fn ListBindToVec.poll<P: ?Discard + ChangePipe<ListChange<T>>, T: std.Clone + std.Storable>(
     mut s: ListBindToVec<P, T>,
 ) -> u64 fails { CollectionError } {
     if !ChangePipe.has_pending(s.upstream) {
@@ -4272,7 +4272,7 @@ pub fn CacheStreamWatchOptionalPipe.has_pending<P: ?Discard + ChangePipe<CacheCh
 pub fn CacheStreamWatchOptionalPipe.poll<
     P: ?Discard + ChangePipe<CacheChange<K, T>>,
     K: std.Eq,
-    T: std.Clone + std.Eq,
+    T: std.Clone + std.Eq + std.Storable,
 >(
     mut s: CacheStreamWatchOptionalPipe<P, K, T>,
 ) -> Vec<Option<T>> fails { CollectionError } {
@@ -4304,7 +4304,7 @@ pub fn CacheStreamWatchOptionalPipe.poll<
 impl<
     P: ?Discard + ChangePipe<CacheChange<K, T>>,
     K: std.Eq,
-    T: std.Clone + std.Eq,
+    T: std.Clone + std.Eq + std.Storable,
 > ValuePipe<Option<T>> for CacheStreamWatchOptionalPipe<P, K, T> {
     fn has_pending(s: CacheStreamWatchOptionalPipe<P, K, T>) -> bool {
         CacheStreamWatchOptionalPipe.has_pending(s)

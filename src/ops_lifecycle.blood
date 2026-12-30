@@ -311,7 +311,7 @@ pub trait CacheSubscriptionFactory<K, T> {
 // Private Shared Helpers
 // ============================================================================
 
-priv fn lifecycle_insert_clamped<T>(mut v: Vec<T>, index: u64, move item: T) {
+priv fn lifecycle_insert_clamped<T: std.Storable>(mut v: Vec<T>, index: u64, move item: T) {
     let n: u64 = v.len()
     let at: u64 = if index < n { index } else { n }
     v.push(move item)
@@ -509,7 +509,7 @@ priv fn lifecycle_apply_child_list_to_merged<U: std.Clone + std.Eq + std.Storabl
     move changes
 }
 
-priv fn lifecycle_reverse_linear<C: ?Discard>(move items: Vec<C>, close_item: (move C) -> ()) -> Vec<C> {
+priv fn lifecycle_reverse_linear<C: std.Storable + ?Discard>(move items: Vec<C>, close_item: (move C) -> ()) -> Vec<C> {
     let rev: Vec<C> = Vec.new_linear<C>()
     loop {
         let .Ok(item) = (try { Vec.pop_linear(mut items)? }) else {
@@ -517,7 +517,9 @@ priv fn lifecycle_reverse_linear<C: ?Discard>(move items: Vec<C>, close_item: (m
         }
         Vec.push_linear(mut rev, move item)
     }
-    Vec.drain_with(move items) { move item => close_item(move item) }
+    for item in move items {
+        close_item(move item)
+    }
     move rev
 }
 
@@ -999,7 +1001,7 @@ priv fn async_dispose_worker<K: std.Portable, T: std.Portable, D: AsyncCacheDisp
 }
 
 /// Runs a custom AsyncCacheDisposer concurrently over items via a bounded std.tasks worker pool.
-pub fn async_dispose_many_with_disposer<K: std.Portable + std.Storable, T: std.Portable + std.Storable, D: AsyncCacheDisposer<K, T> + std.Portable + ?Discard>(
+pub fn async_dispose_many_with_disposer<K: std.Portable + std.Storable, T: std.Portable + std.Storable, D: AsyncCacheDisposer<K, T> + std.Portable + std.Storable + ?Discard>(
     move items: Vec<CacheEntry<K, T>>,
     disposer: D,
     max_concurrency: u64,
@@ -1728,7 +1730,7 @@ pub fn CacheAsyncDisposeByPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Stora
     out
 }
 
-pub fn CacheAsyncDisposeByPipe.flush_async<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard, EqPred: ?Discard, Disposer: AsyncCacheDisposer<K, T> + std.Portable + ?Discard>(
+pub fn CacheAsyncDisposeByPipe.flush_async<K: std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard, EqPred: ?Discard, Disposer: AsyncCacheDisposer<K, T> + std.Portable + std.Storable + ?Discard>(
     mut p: CacheAsyncDisposeByPipe<K, T, P, EqPred, Disposer>,
 ) -> AsyncDisposeResult needs { std.tasks.Tasks } {
     let items: Vec<CacheEntry<K, T>> = std.mem.take(mut p.queue)
@@ -1739,7 +1741,7 @@ pub fn CacheAsyncDisposeByPipe.flush_async<K: std.Portable + std.Storable, T: st
     result
 }
 
-pub fn CacheAsyncDisposeByPipe.close_and_await_parts<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard, EqPred, Disposer: AsyncCacheDisposer<K, T> + std.Portable + ?Discard>(
+pub fn CacheAsyncDisposeByPipe.close_and_await_parts<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard, EqPred, Disposer: AsyncCacheDisposer<K, T> + std.Portable + std.Storable + ?Discard>(
     move p: CacheAsyncDisposeByPipe<K, T, P, EqPred, Disposer>,
 ) -> (P, Disposer, AsyncDisposeResult) needs { std.tasks.Tasks } {
     let CacheAsyncDisposeByPipe { pipe, state, queue, same_item: _eq, disposer, max_concurrency, completed: _c } = p
@@ -1749,7 +1751,7 @@ pub fn CacheAsyncDisposeByPipe.close_and_await_parts<K: std.Clone + std.Eq + std
     (move pipe, move disposer, result)
 }
 
-pub fn CacheAsyncDisposeByPipe.close_and_await<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard, EqPred, Disposer: AsyncCacheDisposer<K, T> + std.Portable + ?Discard>(
+pub fn CacheAsyncDisposeByPipe.close_and_await<K: std.Clone + std.Eq + std.Hash + std.Portable + std.Storable, T: std.Portable + std.Storable, P: ?Discard, EqPred, Disposer: AsyncCacheDisposer<K, T> + std.Portable + std.Storable + ?Discard>(
     move p: CacheAsyncDisposeByPipe<K, T, P, EqPred, Disposer>,
 ) -> (P, AsyncDisposeResult) needs { std.tasks.Tasks } {
     let (pipe, disposer, result) = CacheAsyncDisposeByPipe.close_and_await_parts(move p)
@@ -2181,7 +2183,7 @@ pub fn ListOnItemRemovedPipe.has_pending<T, P: ChangePipe<ListChange<T>> + ?Disc
     ChangePipe.has_pending(p.pipe)
 }
 
-pub fn ListOnItemRemovedPipe.poll<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, Act: ListItemAction<T>>(
+pub fn ListOnItemRemovedPipe.poll<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, Act: ListItemAction<T>>(
     mut p: ListOnItemRemovedPipe<T, P, Act>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -2228,7 +2230,7 @@ pub fn ListOnItemRemovedPipe.into_upstream<T: std.Storable, P: ?Discard, Act: Li
     move up
 }
 
-impl<T: std.Clone, P: ChangePipe<ListChange<T>> + ?Discard, Act: ListItemAction<T>> ChangePipe<ListChange<T>> for ListOnItemRemovedPipe<T, P, Act> {
+impl<T: std.Clone + std.Storable, P: ChangePipe<ListChange<T>> + ?Discard, Act: ListItemAction<T>> ChangePipe<ListChange<T>> for ListOnItemRemovedPipe<T, P, Act> {
     fn has_pending(s: ListOnItemRemovedPipe<T, P, Act>) -> bool { ListOnItemRemovedPipe.has_pending(s) }
     fn poll_changes(mut s: ListOnItemRemovedPipe<T, P, Act>) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
         ListOnItemRemovedPipe.poll(mut s)?
@@ -3083,7 +3085,7 @@ pub fn AutoRefreshItemListState.is_timer_armed<T>(s: AutoRefreshItemListState<T>
 pub fn AutoRefreshItemListState.is_live_gen<T>(s: AutoRefreshItemListState<T>, id: u64, generation: u64) -> bool {
     match s.positions.get_view(id) {
         .Some(pos_v) => {
-            let idx: u64 = pos_v.to_owned()
+            let idx: u64 = pos_v
             idx < s.entries.len() && s.entries[idx].generation == generation
         }
         .None => false
@@ -3106,7 +3108,7 @@ priv fn auto_refresh_list_rebuild_pos<T>(mut s: AutoRefreshItemListState<T>) {
 pub fn AutoRefreshItemListState.apply_source<T: std.Clone + std.Storable>(
     mut s: AutoRefreshItemListState<T>,
     batch: ChangeSet<ListChange<T>>,
-) -> Vec<IdStart<T>> {
+) -> Vec<IdStart<T>> from {} {
     if batch.version > s.version {
         s.version = batch.version
     }
@@ -3116,16 +3118,16 @@ pub fn AutoRefreshItemListState.apply_source<T: std.Clone + std.Storable>(
             .Add { index, item } => {
                 let id: u64 = auto_refresh_list_next_id(mut s)
                 let idx: u64 = if index < s.entries.len() { index } else { s.entries.len() }
-                lifecycle_insert_clamped(mut s.entries, idx, AutoRefreshListEntry { id, item: item.clone(), generation: id })
-                raw_starts.push(IdStart { id, item: item.clone(), generation: id })
+                lifecycle_insert_clamped(mut s.entries, idx, AutoRefreshListEntry { id, item: clone_detached(item), generation: id })
+                raw_starts.push(IdStart { id, item: clone_detached(item), generation: id })
             }
             .AddRange { index, items } => {
                 let idx: u64 = if index < s.entries.len() { index } else { s.entries.len() }
                 let offset: u64 = 0
                 for item in items {
                     let id: u64 = auto_refresh_list_next_id(mut s)
-                    lifecycle_insert_clamped(mut s.entries, idx + offset, AutoRefreshListEntry { id, item: item.clone(), generation: id })
-                    raw_starts.push(IdStart { id, item: item.clone(), generation: id })
+                    lifecycle_insert_clamped(mut s.entries, idx + offset, AutoRefreshListEntry { id, item: clone_detached(item), generation: id })
+                    raw_starts.push(IdStart { id, item: clone_detached(item), generation: id })
                     offset += 1
                 }
             }
@@ -3134,9 +3136,9 @@ pub fn AutoRefreshItemListState.apply_source<T: std.Clone + std.Storable>(
                     let id: u64 = auto_refresh_list_next_id(mut s)
                     let _prev: AutoRefreshListEntry<T> = std.mem.replace(
                         mut s.entries[index],
-                        AutoRefreshListEntry { id, item: new.clone(), generation: id },
+                        AutoRefreshListEntry { id, item: clone_detached(new), generation: id },
                     )
-                    raw_starts.push(IdStart { id, item: new.clone(), generation: id })
+                    raw_starts.push(IdStart { id, item: clone_detached(new), generation: id })
                 }
             }
             .Move { from, to, .. } => {
@@ -3169,7 +3171,7 @@ pub fn AutoRefreshItemListState.apply_source<T: std.Clone + std.Storable>(
                     let gen: u64 = s.entries[index].generation
                     let _old: AutoRefreshListEntry<T> = std.mem.replace(
                         mut s.entries[index],
-                        AutoRefreshListEntry { id, item: item.clone(), generation: gen },
+                        AutoRefreshListEntry { id, item: clone_detached(item), generation: gen },
                     )
                 }
             }
@@ -3196,7 +3198,7 @@ pub fn AutoRefreshItemListState.refresh_for<T: std.Clone + std.Storable>(
     let .Some(pos_v) = s.positions.get_view(id) else {
         return .None
     }
-    let idx: u64 = pos_v.to_owned()
+    let idx: u64 = pos_v
     if idx >= s.entries.len() || s.entries[idx].generation != generation {
         return .None
     }
@@ -3225,7 +3227,7 @@ pub fn AutoRefreshItemListState.flush_queued<T: std.Clone>(
     let changes: Vec<ListChange<T>> = []
     for id in ids {
         if s.positions.get_view(id) is .Some(pos_v) {
-            let idx: u64 = pos_v.to_owned()
+            let idx: u64 = pos_v
             if idx < s.entries.len() {
                 changes.push(.Refresh { index: idx, item: s.entries[idx].item.clone() })
             }
@@ -3330,7 +3332,7 @@ pub fn ListAutoRefreshItemPipe.is_timer_armed<T, U, P: ?Discard, Sub: ?Discard, 
     p.state.is_timer_armed()
 }
 
-priv fn prune_list_refresh_children<T, Sub: ClosePipe + ?Discard>(
+priv fn prune_list_refresh_children<T, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<IdChildPipe<Sub>>,
     state: AutoRefreshItemListState<T>,
 ) -> Vec<IdChildPipe<Sub>> {
@@ -3860,7 +3862,7 @@ pub fn CacheTransformOnObservablePipe.has_pending<K, T, U, P: ChangePipe<CacheCh
     false
 }
 
-priv fn prune_transform_obs_children<K: std.Eq + std.Hash, U, Sub: ClosePipe + ?Discard>(
+priv fn prune_transform_obs_children<K: std.Eq + std.Hash + std.Storable, U, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<KeyedChildPipe<K, Sub>>,
     state: TransformOnObservableCacheState<K, U>,
 ) -> Vec<KeyedChildPipe<K, Sub>> {
@@ -4045,7 +4047,7 @@ pub fn GroupOnObservableCacheState.group_view<K, T, G: std.Eq + std.Hash>(
     s: GroupOnObservableCacheState<K, T, G>,
     group_key: G,
 ) -> Option<view LiveCacheGroup<K, T, G>> from { s } {
-    let slot_idx: u64 = s.group_map.get_view(group_key)?.to_owned()
+    let slot_idx: u64 = s.group_map.get_view(group_key)?
     if s.slots[slot_idx].occupied {
         .Some(s.slots[slot_idx].group)
     } else {
@@ -4113,7 +4115,7 @@ priv fn group_obs_get_or_create<K: std.Clone + std.Eq + std.Hash + std.Storable,
     mut out_changes: Vec<CacheChange<G, LiveCacheGroup<K, T, G>>>,
 ) -> u64 {
     if s.group_map.get_view(group_key) is .Some(slot_v) {
-        let slot_idx: u64 = slot_v.to_owned()
+        let slot_idx: u64 = slot_v
         s.slots[slot_idx].is_empty_candidate = false
         return slot_idx
     }
@@ -4169,7 +4171,7 @@ priv fn group_obs_remove_from_current<K: std.Clone + std.Eq + std.Hash + std.Sto
         return
     }
     if s.group_map.get_view(gk) is .Some(slot_v) {
-        let slot_idx: u64 = slot_v.to_owned()
+        let slot_idx: u64 = slot_v
         let removed: bool = s.slots[slot_idx].group.remove_item(key, s.version, mut s.slots[slot_idx].pending)
         let _ro: Option<u64> = s.slots[slot_idx].member_order.remove(key)
         if removed {
@@ -4346,7 +4348,7 @@ pub fn GroupOnObservableCacheState.apply_source<K: std.Clone + std.Eq + std.Hash
                     })
                     if gk_opt is .Some(gk) {
                         if s.group_map.get_view(gk) is .Some(slot_v) {
-                            let slot_idx: u64 = slot_v.to_owned()
+                            let slot_idx: u64 = slot_v
                             s.slots[slot_idx].group.refresh_item(k_own.clone(), move c_own, s.version, mut s.slots[slot_idx].pending)
                             group_obs_mark_dirty(mut s, slot_idx)
                         }
@@ -4366,7 +4368,7 @@ pub fn GroupOnObservableCacheState.apply_source<K: std.Clone + std.Eq + std.Hash
                     })
                     if gk_opt is .Some(gk) {
                         if s.group_map.get_view(gk) is .Some(slot_v) {
-                            let slot_idx: u64 = slot_v.to_owned()
+                            let slot_idx: u64 = slot_v
                             let target: u64 = ops_group_member_position(s.slots[slot_idx].member_order, s.source_order, k_own)
                             s.slots[slot_idx].group.move_item(k_own.clone(), move c_own, target, s.version, mut s.slots[slot_idx].pending)
                             let _pos: u64 = s.slots[slot_idx].member_order.insert(target, k_own.clone())
@@ -4505,7 +4507,7 @@ pub fn CacheGroupOnObservablePipe.drain_member_batches<K: std.Storable, T: std.S
     p.state.drain_member_batches()
 }
 
-priv fn prune_group_obs_children<K: std.Eq + std.Hash, T, G, Sub: ClosePipe + ?Discard>(
+priv fn prune_group_obs_children<K: std.Eq + std.Hash + std.Storable, T, G, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<KeyedChildPipe<K, Sub>>,
     state: GroupOnObservableCacheState<K, T, G>,
 ) -> Vec<KeyedChildPipe<K, Sub>> {
@@ -4744,7 +4746,7 @@ priv fn cache_merge_val_poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
                     break
                 }
                 let alive: bool = match c.live_gens.get_view(child.key) {
-                    .Some(gv) => gv.to_owned() == child.generation
+                    .Some(gv) => gv == child.generation
                     .None => false
                 }
                 if alive {
@@ -4770,7 +4772,7 @@ priv fn cache_merge_val_poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T:
             // Start new children whose generation is still live
             for st in move raw_starts {
                 let is_cur: bool = match c.live_gens.get_view(st.key) {
-                    .Some(gv) => gv.to_owned() == st.generation
+                    .Some(gv) => gv == st.generation
                     .None => false
                 }
                 if !is_cur {
@@ -5764,7 +5766,7 @@ pub fn CacheMergeManyListChangeSetsPipe.has_pending<K, T, U, P: ChangePipe<Cache
     false
 }
 
-priv fn prune_cache_list_children<K: std.Eq + std.Hash, U, Sub: ClosePipe + ?Discard>(
+priv fn prune_cache_list_children<K: std.Eq + std.Hash + std.Storable, U, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<KeyedChildPipe<K, Sub>>,
     state: MergeManyCacheListState<K, U>,
 ) -> Vec<KeyedChildPipe<K, Sub>> {
@@ -5784,7 +5786,7 @@ priv fn prune_cache_list_children<K: std.Eq + std.Hash, U, Sub: ClosePipe + ?Dis
     move kept
 }
 
-pub fn CacheMergeManyListChangeSetsPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, U: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<ListChange<U>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard>(
+pub fn CacheMergeManyListChangeSetsPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<ListChange<U>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard>(
     mut p: CacheMergeManyListChangeSetsPipe<K, T, U, P, Sub, Sel>,
 ) -> Vec<ChangeSet<ListChange<U>>> from {} fails { CollectionError } {
     let out: Vec<ChangeSet<ListChange<U>>> = []
@@ -5872,7 +5874,7 @@ pub fn CacheMergeManyListChangeSetsPipe.into_upstream<K, T, U, P: ?Discard, Sub:
     move up
 }
 
-impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, U: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<ListChange<U>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard> ChangePipe<ListChange<U>> for CacheMergeManyListChangeSetsPipe<K, T, U, P, Sub, Sel> {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, U: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<ListChange<U>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard> ChangePipe<ListChange<U>> for CacheMergeManyListChangeSetsPipe<K, T, U, P, Sub, Sel> {
     fn has_pending(s: CacheMergeManyListChangeSetsPipe<K, T, U, P, Sub, Sel>) -> bool { CacheMergeManyListChangeSetsPipe.has_pending(s) }
     fn poll_changes(mut s: CacheMergeManyListChangeSetsPipe<K, T, U, P, Sub, Sel>) -> Vec<ChangeSet<ListChange<U>>> fails { CollectionError } {
         CacheMergeManyListChangeSetsPipe.poll(mut s)?
@@ -6182,7 +6184,7 @@ pub fn ListMergeManyListChangeSetsPipe.has_pending<T, U, P: ChangePipe<ListChang
     false
 }
 
-priv fn prune_list_list_children<U, Sub: ClosePipe + ?Discard>(
+priv fn prune_list_list_children<U, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<IdChildPipe<Sub>>,
     state: MergeManyListChangeSetsState<U>,
 ) -> Vec<IdChildPipe<Sub>> {
@@ -6679,7 +6681,7 @@ pub fn MergeManyCacheCacheState.finish_start_with<K: std.Eq + std.Hash, CK: std.
     .Some(ChangeSet.new(move changes, s.version))
 }
 
-priv fn prune_cache_cache_children<K: std.Eq + std.Hash, CK, C, Sub: ClosePipe + ?Discard>(
+priv fn prune_cache_cache_children<K: std.Eq + std.Hash + std.Storable, CK, C, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<KeyedChildPipe<K, Sub>>,
     state: MergeManyCacheCacheState<K, CK, C>,
 ) -> Vec<KeyedChildPipe<K, Sub>> {
@@ -6699,7 +6701,7 @@ priv fn prune_cache_cache_children<K: std.Eq + std.Hash, CK, C, Sub: ClosePipe +
     move kept
 }
 
-priv fn poll_cache_merge_cache_impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard>(
+priv fn poll_cache_merge_cache_impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard>(
     mut pipe: P,
     selector: Sel,
     mut state: MergeManyCacheCacheState<K, CK, C>,
@@ -6814,7 +6816,7 @@ pub fn CacheMergeManyCacheChangeSetsPipe.has_pending<K, T, CK, C, P: ChangePipe<
     false
 }
 
-pub fn CacheMergeManyCacheChangeSetsPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard>(
+pub fn CacheMergeManyCacheChangeSetsPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard>(
     mut p: CacheMergeManyCacheChangeSetsPipe<K, T, CK, C, P, Sub, Sel>,
 ) -> Vec<ChangeSet<CacheChange<CK, C>>> from {} fails { CollectionError } {
     poll_cache_merge_cache_impl(
@@ -6842,7 +6844,7 @@ pub fn CacheMergeManyCacheChangeSetsPipe.into_upstream<K, T, CK, C, P: ?Discard,
     move up
 }
 
-impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard> ChangePipe<CacheChange<CK, C>> for CacheMergeManyCacheChangeSetsPipe<K, T, CK, C, P, Sub, Sel> {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard> ChangePipe<CacheChange<CK, C>> for CacheMergeManyCacheChangeSetsPipe<K, T, CK, C, P, Sub, Sel> {
     fn has_pending(s: CacheMergeManyCacheChangeSetsPipe<K, T, CK, C, P, Sub, Sel>) -> bool { CacheMergeManyCacheChangeSetsPipe.has_pending(s) }
     fn poll_changes(mut s: CacheMergeManyCacheChangeSetsPipe<K, T, CK, C, P, Sub, Sel>) -> Vec<ChangeSet<CacheChange<CK, C>>> fails { CollectionError } {
         CacheMergeManyCacheChangeSetsPipe.poll(mut s)?
@@ -6896,7 +6898,7 @@ pub fn CacheMergeManyCacheChangeSetsByPipe.has_pending<K, T, CK, C, P: ChangePip
     false
 }
 
-priv fn poll_cache_merge_cache_cmp<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard, Cmp: Comparer<C>>(
+priv fn poll_cache_merge_cache_cmp<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard, Cmp: Comparer<C>>(
     mut pipe: P,
     selector: Sel,
     mut state: MergeManyCacheCacheState<K, CK, C>,
@@ -6913,7 +6915,7 @@ priv fn poll_cache_merge_cache_cmp<K: std.Clone + std.Eq + std.Hash + std.Storab
     )?
 }
 
-pub fn CacheMergeManyCacheChangeSetsByPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard, Cmp: Comparer<C>>(
+pub fn CacheMergeManyCacheChangeSetsByPipe.poll<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard, Cmp: Comparer<C>>(
     mut p: CacheMergeManyCacheChangeSetsByPipe<K, T, CK, C, P, Sub, Sel, Cmp>,
 ) -> Vec<ChangeSet<CacheChange<CK, C>>> from {} fails { CollectionError } {
     poll_cache_merge_cache_cmp(
@@ -6940,7 +6942,7 @@ pub fn CacheMergeManyCacheChangeSetsByPipe.into_upstream<K, T, CK, C, P: ?Discar
     move up
 }
 
-impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard, Cmp: Comparer<C>> ChangePipe<CacheChange<CK, C>> for CacheMergeManyCacheChangeSetsByPipe<K, T, CK, C, P, Sub, Sel, Cmp> {
+impl<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable, CK: std.Clone + std.Eq + std.Hash + std.Storable, C: std.Clone + std.Eq + std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Sub: ChangePipe<CacheChange<CK, C>> + ClosePipe + std.Storable + ?Discard, Sel: KeyedItemStreamSelector<K, T, Sub> + ?Discard, Cmp: Comparer<C>> ChangePipe<CacheChange<CK, C>> for CacheMergeManyCacheChangeSetsByPipe<K, T, CK, C, P, Sub, Sel, Cmp> {
     fn has_pending(s: CacheMergeManyCacheChangeSetsByPipe<K, T, CK, C, P, Sub, Sel, Cmp>) -> bool { CacheMergeManyCacheChangeSetsByPipe.has_pending(s) }
     fn poll_changes(mut s: CacheMergeManyCacheChangeSetsByPipe<K, T, CK, C, P, Sub, Sel, Cmp>) -> Vec<ChangeSet<CacheChange<CK, C>>> fails { CollectionError } {
         CacheMergeManyCacheChangeSetsByPipe.poll(mut s)?
@@ -7330,7 +7332,7 @@ pub fn MergeManyListCacheState.finish_start_with<CK: std.Clone + std.Eq + std.Ha
     .Some(ChangeSet.new(move changes, s.version))
 }
 
-priv fn prune_list_cache_children<CK, C, Sub: ClosePipe + ?Discard>(
+priv fn prune_list_cache_children<CK, C, Sub: ClosePipe + std.Storable + ?Discard>(
     move children: Vec<IdChildPipe<Sub>>,
     state: MergeManyListCacheState<CK, C>,
 ) -> Vec<IdChildPipe<Sub>> {
@@ -7695,7 +7697,7 @@ priv fn cache_sub_clear_all<K: std.Storable>(mut subs: Vec<LifecycleKeyedSubEntr
     Vec.drain_with(move rev) { move e => dispose_keyed_sub_entry(move e) }
 }
 
-pub fn CacheSubscribeManyPipe.poll<K: std.Clone + std.Eq + std.Storable, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, Fac: CacheSubscriptionFactory<K, T> + ?Discard>(
+pub fn CacheSubscribeManyPipe.poll<K: std.Clone + std.Eq + std.Storable, T: std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Fac: CacheSubscriptionFactory<K, T> + ?Discard>(
     mut p: CacheSubscribeManyPipe<K, T, P, Fac>,
 ) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
     if !ChangePipe.has_pending(p.pipe) {
@@ -7731,7 +7733,7 @@ pub fn CacheSubscribeManyPipe.poll<K: std.Clone + std.Eq + std.Storable, T, P: C
     out
 }
 
-pub fn CacheSubscribeManyPipe.close_parts<K, T, P: ?Discard, Fac: ?Discard>(move p: CacheSubscribeManyPipe<K, T, P, Fac>) -> (P, Fac) {
+pub fn CacheSubscribeManyPipe.close_parts<K: std.Storable, T, P: ?Discard, Fac: ?Discard>(move p: CacheSubscribeManyPipe<K, T, P, Fac>) -> (P, Fac) {
     let CacheSubscribeManyPipe { pipe, factory, subs, _t: _t } = p
     let rev: Vec<LifecycleKeyedSubEntry<K>> = lifecycle_reverse_linear(move subs, dispose_keyed_sub_entry)
     loop {
@@ -7744,26 +7746,34 @@ pub fn CacheSubscribeManyPipe.close_parts<K, T, P: ?Discard, Fac: ?Discard>(move
     (move pipe, move factory)
 }
 
-pub fn CacheSubscribeManyPipe.close<K, T, P: ?Discard, Fac>(move p: CacheSubscribeManyPipe<K, T, P, Fac>) -> P {
+pub fn CacheSubscribeManyPipe.close<K: std.Storable, T, P: ?Discard, Fac>(move p: CacheSubscribeManyPipe<K, T, P, Fac>) -> P {
     let (up, _f) = CacheSubscribeManyPipe.close_parts(move p)
     move up
 }
 
-pub fn CacheSubscribeManyPipe.into_upstream<K, T, P: ?Discard, Fac>(move p: CacheSubscribeManyPipe<K, T, P, Fac>) -> P {
+pub fn CacheSubscribeManyPipe.into_upstream<K: std.Storable, T, P: ?Discard, Fac>(move p: CacheSubscribeManyPipe<K, T, P, Fac>) -> P {
     CacheSubscribeManyPipe.close(move p)
 }
 
-impl<K: std.Clone + std.Eq + std.Storable, T, P: ChangePipe<CacheChange<K, T>> + ?Discard, Fac: CacheSubscriptionFactory<K, T> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheSubscribeManyPipe<K, T, P, Fac> {
+impl<K: std.Clone + std.Eq + std.Storable, T: std.Storable, P: ChangePipe<CacheChange<K, T>> + ?Discard, Fac: CacheSubscriptionFactory<K, T> + ?Discard> ChangePipe<CacheChange<K, T>> for CacheSubscribeManyPipe<K, T, P, Fac> {
     fn has_pending(s: CacheSubscribeManyPipe<K, T, P, Fac>) -> bool { CacheSubscribeManyPipe.has_pending(s) }
     fn poll_changes(mut s: CacheSubscribeManyPipe<K, T, P, Fac>) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
         CacheSubscribeManyPipe.poll(mut s)?
     }
 }
 
-impl<K, T, P: ?Discard + ClosePipe, Fac> ClosePipe for CacheSubscribeManyPipe<K, T, P, Fac> {
+impl<K: std.Storable, T, P: ?Discard + ClosePipe, Fac> ClosePipe for CacheSubscribeManyPipe<K, T, P, Fac> {
     fn close_pipe(move s: CacheSubscribeManyPipe<K, T, P, Fac>) {
-        let up: P = CacheSubscribeManyPipe.into_upstream(move s)
-        ClosePipe.close_pipe(move up)
+        let CacheSubscribeManyPipe { pipe, factory: _f, subs, _t: _t } = s
+        let rev: Vec<LifecycleKeyedSubEntry<K>> = lifecycle_reverse_linear(move subs, dispose_keyed_sub_entry)
+        loop {
+            let .Ok(entry) = (try { Vec.pop_linear(mut rev)? }) else {
+                break
+            }
+            dispose_keyed_sub_entry(move entry)
+        }
+        Vec.drain_with(move rev) { move e => dispose_keyed_sub_entry(move e) }
+        ClosePipe.close_pipe(move pipe)
     }
 }
 
@@ -7950,7 +7960,15 @@ impl<T, P: ChangePipe<ListChange<T>> + ?Discard, Fac: ListSubscriptionFactory<T>
 
 impl<T, P: ?Discard + ClosePipe, Fac> ClosePipe for ListSubscribeManyPipe<T, P, Fac> {
     fn close_pipe(move s: ListSubscribeManyPipe<T, P, Fac>) {
-        let up: P = ListSubscribeManyPipe.into_upstream(move s)
-        ClosePipe.close_pipe(move up)
+        let ListSubscribeManyPipe { pipe, factory: _f, order: _o, subs, next_id: _n, _t: _t } = s
+        let rev: Vec<LifecycleIdSubEntry> = lifecycle_reverse_linear(move subs, dispose_id_sub_entry)
+        loop {
+            let .Ok(entry) = (try { Vec.pop_linear(mut rev)? }) else {
+                break
+            }
+            dispose_id_sub_entry(move entry)
+        }
+        Vec.drain_with(move rev) { move e => dispose_id_sub_entry(move e) }
+        ClosePipe.close_pipe(move pipe)
     }
 }

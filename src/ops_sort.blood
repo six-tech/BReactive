@@ -534,7 +534,7 @@ pub fn ListSort.apply_by_key_descending<T: std.Clone + std.Eq + std.Storable, K:
 }
 
 /// Buffers source list changes before a dynamic comparer has been supplied.
-pub fn ListSort.buffer_source<T: std.Clone>(
+pub fn ListSort.buffer_source<T: std.Clone + std.Storable>(
     mut s: ListSort<T>,
     batch: ChangeSet<ListChange<T>>,
 ) {
@@ -1998,7 +1998,7 @@ pub fn ListSortDynamicPipe.poll<
     P: ChangePipe<ListChange<T>> + ?Discard,
     CP: ValuePipe<C> + ?Discard,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
 >(
     mut s: ListSortDynamicPipe<P, CP, T, C>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
@@ -2044,7 +2044,7 @@ impl<
     P: ChangePipe<ListChange<T>> + ?Discard,
     CP: ValuePipe<C> + ?Discard,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
 > ChangePipe<ListChange<T>> for ListSortDynamicPipe<P, CP, T, C> {
     fn has_pending(s: ListSortDynamicPipe<P, CP, T, C>) -> bool {
         ListSortDynamicPipe.has_pending(s)
@@ -2212,7 +2212,7 @@ pub fn ListSortDynamicWithResortPipe.poll<
     CP: ValuePipe<C> + ?Discard,
     RP: ValuePipe<Trig> + ?Discard,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
     Trig,
 >(
     mut s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>,
@@ -2241,7 +2241,7 @@ impl<
     CP: ValuePipe<C> + ?Discard,
     RP: ValuePipe<Trig> + ?Discard,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
     Trig,
 > ChangePipe<ListChange<T>> for ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig> {
     fn has_pending(s: ListSortDynamicWithResortPipe<P, CP, RP, T, C, Trig>) -> bool {
@@ -2304,7 +2304,7 @@ pub fn CacheSortDynamicPipe.poll<
     CP: ValuePipe<C> + ?Discard,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
 >(
     mut s: CacheSortDynamicPipe<P, CP, K, T, C>,
 ) -> Vec<ChangeSet<ListChange<T>>> fails { CollectionError } {
@@ -2351,7 +2351,7 @@ impl<
     CP: ValuePipe<C> + ?Discard,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
 > ChangePipe<ListChange<T>> for CacheSortDynamicPipe<P, CP, K, T, C> {
     fn has_pending(s: CacheSortDynamicPipe<P, CP, K, T, C>) -> bool {
         CacheSortDynamicPipe.has_pending(s)
@@ -2516,7 +2516,7 @@ pub fn CacheKeyedSortDynamicPipe.poll<
     CP: ValuePipe<C> + ?Discard,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
 >(
     mut s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>,
 ) -> Vec<ChangeSet<CacheChange<K, T>>> fails { CollectionError } {
@@ -2563,7 +2563,7 @@ impl<
     CP: ValuePipe<C> + ?Discard,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
 > ChangePipe<CacheChange<K, T>> for CacheKeyedSortDynamicPipe<P, CP, K, T, C> {
     fn has_pending(s: CacheKeyedSortDynamicPipe<P, CP, K, T, C>) -> bool {
         CacheKeyedSortDynamicPipe.has_pending(s)
@@ -2738,7 +2738,7 @@ pub fn CacheKeyedSortDynamicWithResortPipe.poll<
     RP: ValuePipe<Trig> + ?Discard,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
     Trig,
 >(
     mut s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>,
@@ -2768,7 +2768,7 @@ impl<
     RP: ValuePipe<Trig> + ?Discard,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
     T: std.Clone + std.Eq + std.Storable,
-    C: std.Clone + Comparer<T>,
+    C: std.Clone + std.Storable + Comparer<T>,
     Trig,
 > ChangePipe<CacheChange<K, T>> for CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig> {
     fn has_pending(s: CacheKeyedSortDynamicWithResortPipe<P, CP, RP, K, T, C, Trig>) -> bool {

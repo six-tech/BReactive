@@ -66,7 +66,7 @@ pub fn ListSwitchState.switch_next<T: std.Storable>(mut st: ListSwitchState<T>) 
 }
 
 /// Applies an inner batch only if gen matches the active generation and not disposed.
-pub fn ListSwitchState.apply_inner<T: std.Clone>(
+pub fn ListSwitchState.apply_inner<T: std.Clone + std.Storable>(
     mut st: ListSwitchState<T>,
     gen: u64,
     move batch: ChangeSet<ListChange<T>>,

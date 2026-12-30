@@ -44,11 +44,11 @@ impl JoinMapper<u64, u64, u64, OpsRegJoinOut> for OpsRegSkipEvenJoinMapper {
             return .None
         }
         let lv: u64 = match left {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 0
         }
         let rv: u64 = match right {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 0
         }
         .Some(OpsRegJoinOut { left_v: lv, right_v: rv })
@@ -69,10 +69,10 @@ impl JoinMapper<u64, u64, u64, OpsRegJoinOut> for OpsRegLeftJoinMapper {
             return .None
         }
         let rv: u64 = match right {
-            .Some(v) => v.to_owned()
+            .Some(v) => v
             .None => 999
         }
-        .Some(OpsRegJoinOut { left_v: lv.to_owned(), right_v: rv })
+        .Some(OpsRegJoinOut { left_v: lv, right_v: rv })
     }
 }
 
@@ -89,7 +89,7 @@ impl JoinManyMapper<u64, u64, u64, OpsRegChild, u64> for OpsRegJoinManySumMapper
         let .Some(lv) = left else {
             return .None
         }
-        let sum: u64 = lv.to_owned()
+        let sum: u64 = lv
         let items: Vec<OpsRegChild> = group.items()
         for ch in items {
             sum += ch.score
@@ -663,7 +663,7 @@ test "regression ops_join: CacheJoinMany move migrates groups and preserves empt
         ], 1),
     ) { _k, lv, grp =>
         let .Some(v) = lv else { return .None }
-        let s: u64 = v.to_owned()
+        let s: u64 = v
         for c in grp.items() {
             s += c.score
         }
@@ -674,7 +674,7 @@ test "regression ops_join: CacheJoinMany move migrates groups and preserves empt
         { ch => ch.group },
     ) { _k, lv, grp =>
         let .Some(v) = lv else { return .None }
-        let s: u64 = v.to_owned()
+        let s: u64 = v
         for c in grp.items() {
             s += c.score
         }
@@ -690,7 +690,7 @@ test "regression ops_join: CacheJoinMany move migrates groups and preserves empt
         { ch => ch.group },
     ) { _k, lv, grp =>
         let .Some(v) = lv else { return .None }
-        let s: u64 = v.to_owned()
+        let s: u64 = v
         for c in grp.items() {
             s += c.score
         }
@@ -706,7 +706,7 @@ test "regression ops_join: CacheJoinMany move migrates groups and preserves empt
         ChangeSet.new([.Remove { key: 2, previous: 20, previous_index: .Some(1) }], 4),
     ) { _k, lv, grp =>
         let .Some(v) = lv else { return .None }
-        let s: u64 = v.to_owned()
+        let s: u64 = v
         for c in grp.items() {
             s += c.score
         }
@@ -717,7 +717,7 @@ test "regression ops_join: CacheJoinMany move migrates groups and preserves empt
         { ch => ch.group },
     ) { _k, lv, grp =>
         let .Some(v) = lv else { return .None }
-        let s: u64 = v.to_owned()
+        let s: u64 = v
         for c in grp.items() {
             s += c.score
         }

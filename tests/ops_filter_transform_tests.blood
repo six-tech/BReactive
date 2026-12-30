@@ -177,7 +177,7 @@ priv fn ft_u64_double_fn(x: u64) -> u64 {
     x * 2
 }
 
-priv fn ft_apply_list_batches<T: std.Clone>(mut target: Vec<T>, batches: [ChangeSet<ListChange<T>>]) {
+priv fn ft_apply_list_batches<T: std.Clone + std.Storable>(mut target: Vec<T>, batches: [ChangeSet<ListChange<T>>]) {
     for i in 0..batches.len() {
         apply_list_changes(mut target, batches[i].changes.view_of())
     }

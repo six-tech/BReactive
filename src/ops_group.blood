@@ -687,7 +687,7 @@ pub fn CacheGroup.group_id_of<K, T, GK: std.Eq + std.Hash>(
     g: CacheGroup<K, T, GK>,
     group_key: GK,
 ) -> Option<u64> {
-    let slot_idx: u64 = g.group_map.get_view(group_key)?.to_owned()
+    let slot_idx: u64 = g.group_map.get_view(group_key)?
     .Some(g.slots[slot_idx].group.id)
 }
 
@@ -695,7 +695,7 @@ pub fn CacheGroup.group_view<K, T, GK: std.Eq + std.Hash>(
     g: CacheGroup<K, T, GK>,
     group_key: GK,
 ) -> Option<view LiveCacheGroup<K, T, GK>> from { g } {
-    let slot_idx: u64 = g.group_map.get_view(group_key)?.to_owned()
+    let slot_idx: u64 = g.group_map.get_view(group_key)?
     if g.slots[slot_idx].occupied {
         .Some(g.slots[slot_idx].group)
     } else {
@@ -710,7 +710,7 @@ pub fn CacheGroup.group_member_keys<K: std.Clone, T, GK: std.Eq + std.Hash>(
     let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
         return []
     }
-    let slot_idx: u64 = slot_idx_v.to_owned()
+    let slot_idx: u64 = slot_idx_v
     g.slots[slot_idx].group.keys()
 }
 
@@ -721,7 +721,7 @@ pub fn CacheGroup.group_items<K: std.Eq + std.Hash, T: std.Clone, GK: std.Eq + s
     let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
         return []
     }
-    let slot_idx: u64 = slot_idx_v.to_owned()
+    let slot_idx: u64 = slot_idx_v
     g.slots[slot_idx].group.items()
 }
 
@@ -766,7 +766,7 @@ priv fn ops_group_get_or_create_slot<
 ) -> u64 {
     let gk_owned: GK = clone_detached(group_key)
     if g.group_map.get_view(gk_owned) is .Some(existing_v) {
-        let slot_idx: u64 = existing_v.to_owned()
+        let slot_idx: u64 = existing_v
         g.slots[slot_idx].is_empty_candidate = false
         return slot_idx
     }
@@ -816,7 +816,7 @@ priv fn ops_group_remove_key_from_slot<K: std.Clone + std.Eq + std.Hash, T, GK: 
     let .Some(slot_idx_v) = g.group_map.get_view(group_key) else {
         return
     }
-    let slot_idx: u64 = slot_idx_v.to_owned()
+    let slot_idx: u64 = slot_idx_v
     let removed: bool = g.slots[slot_idx].group.remove_item(key, g.version, mut g.slots[slot_idx].pending)
     if removed {
         ops_group_mark_dirty(mut g, slot_idx)
@@ -1311,7 +1311,7 @@ pub fn CacheGroup.drain_member_into<K: std.Storable, T: std.Storable, GK: std.Eq
         g.finalized_batches = move kept
     }
     if g.group_map.get_view(group_key) is .Some(slot_idx_v) {
-        let slot_idx: u64 = slot_idx_v.to_owned()
+        let slot_idx: u64 = slot_idx_v
         let pending: Vec<CacheChange<K, T>> = std.mem.take(mut g.slots[slot_idx].pending)
         count += pending.len()
         Vec.append_move(mut out, move pending)
@@ -1405,7 +1405,7 @@ pub fn LiveListGroup.items<T: std.Clone, GK>(g: LiveListGroup<T, GK>) -> Vec<T> 
     out
 }
 
-pub fn LiveListGroup.apply_changes<T: std.Clone, GK>(
+pub fn LiveListGroup.apply_changes<T: std.Clone + std.Storable, GK>(
     mut g: LiveListGroup<T, GK>,
     changes: [ListChange<T>],
     version: u64,
@@ -1416,7 +1416,7 @@ pub fn LiveListGroup.apply_changes<T: std.Clone, GK>(
     }
 }
 
-pub fn LiveListGroup.apply_batch<T: std.Clone, GK>(
+pub fn LiveListGroup.apply_batch<T: std.Clone + std.Storable, GK>(
     mut g: LiveListGroup<T, GK>,
     batch: ChangeSet<ListChange<T>>,
 ) {
@@ -1570,7 +1570,7 @@ pub fn ListGroup.group_view<T, GK: std.Eq + std.Hash>(
     g: ListGroup<T, GK>,
     group_key: GK,
 ) -> Option<view LiveListGroup<T, GK>> from { g } {
-    let slot_idx: u64 = g.group_map.get_view(group_key)?.to_owned()
+    let slot_idx: u64 = g.group_map.get_view(group_key)?
     if g.slots[slot_idx].occupied {
         .Some(g.slots[slot_idx].group)
     } else {
@@ -1613,7 +1613,7 @@ priv fn ops_list_group_get_or_create_slot<T, GK: std.Clone + std.Eq + std.Hash +
 ) -> u64 {
     let gk_owned: GK = clone_detached(group_key)
     if g.group_map.get_view(gk_owned) is .Some(existing_v) {
-        let slot_idx: u64 = existing_v.to_owned()
+        let slot_idx: u64 = existing_v
         g.slots[slot_idx].is_empty_candidate = false
         return slot_idx
     }
@@ -1678,7 +1678,7 @@ priv fn ops_list_group_remove_entry<T: std.Clone + std.Storable, GK: std.Eq + st
     }
     let gk_opt: Option<GK> = match g.group_map.get_view(g.entries[entry_index].group_key) {
         .Some(slot_idx_v) => {
-            let slot_idx: u64 = slot_idx_v.to_owned()
+            let slot_idx: u64 = slot_idx_v
             let pos: u64 = ops_list_group_index_for_entry(g, entry_index, g.entries[entry_index].group_key)
             if g.slots[slot_idx].group.items.try_remove(pos) is .Some(old) {
                 g.slots[slot_idx].group.version = g.version
@@ -1784,7 +1784,7 @@ priv fn ops_list_group_apply_replace<T: std.Clone + std.Storable, GK: std.Clone 
         let prev_item: T = g.entries[index].item.clone()
         g.entries[index].item = new_item.clone()
         if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
-            let slot_idx: u64 = slot_idx_v.to_owned()
+            let slot_idx: u64 = slot_idx_v
             let pos: u64 = ops_list_group_index_for_entry(g, index, next_gk)
             if pos < g.slots[slot_idx].group.items.len() {
                 g.slots[slot_idx].group.items[pos] = new_item.clone()
@@ -1811,7 +1811,7 @@ priv fn ops_list_group_apply_refresh<T: std.Clone + std.Storable, GK: std.Clone 
     if same {
         g.entries[index].item = item.clone()
         if g.group_map.get_view(next_gk) is .Some(slot_idx_v) {
-            let slot_idx: u64 = slot_idx_v.to_owned()
+            let slot_idx: u64 = slot_idx_v
             let pos: u64 = ops_list_group_index_for_entry(g, index, next_gk)
             if pos < g.slots[slot_idx].group.items.len() {
                 g.slots[slot_idx].group.items[pos] = item.clone()
@@ -1843,7 +1843,7 @@ priv fn ops_list_group_apply_move<T: std.Clone, GK: std.Clone + std.Eq + std.Has
         } catch { NotFound { .. } => false }
         let next_pos: u64 = ops_list_group_index_for_entry(g, dst, gk)
         if g.group_map.get_view(gk) is .Some(slot_idx_v) {
-            let slot_idx: u64 = slot_idx_v.to_owned()
+            let slot_idx: u64 = slot_idx_v
             if g.slots[slot_idx].group.items.try_remove(prev_pos) is .Some(_) {
                 let clamped: u64 = if next_pos < g.slots[slot_idx].group.items.len() {
                     next_pos
@@ -2099,10 +2099,10 @@ priv fn ops_group_provisional_position<GK: std.Eq + std.Hash>(
     let .Some(rank_v) = ranks.get_view(key) else {
         return working.len()
     }
-    let target: u64 = rank_v.to_owned()
+    let target: u64 = rank_v
     for i in 0..working.len() {
         if ranks.get_view(working[i]) is .Some(other_v) {
-            if other_v.to_owned() > target {
+            if other_v > target {
                 return i
             }
         }
@@ -4639,7 +4639,7 @@ pub fn CacheDynamicGroupPipe.poll<
     GK: std.Clone + std.Eq + std.Hash + std.Storable,
     P: ChangePipe<CacheChange<K, T>> + ?Discard,
     SP: ValuePipe<S> + ?Discard,
-    S: std.Clone + CacheKeyedGroupSelector<K, T, GK>,
+    S: std.Clone + std.Storable + CacheKeyedGroupSelector<K, T, GK>,
 >(
     mut s: CacheDynamicGroupPipe<K, T, GK, P, SP, S>,
 ) -> Vec<ChangeSet<CacheChange<GK, LiveCacheGroup<K, T, GK>>>> fails { CollectionError } {
@@ -4686,7 +4686,7 @@ impl<
     GK: std.Clone + std.Eq + std.Hash + std.Storable,
     P: ChangePipe<CacheChange<K, T>> + ?Discard,
     SP: ValuePipe<S> + ?Discard,
-    S: std.Clone + CacheKeyedGroupSelector<K, T, GK>,
+    S: std.Clone + std.Storable + CacheKeyedGroupSelector<K, T, GK>,
 > ChangePipe<CacheChange<GK, LiveCacheGroup<K, T, GK>>>
     for CacheDynamicGroupPipe<K, T, GK, P, SP, S>
 {
@@ -4765,7 +4765,7 @@ pub fn CacheDynamicGroupWithRegrouperPipe.poll<
     P: ChangePipe<CacheChange<K, T>> + ?Discard,
     SP: ValuePipe<S> + ?Discard,
     RP: ValuePipe<Trig> + ?Discard,
-    S: std.Clone + CacheKeyedGroupSelector<K, T, GK>,
+    S: std.Clone + std.Storable + CacheKeyedGroupSelector<K, T, GK>,
     Trig,
 >(
     mut s: CacheDynamicGroupWithRegrouperPipe<K, T, GK, P, SP, RP, S, Trig>,
@@ -4807,7 +4807,7 @@ impl<
     P: ChangePipe<CacheChange<K, T>> + ?Discard,
     SP: ValuePipe<S> + ?Discard,
     RP: ValuePipe<Trig> + ?Discard,
-    S: std.Clone + CacheKeyedGroupSelector<K, T, GK>,
+    S: std.Clone + std.Storable + CacheKeyedGroupSelector<K, T, GK>,
     Trig,
 > ChangePipe<CacheChange<GK, LiveCacheGroup<K, T, GK>>>
     for CacheDynamicGroupWithRegrouperPipe<K, T, GK, P, SP, RP, S, Trig>

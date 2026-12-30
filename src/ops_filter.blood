@@ -1349,14 +1349,14 @@ pub fn CacheFilterOnObservable.generation_of<K: std.Eq + std.Hash, T>(
 priv fn op_filter_cache_obs_settle_one<K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Clone + std.Storable>(
     mut st: CacheFilterOnObservable<K, T>,
     key: K,
-    restart: FilterRestart<T>,
+    move restart: FilterRestart<T>,
     include: bool,
     mut out: Vec<CacheChange<K, T>>,
 ) {
     let .Some(current) = st.items.get_cloned(key) else {
         return
     }
-    match (restart.shown, include) {
+    match (move restart.shown, include) {
         (.Some(prev), true) => {
             let idx: Option<u64> = st.filtered_order.index_of(key)
             st.included.insert(key.clone(), current.clone())
@@ -1410,7 +1410,7 @@ pub fn CacheFilterOnObservable.finish_start<K: std.Clone + std.Eq + std.Hash + s
     for k in move keys {
         if st.restarts.remove(k) is .Some(restart) {
             let inc: bool = restart.next ?? false
-            op_filter_cache_obs_settle_one(mut st, k, restart, inc, mut out)
+            op_filter_cache_obs_settle_one(mut st, k, move restart, inc, mut out)
         }
     }
     if out.is_empty() {
@@ -1620,7 +1620,7 @@ pub fn CacheFilterOnObservable.toggle<K: std.Clone + std.Eq + std.Hash + std.Sto
             return .None
         }
         let out: Vec<CacheChange<K, T>> = []
-        op_filter_cache_obs_settle_one(mut st, key, restart, include, mut out)
+        op_filter_cache_obs_settle_one(mut st, key, move restart, include, mut out)
         if out.is_empty() {
             return .None
         }
@@ -1951,11 +1951,11 @@ priv fn op_filter_list_map_vis<U>(entries: [Option<U>], index: u64) -> u64 {
     count
 }
 
-pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
+pub fn ListFilterMap.apply<T: std.Storable, U: std.Clone + std.Storable>(
     mut st: ListFilterMap<T, U>,
     batch: ChangeSet<ListChange<T>>,
     mapper: T -> Option<U>,
-) -> Option<ChangeSet<ListChange<U>>> {
+) -> Option<ChangeSet<ListChange<U>>> from {} {
     st.scratch.clear()
     for ch in batch.changes {
         match ch {
@@ -1963,7 +1963,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
                 let n: u64 = st.entries.len()
                 let idx: u64 = if index < n { index } else { n }
                 let vis: u64 = op_filter_list_map_vis(st.entries.view_of(), idx)
-                let mapped: Option<U> = mapper(item)
+                let mapped: Option<U> = clone_detached(mapper(item))
                 let _ok: bool = try {
                     st.entries.insert(idx, mapped.clone())?
                     true
@@ -1979,7 +1979,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
                 let kept: Vec<U> = []
                 let off: u64 = 0
                 for item in items {
-                    let mapped: Option<U> = mapper(item)
+                    let mapped: Option<U> = clone_detached(mapper(item))
                     let _ok: bool = try {
                         st.entries.insert(idx + off, mapped.clone())?
                         true
@@ -1996,7 +1996,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
             .Replace { index, new, .. } => {
                 if index < st.entries.len() {
                     let vis: u64 = op_filter_list_map_vis(st.entries.view_of(), index)
-                    let next_opt: Option<U> = mapper(new)
+                    let next_opt: Option<U> = clone_detached(mapper(new))
                     let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], next_opt.clone())
                     match (move prev_opt, move next_opt) {
                         (.Some(old_u), .Some(new_u)) => {
@@ -2015,7 +2015,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
             .Refresh { index, item } => {
                 if index < st.entries.len() {
                     let vis: u64 = op_filter_list_map_vis(st.entries.view_of(), index)
-                    let next_opt: Option<U> = mapper(item)
+                    let next_opt: Option<U> = clone_detached(mapper(item))
                     let prev_opt: Option<U> = std.mem.replace(mut st.entries[index], next_opt.clone())
                     match (move prev_opt, move next_opt) {
                         (.Some(_), .Some(new_u)) => {
@@ -2070,7 +2070,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
                     let removed: Vec<U> = []
                     for i in index..end_idx {
                         if st.entries[i] is .Some(u) {
-                            removed.push(u.clone())
+                            removed.push(clone_detached(u))
                         }
                     }
                     let rem_len: u64 = end_idx - index
@@ -2088,7 +2088,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
                 let removed: Vec<U> = []
                 for opt in st.entries {
                     if opt is .Some(u) {
-                        removed.push(u.clone())
+                        removed.push(clone_detached(u))
                     }
                 }
                 st.entries.clear()
@@ -2108,7 +2108,7 @@ pub fn ListFilterMap.apply<T, U: std.Clone + std.Storable>(
     }
     let out: Vec<ListChange<U>> = Vec.with_capacity<ListChange<U>>(st.scratch.len())
     for ch in st.scratch {
-        out.push(ch.clone())
+        out.push(clone_detached(ch))
     }
     st.scratch.clear()
     .Some(ChangeSet.new(move out, st.version))
@@ -2468,7 +2468,7 @@ pub fn ListFilterWithStatePipe.has_pending<P: ?Discard + ChangePipe<ListChange<T
     ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.state_stream)
 }
 
-pub fn ListFilterWithStatePipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, SP: ?Discard + ValuePipe<S>, S: std.Clone, T: std.Clone + std.Storable, F: std.Clone + StatePredicate<S, T>>(
+pub fn ListFilterWithStatePipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, SP: ?Discard + ValuePipe<S>, S: std.Clone + std.Storable, T: std.Clone + std.Storable, F: std.Clone + StatePredicate<S, T>>(
     mut s: ListFilterWithStatePipe<P, SP, S, T, F>,
 ) -> Vec<ChangeSet<ListChange<T>>> from {} fails { CollectionError } {
     let pred: F = s.predicate.clone()
@@ -2514,7 +2514,7 @@ pub fn ListFilterWithStatePipe.into_upstream<P: ?Discard, SP, S, T, F>(
 impl<
     P: ?Discard + ChangePipe<ListChange<T>>,
     SP: ?Discard + ValuePipe<S>,
-    S: std.Clone,
+    S: std.Clone + std.Storable,
     T: std.Clone + std.Storable,
     F: std.Clone + StatePredicate<S, T>,
 > ChangePipe<ListChange<T>> for ListFilterWithStatePipe<P, SP, S, T, F> {
@@ -2717,7 +2717,7 @@ pub fn ListFilterDynamicPipe.has_pending<P: ?Discard + ChangePipe<ListChange<T>>
     ChangePipe.has_pending(s.upstream) || ValuePipe.has_pending(s.predicates)
 }
 
-pub fn ListFilterDynamicPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, SP: ?Discard + ValuePipe<F>, T: std.Clone + std.Storable, F: Predicate<T>>(
+pub fn ListFilterDynamicPipe.poll<P: ?Discard + ChangePipe<ListChange<T>>, SP: ?Discard + ValuePipe<F>, T: std.Clone + std.Storable, F: Predicate<T> + std.Storable>(
     mut s: ListFilterDynamicPipe<P, SP, T, F>,
 ) -> Vec<ChangeSet<ListChange<T>>> from {} fails { CollectionError } {
     let out: Vec<ChangeSet<ListChange<T>>> = []
@@ -2763,7 +2763,7 @@ impl<
     P: ?Discard + ChangePipe<ListChange<T>>,
     SP: ?Discard + ValuePipe<F>,
     T: std.Clone + std.Storable,
-    F: Predicate<T>,
+    F: Predicate<T> + std.Storable,
 > ChangePipe<ListChange<T>> for ListFilterDynamicPipe<P, SP, T, F> {
     fn has_pending(s: ListFilterDynamicPipe<P, SP, T, F>) -> bool {
         ListFilterDynamicPipe.has_pending(s)
@@ -3178,7 +3178,7 @@ pub fn CacheFilterMapPipe.has_pending<P: ?Discard + ChangePipe<CacheChange<K, T>
     ChangePipe.has_pending(s.upstream)
 }
 
-pub fn CacheFilterMapPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T, U: std.Clone + std.Storable, M: std.Clone + OwnedMapper<T, Option<U>>>(
+pub fn CacheFilterMapPipe.poll<P: ?Discard + ChangePipe<CacheChange<K, T>>, K: std.Clone + std.Eq + std.Hash + std.Storable, T: std.Storable, U: std.Clone + std.Storable, M: std.Clone + std.Storable + OwnedMapper<T, Option<U>>>(
     mut s: CacheFilterMapPipe<P, K, T, U, M>,
 ) -> Vec<ChangeSet<CacheChange<K, U>>> fails { CollectionError } {
     if !ChangePipe.has_pending(s.upstream) {
@@ -3203,9 +3203,9 @@ pub fn CacheFilterMapPipe.into_upstream<P: ?Discard, K, T, U, M>(move s: CacheFi
 impl<
     P: ?Discard + ChangePipe<CacheChange<K, T>>,
     K: std.Clone + std.Eq + std.Hash + std.Storable,
-    T,
+    T: std.Storable,
     U: std.Clone + std.Storable,
-    M: std.Clone + OwnedMapper<T, Option<U>>,
+    M: std.Clone + std.Storable + OwnedMapper<T, Option<U>>,
 > ChangePipe<CacheChange<K, U>> for CacheFilterMapPipe<P, K, T, U, M> {
     fn has_pending(s: CacheFilterMapPipe<P, K, T, U, M>) -> bool {
         CacheFilterMapPipe.has_pending(s)

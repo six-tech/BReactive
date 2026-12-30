@@ -271,7 +271,7 @@ priv fn deliver_to_slot<K: std.Portable, T: std.Portable>(
     move payload: VersionedChangeSet<CacheChange<K, T>>,
 ) -> bool {
     let slot_opt: Option<u64> = match reg.id_to_slot.get_view(target_id) {
-        .Some(v) => .Some(v.to_owned())
+        .Some(v) => .Some(v)
         .None => .None
     }
     if slot_opt is .Some(slot) {
